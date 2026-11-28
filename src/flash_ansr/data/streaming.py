@@ -13,9 +13,11 @@ import math
 import numpy as np
 
 from symbolic_data import ProblemSource
+
 from simplipy.utils import substitute_constants
 from symbolic_data.token_ops import tagged_canonical
 
+from flash_ansr.data.holdout_family import holdout_family_error
 from flash_ansr.data.serialization import (
     COMPACT_CONSTANT_TOKEN,
     HYPOTHESIS_TOKEN,
@@ -407,6 +409,11 @@ def _producer_worker(
     # config, driven by this worker's rng. `catalog` is reused for the preprocessor + variables.
     source = ProblemSource(worker_config.source_config, rng=worker_rng)
     catalog = source.catalog
+    # The worker's own catalog gets the same holdout-family check as the parent's (FlashANSRDataset.from_config).
+    # A mismatch is raised inside the job loop, once a slot is held, so it reaches the consumer as a worker_error
+    # instead of a producer that dies before its first slot.
+    holdout_family_mismatch = holdout_family_error(worker_config.source_config.get("catalog"), catalog,
+                                                   where="streaming worker")
     simplipy_engine = catalog.simplipy_engine
     variables = catalog.variables
 
@@ -497,6 +504,8 @@ def _producer_worker(
             # The per-job n_support is IGNORED: the source config (`n_support: prior`) governs the
             # per-sample support size. The slot index is the only field we consume here.
             slot_idx, _ = job
+            if holdout_family_mismatch is not None:
+                raise holdout_family_mismatch
 
             x_tensors_batch = pools["x_tensors"][slot_idx]
             y_tensors_batch = pools["y_tensors"][slot_idx]
