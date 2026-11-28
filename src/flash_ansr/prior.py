@@ -30,6 +30,7 @@ from symbolic_data import NoValidSampleFoundError
 from symbolic_data.generative import GenerativeCatalog, build_catalog
 from symbolic_data.token_ops import substitute_constants
 
+from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.serialization import serialize_constant_tokens
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import NonFiniteExpressionError, fittable_slots, mask_literals_positional
@@ -116,6 +117,8 @@ class PriorSampler:
             raise TypeError(
                 f"prior_sampling needs a generative catalog (one with a sampler, e.g. type: lample_charton); "
                 f"got {type(built).__name__}")
+        # The prior is the training distribution only under the holdout key the config names.
+        check_holdout_family(catalog, built, where="prior_sampling")
         self.catalog = built
         self.engine = engine
         self.tokenizer = tokenizer

@@ -31,6 +31,7 @@ from flash_ansr.data.serialization import (
     TARGET_DIALECT_TAGGED,
     TARGET_DIALECTS,
 )
+from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
@@ -343,6 +344,9 @@ class FlashANSRDataset:
             catalog_spec = catalog_cfg
 
         source_obj = ProblemSource({"catalog": catalog_spec, "sampling": source_cfg.get("sampling", {})})
+        # The holdout family key the catalog config names must be the one symbolic-data built (an older
+        # symbolic-data ignores the key and builds the legacy holdout); see flash_ansr.data.holdout_family.
+        check_holdout_family(catalog_cfg, source_obj.catalog, where="dataset")
 
         # The catalog's `simplify` is symbolic-data's parameter, which flash-ansr only passes
         # through -- and symbolic-data still offers its own `simplify='sympy'` skeleton path.
