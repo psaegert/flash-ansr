@@ -11,6 +11,10 @@ simplipy_engine: 'acj-4'
 # (retired hyper-operator vocabulary) and T13 does not evaluate against it -- val here
 # is a fresh stream from THIS catalog (see dataset_val.yaml). The v24 line gets its
 # own frozen val artifact at the symbolic-data 0.15 freeze; it joins this list then.
+# The holdout family key (symbolic-data catalog key `holdout_family`). This catalog predates 2026-11-28, when
+# symbolic-data's default became `precise`; it keeps the legacy key it was written for, so that a newer symbolic-data
+# regenerates the same corpus and srbf's decontamination check verifies that key.
+holdout_family: legacy
 holdout_pools: [
   "fastsrb"]
 
