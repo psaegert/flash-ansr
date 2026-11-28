@@ -83,6 +83,11 @@ def test_the_holdouts_pin_srbfs_next_release_and_keep_t81s():
     assert named <= set(pools)
 
 
+def test_the_holdout_key_is_precise():
+    # owner 2026-11-28: precise matching from now on; T8.3 names its key instead of riding the default
+    assert _load("catalog_train.yaml")["holdout_family"] == "precise"
+
+
 @pytest.mark.parametrize("name", ["model.yaml", "train.yaml", "dataset_train.yaml", "dataset_val.yaml",
                                   "catalog_train.yaml", "tokenizer.yaml"])
 def test_every_file_parses(name: str):

@@ -37,6 +37,10 @@ simplipy_engine: 'acj2-5-4-llm'  # SimpliPy 0.15 (confirm the engine name at rel
 # arm's data path, and would lazily load on first use if it ever were -- the profile moves
 # worker memory (~100 MB each) and startup, never an output.
 simplipy_engine_modes: ['f64', 'permissive']
+# The holdout family key (symbolic-data catalog key `holdout_family`, read in LampleChartonCatalog.from_config): precise
+# (owner 2026-11-28: "I'd like to use precise matching from now on"), named explicitly so the config states its key. A
+# symbolic-data without the key ignores it and holds out by the legacy key: T8.3 needs a symbolic-data that has it.
+holdout_family: precise
 # Validation is a fresh stream from THIS catalog (see dataset_val.yaml), not a frozen
 # artifact, so nothing beyond the benchmark pools below needs excluding.
 holdout_pools:
