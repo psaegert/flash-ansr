@@ -106,12 +106,16 @@ def test_read_infix_is_the_removed_reader_corpus_wide(engine: SimpliPyEngine, fa
 
 
 def test_convert_data_attrition_semantics_are_unchanged(engine: SimpliPyEngine) -> None:
-    """The site's designed attrition survives: an out-of-vocabulary name (``sqrt``,
-    26 of the 120 FastSRB entries) passes through the reader as a leaf, fails
-    ``is_valid``, and is COUNTED AND SKIPPED -- never an abort, which is what
-    ``to_prefix``'s refusal would have forced at ``skip_unparseable=False``."""
-    passed_through = engine.read_infix('sqrt(v1 * v2 / v3)')
-    assert passed_through == ['sqrt', '/', '*', 'v1', 'v2', 'v3']
+    """The site's designed attrition survives: an out-of-vocabulary name passes
+    through the reader as a leaf, fails ``is_valid``, and is COUNTED AND SKIPPED --
+    never an abort, which is what ``to_prefix``'s refusal would have forced at
+    ``skip_unparseable=False``. Under SimpliPy 0.14 that name was ``sqrt`` (26 of the
+    120 FastSRB entries); 0.15 reads ``sqrt`` at its own head (a defined function),
+    so those entries now convert, and the attrition is shown with a name 0.15 does
+    not know either."""
+    assert engine.is_valid(engine.read_infix('sqrt(v1 * v2 / v3)')) is True
+    passed_through = engine.read_infix('gamma(v1 * v2 / v3)')
+    assert passed_through == ['gamma', '/', '*', 'v1', 'v2', 'v3']
     assert engine.is_valid(passed_through) is False
 
 
