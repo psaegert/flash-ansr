@@ -416,7 +416,7 @@ class TestUnpriceable:
         """
         from simplipy import Mode, SimpliPyEngine
 
-        engine = SimpliPyEngine.load("acj2-5-4-llm", install=True)
+        engine = SimpliPyEngine.load("acj-5-4-llm_0.15", install=True)
         with pytest.raises(Exception):
             engine.complexity(["*", bad, "x1"], certified=True, mode=Mode.f64)
         # a finite extreme is NOT a failure -- the guard must not be read as "big numbers break it"

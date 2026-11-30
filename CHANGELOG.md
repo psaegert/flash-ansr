@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (SimpliPy 0.15)
 
 - **Requires SimpliPy 0.15 and symbolic-data 0.19.** SimpliPy 0.15 refuses every pre-0.15 rule file: the test
-  configs and fixtures move to `acj2-4-llm` (from `acj-4` / `acj-4-3`) and `acj2-5-4-llm` (from `acj-5-4-llm`); the
+  configs and fixtures move to `acj-4-llm_0.15` (from `acj-4` / `acj-4-3`) and `acj-5-4-llm_0.15` (from `acj-5-4-llm`); the
   rule-free `base` engine still loads. The historical run configs keep the engines their models were trained with.
 - **The description length** is `complexity(e, certified=True, mode=Mode.f64)`: 0.15 dropped `canon=`, and f64 prices
   in its own canonical reading (the old default canon). The values move with 0.15's prices; the ranking's currency is

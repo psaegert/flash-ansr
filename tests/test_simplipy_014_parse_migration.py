@@ -66,7 +66,7 @@ SYMPY_OUTPUTS = [
 
 @pytest.fixture(scope='module')
 def engine() -> SimpliPyEngine:
-    return SimpliPyEngine.load('acj2-4-llm', install=True)
+    return SimpliPyEngine.load('acj-4-llm_0.15', install=True)
 
 
 @pytest.fixture(scope='module')

@@ -18,7 +18,7 @@
 # 5 ISAB + 5 SAB, FFN 1920; decoder 640-d, 10 heads, 10 layers, FFN 1920), the head in float32
 # under mixed precision (head_fp32: the rule for every model from 2026-09-08 on), no pre-logits
 # LayerNorm, outlier head on, optional condition on. Everything else is v25.0-T8-20M verbatim.
-simplipy_engine: 'acj2-5-4-llm'  # SimpliPy 0.15 (confirm the engine name at release)
+simplipy_engine: 'acj-5-4-llm_0.15'  # SimpliPy 0.15 (confirm the engine name at release)
 tokenizer: './tokenizer.yaml'
 
 pre_encoder_noise_scale: 0.1

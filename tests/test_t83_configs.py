@@ -25,7 +25,7 @@ def test_the_model_gates_self_attention_only_and_carries_every_fix():
     assert model["decoder_self_attn_gate"] is True and model["decoder_cross_attn_gate"] is False
     for key, value in FRESH_RUN_SETTINGS.items():
         assert model[key] == value, key
-    assert model["simplipy_engine"] == "acj2-5-4-llm"
+    assert model["simplipy_engine"] == "acj-5-4-llm_0.15"
 
 
 def test_training_uses_the_margin_cross_entropy():
@@ -56,7 +56,7 @@ def test_the_catalog_has_the_new_operators_and_the_coherence_prior():
     slotted = set(catalog["typed_slots"])
     functions = {op for op, w in weights.items() if w > 0 and (op not in binary or op in slotted)} - {"neg", "inv"}
     assert set(placed) == functions
-    assert catalog["simplipy_engine"] == "acj2-5-4-llm"
+    assert catalog["simplipy_engine"] == "acj-5-4-llm_0.15"
 
 
 def test_every_catalog_operator_is_in_the_vocabulary():
