@@ -41,7 +41,9 @@ and, per raw draw (aligned with the raw shard's draws through ``draw_off``):
                               5 representative not in the ledger (``fit.STATUS_NAMES``)
     draw_act                  index of the draw's distinct raw expression within the problem (-1: none)
     draw_gt                   the draw's simplified expression is the problem's true skeleton (shards from
-                              2026-11-26 on; the T23 negatives never use such a draw as a negative)
+                              2026-11-26 on; the T23 negatives never use such a draw as a negative). Shards fitted
+                              before the 2026-11-30 fix of `fit._truth_key` almost never set it: recompute it by
+                              re-tracing the draws before relying on it
     draw_fam                  the family the draw collapsed into (-1: none stored; without ``rows_all`` a family is
                               stored only if it has a row with fresh FVU < 1)
 

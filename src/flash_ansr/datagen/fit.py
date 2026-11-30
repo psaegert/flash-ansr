@@ -102,12 +102,22 @@ def trace_draws(m: Any, seqs: list[list[int]]) -> tuple[list[tuple[int, tuple | 
 
 
 def _truth_key(m: Any, skeleton: str) -> tuple | None:
-    """The problem's true skeleton through the draws' own pipeline (constantify, simplify): the dedup key a draw of the
-    true law carries. ``None`` if it cannot be read (then no draw is flagged)."""
-    from flash_ansr.utils.skeleton import simplify_realized
+    """The problem's true skeleton through the draws' own pipeline: encoded as the model would emit it (the training
+    stream's encoder: fittable literals -> <constant>, structural ones spelled), then traced exactly like a draw
+    (extract, realize spans, constantify, simplify). The dedup key a draw of the true law carries; ``None`` if it cannot
+    be read (then no draw is flagged).
+
+    Fixed 2026-11-30: the earlier version simplified the raw skeleton string directly, whose literals and binary prefix
+    form never match a draw's canonical key, so `draw_gt` was (almost) never set in shards fitted before this fix."""
+    from flash_ansr.prior import encode_candidate, wraps_expressions
     try:
-        expression = m.tokenizer.constantify_expression(skeleton.split(), exact=True)
-        return tuple(simplify_realized(m.simplipy_engine, list(expression)))
+        tok = m.tokenizer
+        enc = encode_candidate(skeleton.split(), engine=m.simplipy_engine, tokenizer=tok, wrap=wraps_expressions(tok))
+        if enc is None:
+            return None
+        beam = [int(tok["<bos>"]), *enc[0], int(tok["<eos>"])]
+        trace, _ = trace_draws(m, [beam])
+        return trace[0][2]
     except Exception:  # noqa: BLE001 - an unreadable skeleton flags nothing
         return None
 

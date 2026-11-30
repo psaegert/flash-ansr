@@ -500,3 +500,30 @@ def test_k_spec_epoch_suffix():
     assert a.min() >= 1 and b.min() >= 1 and a.max() <= 512 and b.max() <= 512
     assert (a == b).mean() < 0.01 and abs(a.mean() - b.mean()) < 15
     assert [assign_k(i, "uniform:1:512@e2") for i in ids[:50]] == list(b[:50])     # deterministic
+
+
+@needs_model
+def test_truth_key_flags_a_draw_of_the_true_law(tmp_path):
+    """A draw that IS the true law (the problem's own prompt around the encoded skeleton) carries the truth key, so
+    the fitting stage flags it in `draw_gt`; ordinary draws are not flagged."""
+    from flash_ansr import FlashANSR
+    from flash_ansr.datagen import fit as FIT
+    from flash_ansr.datagen import sample as S
+    from flash_ansr.prior import encode_candidate
+    raw = str(tmp_path / "raw")
+    S.run(MODEL, raw, n_problems=4, seed=73, k_spec="fixed:8", shard_problems=4, device="cpu", amp="fp32", overlap=False)
+    (name,) = os.listdir(raw)
+    w = FlashANSR.load(directory=MODEL, refine={"n_restarts": 1}, compute={"device": "cpu", "workers": 0})
+    m, tok = w.flash_ansr_model, w.flash_ansr_model.tokenizer
+    flagged = 0
+    for rec in shards.iter_raw_shard(os.path.join(raw, name)):
+        key = FIT._truth_key(m, rec["skeleton"])
+        enc = encode_candidate(rec["skeleton"].split(), engine=m.simplipy_engine, tokenizer=tok, wrap=False)
+        if key is None or enc is None:
+            continue
+        _b, before, after = tok.extract_expression_from_beam(list(rec["tokens"][0]))
+        gt_beam = list(before) + list(enc[0]) + list(after)
+        trace, _ = FIT.trace_draws(m, [gt_beam] + [list(t) for t in rec["tokens"]])
+        assert trace[0][2] == key                                   # the true law's draw carries the truth key
+        flagged += 1
+    assert flagged >= 3
