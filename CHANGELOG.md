@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed (SimpliPy 0.15)
 
-- **Requires SimpliPy 0.15 and symbolic-data 0.19.** SimpliPy 0.15 refuses every pre-0.15 rule file: the test
+- **Requires SimpliPy 0.15.1 and symbolic-data 0.19** (`simplipy>=0.15.1,<0.16`; 0.15.1 finds the fittable constants
+  of a formula written with a defined function such as `sqrt` or `logn`). SimpliPy 0.15 refuses every pre-0.15 rule file: the test
   configs and fixtures move to `acj-4-llm_0.15` (from `acj-4` / `acj-4-3`) and `acj-5-4-llm_0.15` (from `acj-5-4-llm`); the
   rule-free `base` engine still loads. The historical run configs keep the engines their models were trained with.
 - **The description length** is `complexity(e, certified=True, mode=Mode.f64)`: 0.15 dropped `canon=`, and f64 prices
@@ -25,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Fixed
+- **The refiner fits a formula written with a defined function** (`sqrt`, `logn`, `cot`, ...). It compiled
+  through `prefix_to_infix(..., realization=True)`, which leaves a defined head an unknown name, so every fit of
+  such a formula (a ground truth as its authors wrote it) failed as unrealizable. `Refiner` now compiles through
+  SimpliPy's `as_code`, which runs each defined function as its definition; for an expression without one the
+  compiled function is value-identical. Model vocabularies carry no defined head, so model candidates are unaffected.
 - **A one-token fraction is read as its nearest float.** The literal values of a training target (its ieee754 spans)
   and the refinement seeds read an exact rational `p/q` as `float(p) / float(q)`, three roundings that land an ulp or
   two off once `p` or `q` leaves 53 bits: `673107593011939307760027002528/810572757194796821120128085049` gave
