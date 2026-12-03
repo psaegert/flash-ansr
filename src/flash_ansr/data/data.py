@@ -31,7 +31,9 @@ from flash_ansr.data.serialization import (
     TARGET_DIALECT_TAGGED,
     TARGET_DIALECTS,
 )
+from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
+from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from symbolic_data import LampleChartonCatalog, ProblemSource
@@ -119,6 +121,7 @@ class FlashANSRDataset:
         predict_y_block: "dict[str, Any] | None" = None,
         residual_block: "dict[str, Any] | None" = None,
         mask_block: "dict[str, Any] | None" = None,
+        units_block: "dict[str, Any] | None" = None,
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
@@ -168,6 +171,25 @@ class FlashANSRDataset:
                     f"target_dialect 'tagged' requires the tagged delimiter tokens "
                     f"{list(TAGGED_DELIMITER_TOKENS)}, but the tokenizer is missing "
                     f"{missing_delimiters}."
+                )
+        # Every operator the catalog's engine knows must be in the vocabulary, and in the tagged dialect the bags of its
+        # max and min as well (SimpliPy 0.15 spells them <max> ... </max>, <min> ... </min>): simplification can produce
+        # an operator the catalog never samples -- on SimpliPy 0.15, 1 in 300 test-catalog draws carried an atan2
+        # nobody drew -- and an unknown target token kills the data worker mid-stream, where it surfaced only as a
+        # missing 'metadata' key. Refused here instead, by name.
+        engine = getattr(getattr(source, "catalog", None), "simplipy_engine", None)
+        if engine is not None:
+            engine_tokens = set(engine.operator_arity)
+            if target_dialect == TARGET_DIALECT_TAGGED:
+                for operator, bag in (("max", ("<max>", "</max>")), ("min", ("<min>", "</min>"))):
+                    if operator in engine_tokens:
+                        engine_tokens.update(bag)
+            missing_engine_tokens = sorted(token for token in engine_tokens if token not in tokenizer)
+            if missing_engine_tokens:
+                raise ValueError(
+                    f"The tokenizer has no token for {missing_engine_tokens}, which the catalog's engine can put into a "
+                    "target (simplification may produce any engine operator, sampled or not). Add them to the "
+                    "tokenizer's operators."
                 )
         self.target_dialect = target_dialect
         # v24 task blocks (owner ruling 2026-08-24): the optional <complexity> block and the
@@ -221,6 +243,12 @@ class FlashANSRDataset:
                     "mask_block requires target_dialect='tagged': the per-slot site walk "
                     "is defined on the tagged canonical (the explicit path's site filters "
                     "diverge on np.pi/np.e and would break slot alignment).")
+        # Units augmentation (owner rulings 2026-10-08/09; flash_ansr.data.units): a change of units along
+        # the law's own dimensional symmetry. The dimension inference reads the TAGGED canonical target.
+        self.units_block = validate_units_block(units_block)
+        if self.units_block is not None and target_dialect != TARGET_DIALECT_TAGGED:
+            raise ValueError("units_block requires target_dialect='tagged': the law's dimensions are inferred "
+                             "on the tagged canonical target.")
         if (self.complexity_block is not None or self.predict_y_block is not None
                 or self.mask_block is not None or self.residual_block is not None):
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
@@ -252,6 +280,7 @@ class FlashANSRDataset:
             predict_y_block=self.predict_y_block,
             residual_block=self.residual_block,
             mask_block=self.mask_block,
+            units_block=self.units_block,
         )
         self._preprocessor_prompt_config = (
             copy.deepcopy(preprocessor.prompt_config) if preprocessor is not None else None
@@ -334,6 +363,9 @@ class FlashANSRDataset:
             catalog_spec = catalog_cfg
 
         source_obj = ProblemSource({"catalog": catalog_spec, "sampling": source_cfg.get("sampling", {})})
+        # The holdout family key the catalog config names must be the one symbolic-data built (an older
+        # symbolic-data ignores the key and builds the legacy holdout); see flash_ansr.data.holdout_family.
+        check_holdout_family(catalog_cfg, source_obj.catalog, where="dataset")
 
         # The catalog's `simplify` is symbolic-data's parameter, which flash-ansr only passes
         # through -- and symbolic-data still offers its own `simplify='sympy'` skeleton path.
@@ -380,6 +412,7 @@ class FlashANSRDataset:
             predict_y_block=config_.get("predict_y_block"),
             residual_block=config_.get("residual_block"),
             mask_block=config_.get("mask_block"),
+            units_block=config_.get("units_block"),
         )
 
     def save(
@@ -800,7 +833,8 @@ class FlashANSRDataset:
                 # they were shipped in the payload and read by nobody). Monotone sums
                 # over the run, logged by the trainer.
                 for counter_key in ("n_skipped_task_blocks",
-                                    "n_dropped_nonfinite", "n_dropped_truncation"):
+                                    "n_dropped_nonfinite", "n_dropped_truncation",
+                                    *UNITS_COUNTER_KEYS):
                     value = metadata_and_constants.get(counter_key)
                     if value is not None:
                         self.stream_counters[counter_key] = (

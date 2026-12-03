@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-04
+
+### Changed (SimpliPy 0.15)
+
+- **Requires SimpliPy 0.15.1 and symbolic-data 0.19** (`simplipy>=0.15.1,<0.16`; 0.15.1 finds the fittable constants
+  of a formula written with a defined function such as `sqrt` or `logn`). SimpliPy 0.15 refuses every pre-0.15 rule file: the test
+  configs and fixtures move to `acj-4-llm_0.15` (from `acj-4` / `acj-4-3`) and `acj-5-4-llm_0.15` (from `acj-5-4-llm`); the
+  rule-free `base` engine still loads. The historical run configs keep the engines their models were trained with.
+- **The description length** is `complexity(e, certified=True, mode=Mode.f64)`: 0.15 dropped `canon=`, and f64 prices
+  in its own canonical reading (the old default canon). The values move with 0.15's prices; the ranking's currency is
+  not comparable across the bump.
+- **The Bessel order is a typed literal** (`TYPED_ROLES` adds `masking.Role.ORDER`, as SimpliPy 0.15 types it).
+- **A training vocabulary must cover every engine operator** (and, in the tagged dialect, the `<max>`/`<min>` bags of
+  an engine with max/min): simplification can produce an operator the catalog never samples, and an unknown target
+  token used to kill a data worker mid-stream. `FlashANSRDataset` refuses such a tokenizer at construction, by name.
+  The test tokenizer gains SimpliPy 0.15's 13 operators and `rootn`; T8.3's gains the `<max>`/`<min>` delimiters.
+- `explicit_constant_placeholders` lost `convert_numbers_to_constant=`: refinement drops the keyword (no change), and
+  `convert_data` spells out the digit-only conversion it relied on.
+- Two 0.14-migration specimens are a strict xfail until re-pinned on 0.15's canonical form.
+
 ### Changed
 - **`SoftmaxSamplingConfig.max_len` defaults to the model's own limit.** The default was 64 tokens (prompt
   included), and a draw that had not ended by then was cut off and failed validity. On T8-120M (its step-1.2M
@@ -15,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cost is the time the genuinely long draws take. Pass an integer to keep a fixed cap.
 
 ### Fixed
+- **The refiner fits a formula written with a defined function** (`sqrt`, `logn`, `cot`, ...). It compiled
+  through `prefix_to_infix(..., realization=True)`, which leaves a defined head an unknown name, so every fit of
+  such a formula (a ground truth as its authors wrote it) failed as unrealizable. `Refiner` now compiles through
+  SimpliPy's `as_code`, which runs each defined function as its definition; for an expression without one the
+  compiled function is value-identical. Model vocabularies carry no defined head, so model candidates are unaffected.
 - **A one-token fraction is read as its nearest float.** The literal values of a training target (its ieee754 spans)
   and the refinement seeds read an exact rational `p/q` as `float(p) / float(q)`, three roundings that land an ulp or
   two off once `p` or `q` leaves 53 bits: `673107593011939307760027002528/810572757194796821120128085049` gave

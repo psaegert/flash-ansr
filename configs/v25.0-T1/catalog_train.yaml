@@ -6,6 +6,10 @@ type: lample_charton
 simplipy_engine: 'acj-4'
 # Validation is a fresh stream from THIS catalog (see dataset_val.yaml), not a frozen
 # artifact, so nothing beyond the benchmark pools below needs excluding.
+# The holdout family key (symbolic-data catalog key `holdout_family`). This catalog predates 2026-11-28, when
+# symbolic-data's default became `precise`; it keeps the legacy key it was written for, so that a newer symbolic-data
+# regenerates the same corpus and srbf's decontamination check verifies that key.
+holdout_family: legacy
 holdout_pools: [
   # Every benchmark srbf may evaluate on. The training run must never see any of them, and
   # `holdout_pools` is baked into the corpus, so this list IS the commitment to an evaluation

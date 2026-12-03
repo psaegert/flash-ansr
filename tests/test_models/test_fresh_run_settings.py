@@ -22,6 +22,7 @@ PLAIN_DEFAULTS = {
     "decoder_data_mode", "decoder_block_cross_attn_norm", "decoder_cross_attn_kv_norm", "decoder_use_rope_cross_attn",
     "decoder_use_xsa_self_attn", "decoder_block_norm_position", "encoder_block_norm_position", "optional_condition",
     "null_memory_init_seed", "outlier_head", "head_pre_logits_norm", "decoder_data_norm",
+    "decoder_self_attn_gate", "decoder_cross_attn_gate",
 }
 T8_1_SIZES = ("3M", "20M", "120M")
 
@@ -47,7 +48,7 @@ def test_every_defaulted_model_key_is_classified():
     assert set(FRESH_RUN_SETTINGS) <= keys, "every registered fix is read by from_config"
 
 
-def _model(config_dir: str, engine: str = "acj-4-3") -> FlashANSRModel:
+def _model(config_dir: str, engine: str = "acj-4-llm_0.15") -> FlashANSRModel:
     # The engine is irrelevant to what is checked here; the suite's small one keeps the test fast.
     config = load_config(get_path("configs", config_dir, "model.yaml"))
     config["simplipy_engine"] = engine
