@@ -406,6 +406,7 @@ class TestUnpriceable:
     stays honest if simplipy's tokeniser changes.
     """
 
+    @pytest.mark.skip(reason="acj-5-4-llm_0.15 is not published yet; unskip once its rule file is released")
     @pytest.mark.parametrize("bad", ["inf", "nan", "-inf"])
     def test_non_finite_constants_are_what_actually_raise(self, bad: str) -> None:
         """The realistic trigger: a fit that passes valid_fit but carries inf/nan.
