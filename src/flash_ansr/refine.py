@@ -17,7 +17,7 @@ from scipy.optimize import curve_fit, minimize, OptimizeWarning, least_squares
 from simplipy import SimpliPyEngine
 
 from simplipy import masking
-from simplipy.utils import codify, explicit_constant_placeholders as identify_constants, is_constant_placeholder
+from simplipy.utils import explicit_constant_placeholders as identify_constants, is_constant_placeholder
 from symbolic_data.token_ops import apply_variable_mapping
 from flash_ansr.utils.skeleton import fraction_float
 from flash_ansr.utils.tensor_ops import pad_input_set
@@ -281,15 +281,21 @@ class Refiner:
         self.input_expression = expression
         self.refine_scope = refine_scope
         self.slot_indices = refinement_slots(list(expression), self.simplipy_engine, refine_scope)
-        self.executable_prefix_expression = self.simplipy_engine.operators_to_realizations(self.input_expression)
+        # What runs: SimpliPy's realization notation, where a defined function (``sqrt``, ``logn``, ...) is written as the
+        # callables of its definition (``operators_to_realizations`` alone would leave it as an unknown name).
+        self.executable_prefix_expression = self.simplipy_engine.to_realization(self.input_expression)
         # Abstract exactly the scoped slots, then let simplipy's MECHANICAL helper name them
         # (its deprecated digit-only conversion is what used to free `2` in `pow x1 2`).
         abstracted = [('<constant>' if i in set(self.slot_indices) else tok) for i, tok in enumerate(self.input_expression)]
         self.prefix_expression_with_constants, self.constants_symbols = identify_constants(abstracted)
-        self.code_string = self.simplipy_engine.prefix_to_infix(self.prefix_expression_with_constants, realization=True)
+        self.code_string = self.simplipy_engine.prefix_to_infix(
+            self.simplipy_engine.to_realization(self.prefix_expression_with_constants), realization=True)
 
-        self.expression_code = codify(
-            code_string=self.code_string,
+        # SimpliPy's compile entry (``as_code``): it compiles each defined function as its definition, as every
+        # evaluation in SimpliPy 0.15 does, so a formula written with ``sqrt`` (a ground truth as its authors wrote it)
+        # is fitted like any other.
+        self.expression_code = self.simplipy_engine.as_code(
+            self.prefix_expression_with_constants,
             variables=[f'x{i + 1}' for i in range(n_inputs)] + self.constants_symbols
         )
 
