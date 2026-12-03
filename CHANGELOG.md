@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-04
+
 ### Changed (SimpliPy 0.15)
 
 - **Requires SimpliPy 0.15.1 and symbolic-data 0.19** (`simplipy>=0.15.1,<0.16`; 0.15.1 finds the fittable constants
