@@ -119,9 +119,13 @@ def _fit_pysr_candidate(prefix: list[str], X: np.ndarray, y: np.ndarray, *, engi
         return None
     abstracted = ["<constant>" if i in set(slots) else tok for i, tok in enumerate(prefix)]
     # the canonical member of the fitted candidate, as flash-ansr emits its own (a factor the fit made
-    # cancel, a constant the fit made fold): the price is the class price either way
+    # cancel, a constant the fit made fold): the price is the class price either way. A collapse that
+    # merges constants is fitted again as itself, as flash-ansr's own candidates are (the loss the pool
+    # entry's FVU is taken from must be the merged form's, not where the longer form's fit stopped).
     refiner, abstracted, _changed, _same = canonicalize_fitted(
-        engine, refiner, abstracted, X, n_variables=int(X.shape[1]), refine_scope=fit["refine_scope"])
+        engine, refiner, abstracted, X, n_variables=int(X.shape[1]), refine_scope=fit["refine_scope"],
+        y=y, method=fit["method"], p0_noise=fit["p0_noise"], p0_noise_kwargs=fit["p0_noise_kwargs"],
+        n_restarts=int(fit["n_restarts"]), seed=None)
     return refiner, list(abstracted)
 
 

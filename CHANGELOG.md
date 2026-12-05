@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A fitted candidate whose canonical form merges constants is fitted again as that form.** When the fitted
+  constants let SimpliPy collapse a candidate to a form with fewer constants (`x1 / (c1 * c2 * c3 * x2)` ->
+  `c * x1 / x2`), the emitted candidate carried the merged values from the longer form's fit, wherever that fit had
+  stopped. Constants that enter only through their product make a degenerate fit, which can stop far from the
+  optimum: on Coulomb's law the three-constant product stops at an FVU near 2 from every start tried, while the
+  one-constant form fits it exactly. `canonicalize_fitted` now takes the targets and the candidate's refine
+  settings (`y`, `method`, `p0_noise`, `p0_noise_kwargs`, `n_restarts`, `seed`). After a merge, it fits the
+  canonical form twice, once warm from the merged values and once with the candidate's restart search, and keeps
+  the lowest loss of those two fits and the carried one. So a merge never makes a fit worse.
+  - The refine worker takes the candidate's loss, FVU and score after this step.
+  - The hybrid's PySR candidates take the same path.
+  - A collapse that keeps or grows the number of constants carries its fit as before.
+  - So does the canonical spelling of the constant ladder's winning variant, which was chosen on its own fit.
+  - With a seed, the refit is reproducible and leaves numpy's global stream where it was.
+
 ## [0.20.0] - 2026-12-04
 
 ### Changed (SimpliPy 0.15)
