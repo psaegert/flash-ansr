@@ -240,7 +240,9 @@ _price_realized = price_realized   # the private spelling, kept for the refine w
 
 
 def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequence[str], X: np.ndarray, *,
-                        n_variables: int, refine_scope: RefineScope = DEFAULT_REFINE_SCOPE
+                        n_variables: int, refine_scope: RefineScope = DEFAULT_REFINE_SCOPE,
+                        y: np.ndarray | None = None, method: str = 'curve_fit_lm', p0_noise: Any = 'normal',
+                        p0_noise_kwargs: Any = None, n_restarts: int = 1, seed: int | None = None
                         ) -> tuple[Refiner, list[str], bool, bool]:
     """The fitted candidate in simplipy's canonical form: the expression the certified price describes.
 
@@ -254,7 +256,10 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     Realizes the fit, simplifies the realized tokens, re-abstracts the canonical form's fittable literals
     into ``<constant>`` slots under ``refine_scope`` (typed literals stay verbatim, so a fitted exponent
     that folded to ``2`` becomes the literal ``2``), carries the values over as the one fit (the loss is
-    the fitted one; no covariance) and verifies the prediction on ``X`` is unchanged. Returns
+    the fitted one; no covariance) and verifies the prediction on ``X`` is unchanged. When the collapse merged
+    constants and the targets ``y`` are given, the canonical form is also fitted as itself, with ``method``,
+    ``p0_noise``, ``p0_noise_kwargs``, ``n_restarts`` and ``seed`` as the candidate's own refine used them, and the
+    lowest loss is kept (:func:`_refit_merged`); without ``y`` the carried values stand. Returns
     ``(refiner, expression, changed, same_slot_count)``: the input pair unchanged when the canonical form
     is not strictly shorter than the realized one (a re-spelling, not a collapse), when a slot value is
     not a plain number, when the carried refiner is not valid or when the prediction differs on a
@@ -295,7 +300,57 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
         return refiner, tokens, False, True
     if y_old.shape != y_new.shape or not np.allclose(y_old, y_new, rtol=1e-9, atol=1e-12, equal_nan=True):
         return refiner, tokens, False, True
+    if y is not None and 0 < values.size < old_values.size:   # no slot left: nothing to fit, the carried loss is exact
+        carried = _refit_merged(simplipy_engine, carried, canonical, values, loss, X, y, n_variables=int(n_variables),
+                                method=method, p0_noise=p0_noise, p0_noise_kwargs=p0_noise_kwargs,
+                                n_restarts=n_restarts, seed=seed)
     return carried, canonical, True, values.size == old_values.size
+
+
+def _refit_merged(simplipy_engine: Any, carried: Refiner, canonical: Sequence[str], values: np.ndarray, loss: float,
+                  X: np.ndarray, y: np.ndarray, *, n_variables: int, method: str, p0_noise: Any, p0_noise_kwargs: Any,
+                  n_restarts: int, seed: int | None) -> Refiner:
+    """The merged canonical form fitted as itself; the best of that and the carried fit.
+
+    A collapse that merges constants (``x1 / (c1 * c2 * c3 * x2)`` -> ``c * x1 / x2``) leaves a smaller fitting
+    problem than the one the refiner solved, and the carried values are wherever that fit stopped. Constants that
+    enter only through their product make a degenerate fit (every set of values with the same product gives the
+    same curve), and it can stop far from the optimum: on Coulomb's law, ``x1 / (c1 * c2 * c3 * x2)`` stops at an
+    FVU near 2 from every start tried, while the merged ``c * x1 / x2`` fits it exactly. So the canonical form is
+    fitted twice -- a warm restart from the carried values, and the candidate's own restart search -- and the
+    lowest loss among those two fits and the carried one is kept: a merge never makes a fit worse. Where the
+    canonical form is still hard to fit (``x1 / (c * x2)``, or a ratio of two constants), the carried fit can stay
+    the best of the three.
+
+    With a ``seed``, the restart search draws from a stream seeded by it and the canonical tokens
+    (:func:`_candidate_refine_seed`), and the caller's numpy stream is restored afterwards, so a seeded refine is
+    reproducible and what runs after it (the constant ladder) sees the stream it saw before. Without a seed the
+    fits draw from numpy's global stream, as an unseeded refine does.
+    """
+    best, best_loss = carried, float(loss)
+    state = None
+    if seed is not None:
+        state = np.random.get_state()
+        np.random.seed(_candidate_refine_seed(seed, ('canonical', *canonical)))
+    try:
+        attempts = ((np.asarray(values, dtype=float), None, None, 1),
+                    (None, p0_noise, p0_noise_kwargs, max(1, int(n_restarts))))
+        for start, noise, noise_kwargs, restarts in attempts:
+            refit = Refiner(simplipy_engine=simplipy_engine, n_variables=int(n_variables))
+            try:
+                refit.fit(list(canonical), X, y, p0=start, p0_noise=noise, p0_noise_kwargs=noise_kwargs,
+                          n_restarts=restarts, method=method, converge_error='ignore', refine_scope='placeholders')
+            except Exception:  # noqa: BLE001 - a refit that cannot run leaves the carried fit
+                continue
+            if not refit.valid_fit or not refit.all_constants_values:
+                continue
+            refit_loss = float(refit.all_constants_values[0][-1])
+            if np.isfinite(refit_loss) and (not np.isfinite(best_loss) or refit_loss < best_loss):
+                best, best_loss = refit, refit_loss
+    finally:
+        if state is not None:
+            np.random.set_state(state)
+    return best
 
 
 def _serialize_fits(refiner: Refiner) -> list[tuple[np.ndarray, np.ndarray | None, float]]:
@@ -381,6 +436,9 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
     variant_refiner, variant_expression = variant['refiner'], list(variant['expression'])
     variant_constant_count, variant_complexity = variant['constant_count'], variant['complexity']
     variant_score = variant['score']
+    # No `y` here, so no refit of a merge: the ladder chose this variant on its own fit (its fvu, mdl and
+    # score decided the round), and the canonical spelling of the winner must carry that fit, not a new one.
+    # The fit of a merged form happens upstream, where the ladder's starting point is canonicalized.
     try:
         carried, canonical, canonicalized, _same = canonicalize_fitted(
             simplipy_engine, variant_refiner, variant_expression, X,
@@ -649,17 +707,20 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
             raise ConvergenceError("The optimization did not converge")
         return None, warning
 
-    loss = float(refiner._all_constants_values[0][-1])
-    sample_count = int(y.shape[0])
-    fvu = FlashANSR._compute_fvu(loss, sample_count, payload['y_variance'])
-
     # The fitted candidate in canonical form (owner 2026-09-11): the constants the refiner chose can make
     # a spelling collapsible that the skeleton was not, and the certified price already prices that
     # collapsed form -- so it is the collapsed form that gets emitted (and that the ladder starts from).
+    # A collapse that merges constants is fitted again as itself (canonicalize_fitted with `y`): the carried
+    # values are only where the fit of the longer form stopped, so the loss, FVU and score are taken after it.
     expression_as_fitted = list(payload['expression'])
     refiner, canonical_expression, canonicalized, same_slots = canonicalize_fitted(
         simplipy_engine, refiner, expression_as_fitted, X,
-        n_variables=int(payload['n_variables']), refine_scope=payload.get('refine_scope', DEFAULT_REFINE_SCOPE))
+        n_variables=int(payload['n_variables']), refine_scope=payload.get('refine_scope', DEFAULT_REFINE_SCOPE),
+        y=y, method=payload['method'], p0_noise=payload['p0_noise'], p0_noise_kwargs=payload['p0_noise_kwargs'],
+        n_restarts=payload['n_restarts'], seed=payload.get('seed'))
+    loss = float(refiner._all_constants_values[0][-1])
+    sample_count = int(y.shape[0])
+    fvu = FlashANSR._compute_fvu(loss, sample_count, payload['y_variance'])
     if canonicalized:
         payload['expression'] = canonical_expression
         payload['constant_count'] = 0
