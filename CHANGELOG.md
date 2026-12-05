@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-05
+
 ### Fixed
 - **A fitted candidate whose canonical form merges constants is fitted again as that form.** When the fitted
   constants let SimpliPy collapse a candidate to a form with fewer constants (`x1 / (c1 * c2 * c3 * x2)` ->
