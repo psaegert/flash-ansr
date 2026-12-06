@@ -19,7 +19,7 @@ PySR runs its search in Julia, which it downloads and compiles on first use (a f
 from flash_ansr import FlashANSR
 from flash_ansr.hybrid import HybridRegressor
 
-model = FlashANSR.load("psaegert/flash-ansr-v25.0-T8-20M")   # any Flash-ANSR model
+model = FlashANSR.load("psaegert/flash-ansr-v25.0-T8-20M")   # any Flash-ANSR model (the v25.0-T8 models need flash-ansr 0.19.1, see Getting Started)
 hybrid = HybridRegressor(model)
 
 result = hybrid.fit(X, y)          # 1024 draws, then 64 PySR iterations

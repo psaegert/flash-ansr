@@ -11,6 +11,7 @@ from torch import nn
 from tqdm import tqdm
 
 from simplipy import SimpliPyEngine
+from simplipy.compat import IncompatibleArtifactError
 
 from flash_ansr.utils.config_io import load_config, save_config
 from flash_ansr.utils.paths import substitute_root_path
@@ -27,6 +28,25 @@ from flash_ansr.utils.generation import validate_simplify
 
 ValueFunction: TypeAlias = Callable[[Tuple[int, ...]], float]
 TerminalFunction: TypeAlias = Callable[[Tuple[int, ...]], bool]
+
+# The install that loads models trained with SimpliPy 0.14's rules, such as the published v25.0-T8 models.
+LEGACY_ENGINE_INSTALL = 'pip install "flash-ansr==0.19.1" "simplipy==0.14.8"'
+
+
+def engine_refusal_message(engine: Any, refusal: Exception) -> str:
+    """What to do when SimpliPy refuses a model's engine: SimpliPy's reason, then the install the model needs.
+
+    SimpliPy's own message may suggest loading another engine instead. For a model that is the wrong fix: a model
+    is trained with one engine's canonical forms, and under another engine's rules it gives other answers. So the
+    message names the install that loads the engine the model was trained with.
+    """
+    import simplipy
+    import flash_ansr
+    return (f"{refusal}\n\nThis model was trained with the SimpliPy engine {engine!r}, which simplipy "
+            f"{simplipy.__version__} (flash-ansr {flash_ansr.__version__}) does not load. A model gives its answers "
+            f"only with the engine it was trained with, so do not load another engine for it. Models trained with "
+            f"SimpliPy 0.14's rules, such as the published v25.0-T8 models, load with:\n    {LEGACY_ENGINE_INSTALL}")
+
 
 # Engagement counter for the static-decode path: incremented every time `_sample_top_kp_static` runs.
 # Gates read this to PROVE the static path actually engaged (vs `static_decode` silently failing to
@@ -484,7 +504,10 @@ class FlashANSRModel(nn.Module):
             if config_["simplipy_engine"].startswith('.'):
                 config_["simplipy_engine"] = os.path.join(os.path.dirname(config), config_["simplipy_engine"])
 
-        simplipy_engine = SimpliPyEngine.load(config_["simplipy_engine"], install=True)
+        try:
+            simplipy_engine = SimpliPyEngine.load(config_["simplipy_engine"], install=True)
+        except IncompatibleArtifactError as refusal:
+            raise IncompatibleArtifactError(engine_refusal_message(config_["simplipy_engine"], refusal)) from refusal
         tokenizer = Tokenizer.from_config(config_["tokenizer"])
 
         return cls(

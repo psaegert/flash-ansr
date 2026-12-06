@@ -9,10 +9,21 @@ pip install flash-ansr
 This also pulls in `symbolic-data` and `simplipy` automatically, so no manual sequencing is needed. Check the installed version with `flash_ansr.__version__`.
 
 ## Download a checkpoint
+
+> **The published models need flash-ansr 0.19.1.** The v25.0-T8 models were trained with SimpliPy 0.14's rules.
+> flash-ansr 0.20 uses SimpliPy 0.15, which does not load them, so `FlashANSR.load` stops with an error that names
+> this install. To run them, install
+>
+> ```sh
+> pip install "flash-ansr==0.19.1" "simplipy==0.14.8"
+> ```
+>
+> and the examples below run unchanged. Models for flash-ansr 0.20 are coming soon.
+
 ```bash
 flash_ansr install psaegert/flash-ansr-v25.0-T8-20M
 ```
-The reference checkpoint for this release is [`psaegert/flash-ansr-v25.0-T8-20M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-20M) (23.7M parameters, trained with `configs/v25.0-T8-20M`). The same series has a [3M](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-3M) checkpoint for CPU-bound use and a [120M](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-120M) checkpoint for a GPU; all three run every example on this page unchanged.
+The reference checkpoint for this release is [`psaegert/flash-ansr-v25.0-T8-20M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-20M) (23.7M parameters, trained with `configs/v25.0-T8-20M`). The same series has a [3M](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-3M) checkpoint for CPU-bound use and a [120M](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-120M) checkpoint for a GPU; all three run every example on this page unchanged with flash-ansr 0.19.1 (see above).
 By default models are cached under `./models/` relative to the package root and can be uninstalled with `flash_ansr remove <repo>`.
 Models can also be managed with the Python API via `flash_ansr.model.manage.install_model` and `flash_ansr.model.manage.remove_model`, and `flash_ansr.get_path('models', repo)` resolves the cached directory.
 
