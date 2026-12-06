@@ -26,6 +26,16 @@ Flash-ANSR is a library for **amortized neural symbolic regression**: load a pre
 
 Requires Python >= 3.12.
 
+> **The published models need flash-ansr 0.19.1.** The v25.0-T8 models were trained with SimpliPy 0.14's rules.
+> flash-ansr 0.20 uses SimpliPy 0.15, which does not load them, so `FlashANSR.load` stops with an error that names
+> this install. To run them, install
+>
+> ```sh
+> pip install "flash-ansr==0.19.1" "simplipy==0.14.8"
+> ```
+>
+> and the examples below run unchanged. Models for flash-ansr 0.20 are coming soon.
+
 ```sh
 pip install flash-ansr
 flash_ansr install psaegert/flash-ansr-v25.0-T8-20M   # the reference checkpoint (see "Models")
@@ -86,7 +96,7 @@ Explore more in the [Demo Notebook](https://github.com/psaegert/flash-ansr/blob/
 
 # Models
 
-The v25.0-T8 series: one recipe and one data prior at three sizes. Pick by the hardware you have; every one of them runs the examples above unchanged.
+The v25.0-T8 series: one recipe and one data prior at three sizes. Pick by the hardware you have; every one of them runs the examples above unchanged with flash-ansr 0.19.1 (see [Usage](#usage)).
 
 | Checkpoint | Parameters | Training | Notes |
 |---|---|---|---|

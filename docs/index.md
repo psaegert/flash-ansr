@@ -12,6 +12,16 @@ Flash Amortized Neural Symbolic Regression combines a SetTransformer encoder, Tr
 ## Quick inference
 Requires Python >= 3.12.
 
+> **The published models need flash-ansr 0.19.1.** The v25.0-T8 models were trained with SimpliPy 0.14's rules.
+> flash-ansr 0.20 uses SimpliPy 0.15, which does not load them, so `FlashANSR.load` stops with an error that names
+> this install. To run them, install
+>
+> ```sh
+> pip install "flash-ansr==0.19.1" "simplipy==0.14.8"
+> ```
+>
+> and the examples below run unchanged. Models for flash-ansr 0.20 are coming soon.
+
 ```bash
 pip install flash-ansr
 flash_ansr install psaegert/flash-ansr-v25.0-T8-20M

@@ -6,6 +6,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-06
+
+### Fixed
+- **The published v25.0-T8 models need flash-ansr 0.19.1, and the error and the docs now say so.** These models were
+  trained with SimpliPy 0.14's rules: their engine, `acj-5-4-llm`, was mined by simplipy 0.14.0. flash-ansr 0.20 uses
+  SimpliPy 0.15, which loads only rule files mined by 0.15 or later, so `FlashANSR.load` refused every published
+  model, and the 0.20 README quickstart failed at that step. SimpliPy's error suggests loading its 0.15 engine
+  instead, which would change the model's answers.
+  - `FlashANSRModel.from_config`, and with it `FlashANSR.load`, now raises an `IncompatibleArtifactError` that keeps
+    SimpliPy's reason and adds the install that loads these models:
+    `pip install "flash-ansr==0.19.1" "simplipy==0.14.8"`. simplipy 0.14.8 is the 0.14 line's security release.
+  - The README, Getting Started, the docs index and the hybrid guide say the same. The quickstart runs unchanged with
+    that install.
+  - Models for flash-ansr 0.20 are coming soon.
+
 ## [0.20.1] - 2026-12-05
 
 ### Fixed
