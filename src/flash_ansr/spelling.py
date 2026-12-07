@@ -129,10 +129,16 @@ def _int_token(value: int) -> str:
     return str(int(value))
 
 
-def _rational_tokens(fraction: Fraction) -> tuple[str, ...]:
+def _fraction_token(fraction: Fraction) -> str:
+    """An exact rational as ONE numeral token (``4/9``, ``-4/9``), as simplipy >= 0.15.2 writes every
+    number; an integer as itself."""
     if fraction.denominator == 1:
-        return (_int_token(fraction.numerator),)
-    return ('/', _int_token(fraction.numerator), _int_token(fraction.denominator))
+        return _int_token(fraction.numerator)
+    return f'{_int_token(fraction.numerator)}/{_int_token(fraction.denominator)}'
+
+
+def _rational_tokens(fraction: Fraction) -> tuple[str, ...]:
+    return (_fraction_token(fraction),)
 
 
 def _convergents(value: float, max_denominator: int) -> list[Fraction]:
@@ -253,16 +259,13 @@ def spelling_menu(value: float, config: ConstantLadderConfig, tolerance: float |
             elif fraction.numerator == 1:
                 tokens = ('/', name, _int_token(fraction.denominator))
             else:
-                tokens = ('*', '/', _int_token(fraction.numerator), _int_token(fraction.denominator), name)
+                tokens = ('*', _fraction_token(fraction), name)
             offer(tokens, float(fraction) * s, 'special')
         # value ~ p / (q * s)
         ratio = value * s
         fraction = Fraction(ratio).limit_denominator(config.special_max_denominator)
         if fraction != 0 and abs(fraction.numerator) <= config.special_max_numerator and _surprising_enough(ratio, fraction, config):
-            if fraction.denominator == 1:
-                tokens = ('/', _int_token(fraction.numerator), name)
-            else:
-                tokens = ('/', _int_token(fraction.numerator), '*', _int_token(fraction.denominator), name)
+            tokens = ('/', _fraction_token(fraction), name)
             offer(tokens, float(fraction) / s, 'special')
     return menu
 

@@ -16,11 +16,13 @@ site keeps ONE shared behavior:
   binary-chain form is the classic prefix dialect the models were trained on.
 """
 import math
+import re
 import threading
 from fractions import Fraction
-from typing import TYPE_CHECKING, Iterable, cast
+from typing import TYPE_CHECKING, Any, Iterable, cast
 
 from simplipy import masking
+from simplipy.utils import is_numeric_string
 
 if TYPE_CHECKING:
     from simplipy import SimpliPyEngine
@@ -183,20 +185,44 @@ def simplify_realized(engine: "SimpliPyEngine", expression: list[str]) -> list[s
     return simplified
 
 
-def fraction_float(numerator: str, denominator: str) -> float:
-    """The float of the exact fraction ``numerator / denominator`` (integer spellings): the
-    NEAREST float, as Python's ``int / int`` gives it, and +-inf beyond float range.
+_INTEGER_SPELLING = re.compile(r'\s*[+-]?[0-9]+\s*')
 
-    ``float(p) / float(q)`` rounds three times and lands an ulp or two off once ``p`` or ``q``
-    leaves 53 bits. Components longer than Python's integer-string limit (4,300 digits) keep
-    that old reading."""
+
+def fraction_float(numerator: str, denominator: str) -> float:
+    """The float of the exact fraction ``numerator / denominator``: the NEAREST float, rounded once
+    from the exact value, and +-inf beyond float range. ``numerator`` is an integer spelling;
+    ``denominator`` is an integer or a terminating decimal, the fraction numeral simplipy >= 0.15.2
+    writes as one token (``1/1.01`` is 100/101).
+
+    ``float(p) / float(q)`` rounds up to three times and lands an ulp or two off once ``p`` or ``q``
+    leaves 53 bits, or once ``q`` is a decimal no float holds. Components longer than Python's
+    integer-string limit (4,300 digits) keep that old reading."""
     try:
-        return float(Fraction(int(numerator), int(denominator)))
+        if _INTEGER_SPELLING.fullmatch(denominator):
+            return float(Fraction(int(numerator), int(denominator)))
+        return float(Fraction(int(numerator)) / Fraction(denominator))
     except OverflowError:
         negative = numerator.lstrip().startswith('-') != denominator.lstrip().startswith('-')
         return -math.inf if negative else math.inf
     except ValueError:
         return float(numerator) / float(denominator)
+
+
+def numeral_value(token: Any) -> float | None:
+    """The float a NUMERAL token reads as, or ``None`` when ``token`` is not one (a variable, an
+    operator, ``np.pi``, ``<constant>``): the ONE reading every flash-ansr site uses for a number
+    token. A spelling Python's ``float()`` accepts reads exactly as ``float()`` reads it, as before.
+    A one-token fraction of SimpliPy's numeral grammar (``4/9``, ``-4/9``, ``3/2``, ``1/1.01``;
+    simplipy >= 0.15.2 writes every number as one token) reads as its nearest float, rounded once
+    from the exact value (:func:`fraction_float`), +-inf beyond float range."""
+    try:
+        return float(token)
+    except (TypeError, ValueError):
+        pass
+    if isinstance(token, str) and '/' in token and is_numeric_string(token):
+        numerator, _, denominator = token.partition('/')
+        return fraction_float(numerator, denominator)
+    return None
 
 
 def _literal_value(token: str) -> float:
@@ -268,11 +294,10 @@ def fittable_slots(engine: "SimpliPyEngine", expression: "list[str]") -> "list[b
     The v24 promptable-mask worker decides placeholding PER SLOT with this, rather
     than re-running ``engine.mask`` with collection: the slots are exactly the ones
     the byte serialization fills, and per-slot decisions keep the placeheld values
-    recoverable for the ``<predict_constants>`` block. Note the slot granularity is
-    the LITERAL SITE, not the degree of freedom: the tagged canonical spells an exact
-    rational structurally (``2.5`` is ``5 <div> 2``, two sites), so such a
-    coefficient masks into two placeholders -- the serialization's own premise,
-    inherited, not introduced here.
+    recoverable for the ``<predict_constants>`` block. The slot granularity is the
+    LITERAL SITE. Since simplipy 0.15.2 an exact rational is ONE numeral token in the
+    tagged canonical (``2.5`` is ``5/2``, one site, one placeholder); before, it was
+    ``5 <div> 2``, two sites for one degree of freedom.
     """
     sites = masking.literal_sites(list(expression), engine)
     return [masking.mask_fittable(value, role) is not None

@@ -10,7 +10,7 @@ from simplipy.utils import codify, explicit_constant_placeholders as identify_co
 
 from symbolic_data import LampleChartonCatalog  # Parse expressions with SimpliPyEngine.parse_infix_expression
 
-from flash_ansr.utils.skeleton import NonFiniteExpressionError, record_non_finite_drop, simplify_and_mask
+from flash_ansr.utils.skeleton import NonFiniteExpressionError, numeral_value, record_non_finite_drop, simplify_and_mask
 
 
 class _InvalidExpression(Exception):
@@ -159,13 +159,10 @@ def is_number(token: str) -> bool:
     Returns
     -------
     bool
-        True if the token is a number, False otherwise.
+        True if the token is a number, False otherwise: anything Python's ``float()`` reads, and a one-token
+        fraction of SimpliPy's numeral grammar (``3/2``, ``1/1.01``), which simplipy >= 0.15.2 writes.
     '''
-    try:
-        float(token)
-        return True
-    except ValueError:
-        return False
+    return numeral_value(token) is not None
 
 
 class SOOSEParser(TestSetParser):

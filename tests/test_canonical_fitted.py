@@ -49,14 +49,14 @@ def test_constants_fold_into_one_slot(engine):
 
 
 def test_a_respelling_is_not_a_collapse(engine):
-    """The canon writes an exact 1.5 as 3/2 (`/ * 3 sin x1 2`): longer, a different slot structure, the
-    ladder's business -- the fitted spelling stays."""
+    """The canon writes an exact 1.5 as 3/2 (`* 3/2 sin x1`, one token since simplipy 0.15.2): a re-spelling
+    of the same length, not a collapse, and the ladder's business -- the fitted spelling stays."""
     rng = np.random.default_rng(2)
     X = rng.uniform(-3, 3, (64, 1))
     y = 1.5 * np.sin(X[:, 0])
     expression = ["*", "<constant>", "sin", "x1"]
     fitted = _fit(engine, expression, X, y, [1.5])
-    assert list(engine.simplify(["*", "1.5", "sin", "x1"])) == ["/", "*", "3", "sin", "x1", "2"]
+    assert list(engine.simplify(["*", "1.5", "sin", "x1"])) == ["*", "3/2", "sin", "x1"]
     carried, canonical, changed, same_slots = canonicalize_fitted(engine, fitted, expression, X, n_variables=1)
     assert not changed and same_slots and carried is fitted and canonical == expression
 

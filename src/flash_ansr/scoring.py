@@ -24,6 +24,7 @@ import numpy as np
 import warnings
 
 from flash_ansr.utils.ieee754 import IEEE754_END_TOKEN, BYTE_TOKENS
+from flash_ansr.utils.skeleton import numeral_value
 
 #: Membership set for the expanded-span content alphabet. A frozenset, not the source tuple:
 #: is_constant_token runs per token on the scoring hot path, where a linear scan costs 16
@@ -142,7 +143,8 @@ def is_constant_token(token: str) -> bool:
 
     Recognises the ``<constant>`` placeholder, generated ``C_i`` symbols, a small set of named
     literals (signed/unsigned ``0``/``1``, ``np.pi``, ``np.e``, the float specials), any token
-    that parses as a Python ``float``, and the v24 ``ieee754_mixed`` constant forms: the compact
+    that parses as a Python ``float`` or is a one-token fraction (``4/9``, ``1/1.01``; simplipy
+    >= 0.15.2 writes every number as one token), and the v24 ``ieee754_mixed`` constant forms: the compact
     ``<float>`` token and the ``<ieee754>`` span OPENING tag. The byte tokens
     ``<h0>``..``<hf>`` and the closing ``</ieee754>`` tag deliberately do NOT count, so a whole
     10-token expanded span contributes exactly ONE constant to any per-token sum (the count
@@ -156,11 +158,7 @@ def is_constant_token(token: str) -> bool:
         return True
     if token in {'0', '1', '(-1)', 'np.pi', 'np.e', 'float("inf")', 'float("-inf")', 'float("nan")'}:
         return True
-    try:
-        float(token)
-        return True
-    except ValueError:
-        return False
+    return numeral_value(token) is not None
 
 
 def count_constants(expression: Iterable[str] | None) -> int:
@@ -206,11 +204,8 @@ PARETO_RANK_NOT_COMPUTED = -1
 
 
 def _parses_as_float(token: str) -> bool:
-    try:
-        float(token)
-    except (TypeError, ValueError):
-        return False
-    return True
+    """A numeral token: anything ``float()`` reads, or a one-token fraction (``3/2``, ``1/1.01``)."""
+    return numeral_value(token) is not None
 
 
 class RankingError(ValueError):

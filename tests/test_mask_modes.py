@@ -80,14 +80,15 @@ class TestPerSlotPolicies:
         from flash_ansr.utils.skeleton import fittable_slots
 
         # The worker's target dialect (symbolic-data's tagged_canonical) spells the
-        # exact rational 2.5 STRUCTURALLY as 5 <div> 2 -- two coefficient sites --
-        # while the exponent is one structural site. Slot granularity is the literal
-        # site (the serialization's own premise), and the policy decides per site:
-        # both coefficient halves fittable, the exponent kept.
+        # exact rational 2.5 as ONE numeral token, 5/2 (simplipy >= 0.15.2; before,
+        # 5 <div> 2 made it two fittable sites for one degree of freedom), and the
+        # exponent is one structural site. The policy decides per literal site: the
+        # coefficient fittable, the exponent kept.
         from symbolic_data.token_ops import tagged_canonical
         concrete = tagged_canonical(engine, engine.to_prefix("2.5*x1 + x2^3"))
+        assert "5/2" in concrete
         slots = fittable_slots(engine, list(concrete))
-        assert sorted(slots) == [False, True, True]
+        assert sorted(slots) == [False, True]
 
     def test_serializer_keeps_none_entries_as_placeholders(self) -> None:
         tokens = ["+", "<constant>", "<constant>"]
