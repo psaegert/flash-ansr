@@ -49,7 +49,7 @@ def test_constants_fold_into_one_slot(engine):
 
 
 def test_a_respelling_is_not_a_collapse(engine):
-    """The canon writes an exact 1.5 as 3/2 (`* 3/2 sin x1`, one token since simplipy 0.15.2): a re-spelling
+    """The canon writes an exact 1.5 as 3/2 (`* 3/2 sin x1`, one token since simplipy 0.16): a re-spelling
     of the same length, not a collapse, and the ladder's business -- the fitted spelling stays."""
     rng = np.random.default_rng(2)
     X = rng.uniform(-3, 3, (64, 1))

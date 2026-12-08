@@ -80,7 +80,7 @@ class TestPerSlotPolicies:
         from flash_ansr.utils.skeleton import fittable_slots
 
         # The worker's target dialect (symbolic-data's tagged_canonical) spells the
-        # exact rational 2.5 as ONE numeral token, 5/2 (simplipy >= 0.15.2; before,
+        # exact rational 2.5 as ONE numeral token, 5/2 (simplipy >= 0.16; before,
         # 5 <div> 2 made it two fittable sites for one degree of freedom), and the
         # exponent is one structural site. The policy decides per literal site: the
         # coefficient fittable, the exponent kept.

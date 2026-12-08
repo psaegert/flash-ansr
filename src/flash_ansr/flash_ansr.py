@@ -281,7 +281,7 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     slots = refinement_slots(simplified, simplipy_engine, refine_scope)
     slot_set = set(slots)
     canonical = ['<constant>' if i in slot_set else tok for i, tok in enumerate(simplified)]
-    # A merged slot is read with the shared numeral reader: simplipy >= 0.15.2 folds a fitted
+    # A merged slot is read with the shared numeral reader: simplipy >= 0.16 folds a fitted
     # ``c1 * x1 / c2`` into ONE literal that may be a fraction token (``* 4/9 x1``), which ``float()``
     # refuses -- reading it that way skipped exactly the merge this step exists for.
     slot_values = [numeral_value(simplified[i]) for i in slots]

@@ -191,7 +191,7 @@ _INTEGER_SPELLING = re.compile(r'\s*[+-]?[0-9]+\s*')
 def fraction_float(numerator: str, denominator: str) -> float:
     """The float of the exact fraction ``numerator / denominator``: the NEAREST float, rounded once
     from the exact value, and +-inf beyond float range. ``numerator`` is an integer spelling;
-    ``denominator`` is an integer or a terminating decimal, the fraction numeral simplipy >= 0.15.2
+    ``denominator`` is an integer or a terminating decimal, the fraction numeral simplipy >= 0.16
     writes as one token (``1/1.01`` is 100/101).
 
     ``float(p) / float(q)`` rounds up to three times and lands an ulp or two off once ``p`` or ``q``
@@ -213,7 +213,7 @@ def numeral_value(token: Any) -> float | None:
     operator, ``np.pi``, ``<constant>``): the ONE reading every flash-ansr site uses for a number
     token. A spelling Python's ``float()`` accepts reads exactly as ``float()`` reads it, as before.
     A one-token fraction of SimpliPy's numeral grammar (``4/9``, ``-4/9``, ``3/2``, ``1/1.01``;
-    simplipy >= 0.15.2 writes every number as one token) reads as its nearest float, rounded once
+    simplipy >= 0.16 writes every number as one token) reads as its nearest float, rounded once
     from the exact value (:func:`fraction_float`), +-inf beyond float range."""
     try:
         return float(token)
@@ -295,7 +295,7 @@ def fittable_slots(engine: "SimpliPyEngine", expression: "list[str]") -> "list[b
     than re-running ``engine.mask`` with collection: the slots are exactly the ones
     the byte serialization fills, and per-slot decisions keep the placeheld values
     recoverable for the ``<predict_constants>`` block. The slot granularity is the
-    LITERAL SITE. Since simplipy 0.15.2 an exact rational is ONE numeral token in the
+    LITERAL SITE. Since simplipy 0.16 an exact rational is ONE numeral token in the
     tagged canonical (``2.5`` is ``5/2``, one site, one placeholder); before, it was
     ``5 <div> 2``, two sites for one degree of freedom.
     """

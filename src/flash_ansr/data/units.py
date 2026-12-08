@@ -153,7 +153,7 @@ def _parse(tokens: Sequence[str], arity: dict[str, int]) -> _Node:
 
 def _fraction(tok: str) -> Fraction | None:
     """Exact value of a numeral token, else None. ``Fraction`` reads decimals and integer fractions
-    (``4/9``); a fraction over a terminating decimal (``1/1.01``, simplipy >= 0.15.2) is read as the
+    (``4/9``); a fraction over a terminating decimal (``1/1.01``, simplipy >= 0.16) is read as the
     exact quotient of its two parts."""
     if tok in PURE_SPECIALS:
         return None

@@ -144,7 +144,7 @@ def is_constant_token(token: str) -> bool:
     Recognises the ``<constant>`` placeholder, generated ``C_i`` symbols, a small set of named
     literals (signed/unsigned ``0``/``1``, ``np.pi``, ``np.e``, the float specials), any token
     that parses as a Python ``float`` or is a one-token fraction (``4/9``, ``1/1.01``; simplipy
-    >= 0.15.2 writes every number as one token), and the v24 ``ieee754_mixed`` constant forms: the compact
+    >= 0.16 writes every number as one token), and the v24 ``ieee754_mixed`` constant forms: the compact
     ``<float>`` token and the ``<ieee754>`` span OPENING tag. The byte tokens
     ``<h0>``..``<hf>`` and the closing ``</ieee754>`` tag deliberately do NOT count, so a whole
     10-token expanded span contributes exactly ONE constant to any per-token sum (the count

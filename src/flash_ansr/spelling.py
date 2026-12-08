@@ -130,7 +130,7 @@ def _int_token(value: int) -> str:
 
 
 def _fraction_token(fraction: Fraction) -> str:
-    """An exact rational as ONE numeral token (``4/9``, ``-4/9``), as simplipy >= 0.15.2 writes every
+    """An exact rational as ONE numeral token (``4/9``, ``-4/9``), as simplipy >= 0.16 writes every
     number; an integer as itself."""
     if fraction.denominator == 1:
         return _int_token(fraction.numerator)

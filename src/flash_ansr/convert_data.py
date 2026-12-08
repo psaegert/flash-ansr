@@ -160,7 +160,7 @@ def is_number(token: str) -> bool:
     -------
     bool
         True if the token is a number, False otherwise: anything Python's ``float()`` reads, and a one-token
-        fraction of SimpliPy's numeral grammar (``3/2``, ``1/1.01``), which simplipy >= 0.15.2 writes.
+        fraction of SimpliPy's numeral grammar (``3/2``, ``1/1.01``), which simplipy >= 0.16 writes.
     '''
     return numeral_value(token) is not None
 

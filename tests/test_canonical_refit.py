@@ -91,7 +91,7 @@ def test_a_worse_refit_is_not_taken(engine, coulomb, monkeypatch):
 def test_a_seeded_refit_is_deterministic_and_leaves_the_global_stream(engine):
     """`c1 * sin(c2 * c3 * x1)` merges to `c * sin(c * x1)`, whose fit is multimodal in the frequency, so the restart
     search decides the refit: the same seed gives the same bits, another seed other starts, and the caller's numpy
-    stream is where it was. (The Coulomb product merges to ONE constant under simplipy >= 0.15.2, a linear fit
+    stream is where it was. (The Coulomb product merges to ONE constant under simplipy >= 0.16, a linear fit
     every start solves to the same bits, so it cannot show the seed.)"""
     expression = ["*", "<constant>", "sin", "*", "*", "<constant>", "<constant>", "x1"]
     rng = np.random.default_rng(7)
@@ -120,7 +120,7 @@ def test_a_seeded_refit_is_deterministic_and_leaves_the_global_stream(engine):
 @pytest.mark.parametrize("expression, law, same_slots", [
     # `c1 * x2 + c2 * (x1 / x1)` -> `5/2 * x2 + 3/2`: shorter, two slots before and after
     (["+", "*", "<constant>", "x2", "*", "<constant>", "/", "x1", "x1"], lambda X: 2.5 * X[:, 1] + 1.5, True),
-    # `c * x1 / x1 + x2` -> `x2 + 5/2`: one slot before and after. Before simplipy 0.15.2 the canon wrote the exact
+    # `c * x1 / x1 + x2` -> `x2 + 5/2`: one slot before and after. Before simplipy 0.16 the canon wrote the exact
     # 2.5 as `/ 5 2`, two literal sites, so one slot became two; a fraction is one token now.
     (["+", "*", "<constant>", "/", "x1", "x1", "x2"], lambda X: 2.5 + X[:, 1], True),
 ])

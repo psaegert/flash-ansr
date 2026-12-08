@@ -7,7 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **Requires simplipy 0.15.2, which writes every number as one token.**
+- **Requires simplipy 0.16, which writes every number as one token.** The spelling first shipped in simplipy 0.15.2,
+  which was yanked on 2026-12-08 and returns as the 0.16 minor release.
   - Examples: `* 4/9 x1`, `pow x1 3/2`, `+ x1 1/1.01`. Before, a numeric ratio in a product stayed split
     (`/ * 4 x1 9`), so it held two literals for one degree of freedom.
   - The fraction numeral `p/q` has a numerator that is an integer and a denominator that is an integer or a
@@ -16,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **A fitted ratio of constants is refitted as one constant again.** Owner, 2026-12-06: "If a candidate turns out
   to have a fraction in it, if it is refined, it should be refined as a single parameter".
-  - Under simplipy 0.15.2, a fitted `c1 * x1 / c2` folds to one fraction literal (`* 4/9 x1`).
+  - Under the one-token spelling, a fitted `c1 * x1 / c2` folds to one fraction literal (`* 4/9 x1`).
   - `canonicalize_fitted` read that literal with `float()`, which refuses `4/9`. It treated the failure as a
     symbol slot and kept the two-constant fit, skipping the merge this step exists for. Slots are now read as
     numbers, so the candidate is refitted with one constant.
