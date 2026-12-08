@@ -23,6 +23,10 @@ PLAIN_DEFAULTS = {
     "decoder_use_xsa_self_attn", "decoder_block_norm_position", "encoder_block_norm_position", "optional_condition",
     "null_memory_init_seed", "outlier_head", "head_pre_logits_norm", "decoder_data_norm",
     "decoder_self_attn_gate", "decoder_cross_attn_gate",
+    # the T8.3 rehearsal's attention fix (owner 2026-12-05): an architecture under test, not an enforced fix
+    "decoder_attn_qk_norm", "encoder_attn_gate", "encoder_attn_qk_norm",
+    # error bars on x and y (owner 2026-12-05): a feature of the data, not a fix
+    "encoder_error_bars",
 }
 T8_1_SIZES = ("3M", "20M", "120M")
 

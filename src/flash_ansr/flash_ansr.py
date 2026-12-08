@@ -26,6 +26,8 @@ import numpy as np
 import pandas as pd
 import torch
 
+from flash_ansr.data.error_bars import assemble_data, bars_from_user, truncate_x_err
+from flash_ansr.preprocessing.prompt_serialization import complexity_form
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from flash_ansr.utils.weights import load_weights
 from tqdm import tqdm
@@ -84,7 +86,7 @@ class Result(TypedDict):
     function: Callable
     fits: list[tuple[np.ndarray, np.ndarray, float]]
     score: float
-    requested_complexity: int | float | None
+    requested_complexity: int | float | tuple[float, float] | None
     fvu: float
     pruned_variant: bool
     #: simplipy mu of the REALIZED expression in milli-bits, or None when the candidate could not be
@@ -1702,7 +1704,7 @@ class FlashANSR(BaseEstimator):
         data: torch.Tensor,
         *,
         prompt_prefix: PromptPrefix | None = None,
-        complexity: int | float | None = None,
+        complexity: int | float | tuple[float, float] | None = None,
         verbose: bool = False,
         memory: torch.Tensor | None = None,
         n_active_variables: int | None = None,
@@ -2049,7 +2051,7 @@ class FlashANSR(BaseEstimator):
     def _prepare_prompt_prefix(
             self,
             *,
-            complexity: int | float | None,
+            complexity: int | float | tuple[float, float] | None,
             emission: str = 'fittable') -> PromptPrefix | None:
         preprocessor = getattr(self.flash_ansr_model, 'preprocessor', None)
         prompt_prefix = prepare_prompt_prefix(preprocessor, complexity=complexity)
@@ -2168,10 +2170,12 @@ class FlashANSR(BaseEstimator):
             variable_names: list[str] | dict[str, str] | Literal['auto'] | None = 'auto',
             *,
             draws: int | None = None,
-            complexity: int | float | None = None,
+            complexity: int | float | tuple[float, float] | None = None,
             seed: int | None = None,
             on_empty: Literal['return', 'raise'] = 'return',
-            verbose: bool = False) -> FitResult:
+            verbose: bool = False,
+            x_err: Any = None,
+            y_err: Any = None) -> FitResult:
         """Symbolic regression on ``(X, y)``: draw candidates, fit their constants, rank them.
 
         Returns the :class:`~flash_ansr.inference.FitResult` (the score-sorted refined candidates,
@@ -2219,7 +2223,8 @@ class FlashANSR(BaseEstimator):
         numpy_errors_before = np.geterr()
         np.seterr(all=self.numpy_errors)
         try:
-            generation = self.generate(X, y, variable_names, draws=draws, complexity=complexity, seed=seed, verbose=verbose)
+            generation = self.generate(X, y, variable_names, draws=draws, complexity=complexity, seed=seed,
+                                       verbose=verbose, x_err=x_err, y_err=y_err)
             outcome = self._fit_refine(
                 generation,
                 converge_error='print' if verbose else 'ignore',
@@ -2303,9 +2308,11 @@ class FlashANSR(BaseEstimator):
             variable_names: list[str] | dict[str, str] | Literal['auto'] | None = 'auto',
             *,
             draws: int | None = None,
-            complexity: int | float | None = None,
+            complexity: int | float | tuple[float, float] | None = None,
             seed: int | None = None,
-            verbose: bool = False) -> "Generation":
+            verbose: bool = False,
+            x_err: Any = None,
+            y_err: Any = None) -> "Generation":
         """The generation phase alone: read ``(X, y)``, draw candidates, return a :class:`Generation`.
 
         :meth:`fit` is this followed by refinement and ranking. Writes NOTHING to ``self``, so a
@@ -2347,7 +2354,9 @@ class FlashANSR(BaseEstimator):
                 f"X contains non-finite values in {n_bad} row(s). Variables range over the reals "
                 f"(contract R1): drop or impute non-finite rows before calling fit().")
 
+        width = int(X.shape[-1])
         X = self._truncate_input(X)
+        x_err = truncate_x_err(x_err, width, int(X.shape[-1]))
 
         # Default: No mapping
         variable_mapping: dict[str, str] = {}
@@ -2369,8 +2378,9 @@ class FlashANSR(BaseEstimator):
                 # column i -> column name
                 variable_mapping = {f"x{i + 1}": name for i, name in enumerate(X.columns)}
 
-        if complexity is not None and not isinstance(complexity, numbers.Real):
-            raise TypeError("complexity must be a real scalar when provided")
+        if complexity is not None:
+            # A real (exact), (mu, sigma) or {'mean', 'std'} (spread), or {'low', 'high'} (range); raises TypeError.
+            complexity_form(complexity)
 
         with torch.no_grad():
             # Convert the input data to a tensor
@@ -2431,8 +2441,17 @@ class FlashANSR(BaseEstimator):
             n_input_columns = int(X.shape[1])  # the problem's own input count, before padding
             X = pad_input_set(X, self.n_variables)
 
-            # Concatenate x and y along the feature dimension
-            data_tensor = torch.cat([X, y], dim=-1)
+            # Concatenate x and y along the feature dimension; a model built with encoder_error_bars also reads each
+            # coordinate's lower and upper bar (NaN = none given). Bars without such a model are refused, not dropped.
+            bars = bars_from_user(x_err, y_err, int(X.shape[0]), n_input_columns)
+            err_tensor = None
+            if bars is not None:
+                padded = np.full((bars.shape[0], int(X.shape[1]) + 1, 2), np.nan)
+                padded[:, :n_input_columns] = bars[:, :n_input_columns]
+                padded[:, -1] = bars[:, -1]
+                err_tensor = torch.as_tensor(padded, dtype=X.dtype, device=X.device)
+            data_tensor = assemble_data(X, y, err_tensor,
+                                        error_bars=bool(getattr(self.flash_ansr_model, "encoder_error_bars", False)))
 
             with self._inference_autocast():   # encoder + sampler in the inference precision (bf16 where native)
                 guidance_weight = getattr(self.generation_config, 'guidance_weight', None)

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from flash_ansr.model.common import FeedForward, get_norm_layer
+from flash_ansr.model.common.components import QKNorm
 
 
 class RotaryEmbedding(nn.Module):
@@ -100,6 +101,7 @@ class Attention(nn.Module):
         use_rope: bool = False,
         use_xsa: bool = False,
         use_gate: bool = False,
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         if dim % n_heads != 0:
@@ -123,6 +125,16 @@ class Attention(nn.Module):
         # measured on its training stream 2026-11-03. Off by default: checkpoints without it load unchanged.
         self.use_gate = use_gate
         self.w_g: nn.Linear | None = nn.Linear(dim, dim) if use_gate else None
+        # QK-norm (owner 2026-12-05): per-head RMS norm of queries and keys before RoPE; off by default.
+        self.use_qk_norm = use_qk_norm
+        self.q_norm: QKNorm | None = QKNorm(self.head_dim) if use_qk_norm else None
+        self.k_norm: QKNorm | None = QKNorm(self.head_dim) if use_qk_norm else None
+
+    def _norm_q(self, q: torch.Tensor) -> torch.Tensor:
+        return q if self.q_norm is None else self.q_norm(q)
+
+    def _norm_k(self, k: torch.Tensor) -> torch.Tensor:
+        return k if self.k_norm is None else self.k_norm(k)
 
     def _gated(self, attn_output: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
         """``attn_output`` (batch, len_q, dim), heads concatenated, times the query's gate when enabled."""
@@ -146,13 +158,13 @@ class Attention(nn.Module):
         batch_size_q, seq_len_q, _ = query.shape
 
         q = self.w_q(query)
-        q = q.view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self._norm_q(q.view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2))
 
         if key_value is not None:
             batch_size_kv, seq_len_kv, _ = key_value.shape
             k = self.w_k(key_value)
             v = self.w_v(key_value)
-            k = k.view(batch_size_kv, seq_len_kv, self.n_heads, self.head_dim).transpose(1, 2)
+            k = self._norm_k(k.view(batch_size_kv, seq_len_kv, self.n_heads, self.head_dim).transpose(1, 2))
             v = v.view(batch_size_kv, seq_len_kv, self.n_heads, self.head_dim).transpose(1, 2)
 
             if self.use_rope:
@@ -240,8 +252,8 @@ class Attention(nn.Module):
         the current token's own value is the freshly-computed ``v`` (seq_len_q==1), which is exactly the
         dynamic path's ``v[:, :, -seq_len_q:, :]`` -- so the orthogonalization is bit-identical to dynamic."""
         batch_size_q, seq_len_q, _ = query.shape
-        q = self.w_q(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.w_k(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self._norm_q(self.w_q(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2))
+        k = self._norm_k(self.w_k(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2))
         v = self.w_v(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
         if self.use_rope:
             cos, sin = rope_emb
@@ -274,12 +286,12 @@ class Attention(nn.Module):
         cached = ca_holder[0]
         if cached is None:
             bk, sk, _ = encoder_memory.shape
-            k = self.w_k(encoder_memory).view(bk, sk, self.n_heads, self.head_dim).transpose(1, 2)
+            k = self._norm_k(self.w_k(encoder_memory).view(bk, sk, self.n_heads, self.head_dim).transpose(1, 2))
             v = self.w_v(encoder_memory).view(bk, sk, self.n_heads, self.head_dim).transpose(1, 2)
             cached = (k, v)
             ca_holder[0] = cached
         k, v = cached
-        q = self.w_q(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self._norm_q(self.w_q(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2))
         # Ensure K/V batch dim matches Q (handles encoder memory broadcast); a stride-0 view, so
         # satisfying the shape contract costs no copy. Cached so the expand runs once per decode.
         if k.shape[0] != batch_size_q:
@@ -306,6 +318,8 @@ class TransformerDecoderBlock(nn.Module):
         use_xsa_self_attn: bool = False,
         gate_self_attn: bool = False,
         gate_cross_attn: bool = False,
+        qk_norm_self_attn: bool = False,
+        qk_norm_cross_attn: bool = False,
         self_attn_norm_type: str = "rms",
         cross_attn_norm_type: str = "rms",
         ffn_norm_type: str = "rms",
@@ -327,14 +341,14 @@ class TransformerDecoderBlock(nn.Module):
         # XSA is applied to the decoder's causal SELF-attention only; cross-attention has
         # no "own value" (values come from the encoder memory) so it is left untouched.
         self.self_attention = Attention(dim=dim, n_heads=n_heads, dropout=dropout, use_rope=use_rope_self_attn, use_xsa=use_xsa_self_attn,
-                                        use_gate=gate_self_attn)
+                                        use_gate=gate_self_attn, use_qk_norm=qk_norm_self_attn)
 
         self.cross_attn_norm: nn.Module | None = None
         self.cross_attention: Attention | None = None
         if self.use_cross_attention:
             self.cross_attn_norm = get_norm_layer(cross_attn_norm_type, dim)
             self.cross_attention = Attention(dim=dim, n_heads=n_heads, dropout=dropout, use_rope=use_rope_cross_attn,
-                                             use_gate=gate_cross_attn)
+                                             use_gate=gate_cross_attn, use_qk_norm=qk_norm_cross_attn)
 
         self.ffn_norm = get_norm_layer(ffn_norm_type, dim)
         self.ffn = FeedForward(dim=dim, hidden_dim=ffn_hidden_dim, dropout=dropout)

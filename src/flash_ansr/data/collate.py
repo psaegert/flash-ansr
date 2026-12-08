@@ -171,7 +171,9 @@ class BatchFormatter:
             token_bucket_length = min(token_bucket_length, current_tensor.size(1))
             batch["input_ids"] = _adjust_length(current_tensor, token_bucket_length, pad_token_id)
 
-        for key, dtype in [("x_tensors", NUMERIC_DTYPE), ("y_tensors", NUMERIC_DTYPE)]:
+        for key, dtype in [("x_tensors", NUMERIC_DTYPE), ("y_tensors", NUMERIC_DTYPE), ("err_tensors", NUMERIC_DTYPE)]:
+            if key not in batch:   # err_tensors: only with error bars on
+                continue
             if isinstance(batch[key], list):
                 batch[key] = torch.stack(batch[key])
             batch[key] = batch[key].to(device=device, dtype=dtype)
@@ -202,6 +204,8 @@ class BatchFormatter:
         if support_bucket_length < batch["x_tensors"].shape[1]:
             batch["x_tensors"] = batch["x_tensors"][:, :support_bucket_length, :]
             batch["y_tensors"] = batch["y_tensors"][:, :support_bucket_length, :]
+            if "err_tensors" in batch:
+                batch["err_tensors"] = batch["err_tensors"][:, :support_bucket_length]
             batch["data_attn_mask"] = batch["data_attn_mask"][:, :support_bucket_length]
             if "outlier_mask" in batch:
                 batch["outlier_mask"] = batch["outlier_mask"][:, :support_bucket_length]

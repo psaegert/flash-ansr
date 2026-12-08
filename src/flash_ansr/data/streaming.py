@@ -1,5 +1,6 @@
 """Shared-memory streaming of procedurally generated training samples."""
 
+import math
 import multiprocessing as mp
 import signal
 import warnings
@@ -7,8 +8,6 @@ from dataclasses import dataclass
 from multiprocessing import shared_memory
 from multiprocessing.process import BaseProcess
 from typing import Any, Callable, Literal
-
-import math
 
 import numpy as np
 
@@ -28,6 +27,7 @@ from flash_ansr.data.serialization import (
     PREDICT_RESIDUAL_END_TOKEN,
     PREDICT_RESIDUAL_START_TOKEN,
     COMPLEXITY_END_TOKEN,
+    COMPLEXITY_RANGE_TOKEN,
     COMPLEXITY_START_TOKEN,
     POINT_END_TOKEN,
     POINT_START_TOKEN,
@@ -52,6 +52,9 @@ from flash_ansr.utils.ieee754 import (
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, fittable_slots, mask_literals_positional)
 from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
+from flash_ansr.data.error_bars import problem_bars, rescale_bars
+from flash_ansr.data.noise_block import NOISE_END_TOKEN, NOISE_START_TOKEN, noise_items
+from flash_ansr.data.distractors import ObservedColumns, draw_distractors, scale_distractors
 from flash_ansr.data.units import UNITS_STATUSES, apply_units
 
 
@@ -69,6 +72,7 @@ TASK_SEGMENT_COMPLEXITY = 1
 TASK_SEGMENT_PREDICT_Y = 2
 TASK_SEGMENT_PREDICT_CONSTANTS = 3
 TASK_SEGMENT_PREDICT_RESIDUAL = 4
+TASK_SEGMENT_NOISE = 5
 
 
 def draw_condition_mask(rng: np.random.Generator, condition_dropout: float) -> bool:
@@ -107,6 +111,9 @@ class WorkerConfig:
     residual_block: dict[str, Any] | None = None
     mask_block: dict[str, Any] | None = None
     units_block: dict[str, Any] | None = None
+    distractor_block: dict[str, Any] | None = None
+    error_bars: bool = False
+    noise_block: dict[str, Any] | None = None
 
 
 #: Workers are SPAWNed, not forked. A trainer has CUDA initialised in the parent by the
@@ -133,6 +140,9 @@ class SharedMemoryWorkerPool:
         residual_block: dict[str, Any] | None = None,
         mask_block: dict[str, Any] | None = None,
         units_block: dict[str, Any] | None = None,
+        distractor_block: dict[str, Any] | None = None,
+        error_bars: bool = False,
+        noise_block: dict[str, Any] | None = None,
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
@@ -143,6 +153,12 @@ class SharedMemoryWorkerPool:
         self.residual_block = residual_block
         self.mask_block = mask_block
         self.units_block = units_block
+        self.distractor_block = distractor_block
+        # Error bars (owner 2026-12-05): per point, the lower and upper bar of every input column and of y, NaN where a
+        # coordinate carries none (flash_ansr.data.error_bars). Emitted only when on: the buffer doubles the data's.
+        self.error_bars = bool(error_bars)
+        # The noise block (owner 2026-12-05; flash_ansr.data.noise_block): prompted or hypothesized like complexity.
+        self.noise_block = noise_block
 
         self._shms: dict[str, shared_memory.SharedMemory] = {}
         self.buffers: dict[str, np.ndarray] = {}
@@ -219,6 +235,10 @@ class SharedMemoryWorkerPool:
                 "shape": (self.pool_size, batch_size, max_n_support, 1),
                 "dtype": NUMERIC_DTYPE_NP,
             },
+            **({"err_tensors": {
+                "shape": (self.pool_size, batch_size, max_n_support, len(self.source.catalog.variables) + 1, 2),
+                "dtype": NUMERIC_DTYPE_NP,
+            }} if self.error_bars else {}),
             "outlier_mask": {
                 # per-point contamination labels from the source's noise mixture (all-zero
                 # without one); float32 like data_attn_mask, bool-cast downstream
@@ -290,6 +310,9 @@ class SharedMemoryWorkerPool:
             residual_block=self.residual_block,
             mask_block=self.mask_block,
             units_block=self.units_block,
+            distractor_block=self.distractor_block,
+            error_bars=self.error_bars,
+            noise_block=self.noise_block,
         )
 
         self._workers = []
@@ -453,6 +476,10 @@ def _producer_worker(
     # outliers included) and before unused columns are zeroed; the target's tokens never change. A re-valued
     # target is re-checked against the catalog's holdout pools (see flash_ansr.data.units).
     units_cfg = worker_config.units_block
+    # Distractors (owner rulings 2026-11-13; flash_ansr.data.distractors): some unused columns keep their drawn
+    # values instead of being zeroed; on a unit-changed instance each borrows a used variable's power of two.
+    distractor_cfg = worker_config.distractor_block if worker_config.padding == "zero" else None
+    variable_set = set(variables)
     held_out_fn: Callable[[list[str]], bool] | None = None
     if units_cfg is not None and hasattr(catalog, "is_held_out"):
         def _held_out(tokens: list[str]) -> bool:
@@ -462,8 +489,9 @@ def _producer_worker(
     # The residual block needs a noise mixture to have anything to predict: without one
     # y_encoder IS y_clean and every target is exactly 0.0.
     noise_spec = getattr(source, "noise_spec", None)
+    noise_cfg = worker_config.noise_block
     task_blocks_on = (complexity_cfg is not None or predict_y_cfg is not None
-                      or mask_cfg is not None or residual_cfg is not None)
+                      or mask_cfg is not None or residual_cfg is not None or noise_cfg is not None)
 
     if "<expression>" in tokenizer and "</expression>" not in tokenizer:
         warnings.warn(
@@ -493,6 +521,11 @@ def _producer_worker(
     # One source iterator for the worker's lifetime: the source yields ready Problems (handling
     # skeleton sampling + support sampling internally, with the per-sample support size drawn from
     # the catalog's prior). Consecutive problems share a skeleton when problems_per_expression > 1.
+    # The structure x shape noise model asks which columns an instance will show BEFORE it draws the noise, so that
+    # errors in x and the y noise's `input` structure fall on visible columns only, used and distractor alike
+    # (exchangeable: noise must not tell the two apart). The distractor choice is made there, once.
+    if getattr(noise_spec, "structure", None) is not None and hasattr(source, "observed_columns"):
+        source.observed_columns = ObservedColumns(distractor_cfg, padding)
     problem_iter = iter(source)
 
     try:
@@ -511,6 +544,7 @@ def _producer_worker(
             y_tensors_batch = pools["y_tensors"][slot_idx]
             data_attn_mask_batch = pools["data_attn_mask"][slot_idx]
             outlier_mask_batch = pools["outlier_mask"][slot_idx]
+            err_tensors_batch = pools["err_tensors"][slot_idx] if worker_config.error_bars else None
             residual_batch = pools["residual"][slot_idx]
             input_ids_batch = pools["input_ids"][slot_idx]
 
@@ -522,6 +556,8 @@ def _producer_worker(
             n_skipped_task_blocks = 0
             units_counts = {status: 0 for status in UNITS_STATUSES}
             units_redraws = 0
+            distractor_counts = {"n_distractor_instances": 0, "n_distractor_columns": 0,
+                                 "n_distractor_scale_fallbacks": 0}
 
             i = 0
             while i < batch_size:
@@ -536,6 +572,12 @@ def _producer_worker(
                 # y_support stays local for tasks that must not learn the noise.
                 y_encoder = problem.y_support_noisy
                 outlier_mask = problem.outlier_mask_support
+                # Errors in x (structure x shape noise model): the encoder sees the OBSERVED inputs, while the clean
+                # x_support stays the inputs the clean y belongs to (predict_y's query, the units check). None <=> x
+                # was not noised. Bars: (n, d + 1, 2), NaN where a coordinate carries none.
+                x_noisy = getattr(problem, "x_support_noisy", None)
+                x_noisy = None if x_noisy is None else np.array(x_noisy, dtype=np.float64, copy=True)
+                bars = problem_bars(problem, len(variables)) if err_tensors_batch is not None else None
 
                 # symbolic-data >= 0.14: generative catalogs yield CONCRETE expressions
                 # (literal values inside the tokens, ``problem.constants`` empty); masking
@@ -582,15 +624,58 @@ def _producer_worker(
                     literals = units_result.literals
                     if units_result.change is not None:
                         units_meta = {"z": dict(units_result.change.z), "zy": int(units_result.change.zy)}
+                        column = {name: k for k, name in enumerate(variables)}
+                        if x_noisy is not None:     # the same exact change of units on the observed inputs
+                            for name, zv in units_meta["z"].items():
+                                if name in column and zv:
+                                    x_noisy[:, column[name]] = np.ldexp(x_noisy[:, column[name]], int(zv))
+                        if bars is not None:
+                            bars = rescale_bars(bars, variables, units_meta["z"], units_meta["zy"])
                         # The concrete expression must describe the data it is stored with.
                         expression = list(simplipy_engine.to_prefix(list(units_result.revalued_tokens or [])))
 
+                distractor_meta: dict[str, Any] | None = None
+                kept: list[str] = []
+                if distractor_cfg is not None:
+                    used_variables = {token for token in skeleton if token in variable_set}
+                    observed = problem.noise.get("observed") if isinstance(problem.noise, dict) else None
+                    if observed is not None:    # chosen by ObservedColumns before the noise was drawn
+                        names = list(getattr(problem, "variables", None) or variables)
+                        chosen = [names[int(k)] for k in observed
+                                  if names[int(k)] in variable_set and names[int(k)] not in used_variables]
+                        distractors = scale_distractors(
+                            x_support=x_support, columns=chosen, variables=variables, used=used_variables,
+                            rng=worker_rng, unit_z=None if units_meta is None else units_meta["z"])
+                    else:
+                        distractors = draw_distractors(
+                            x_support=x_support, variables=variables, used=used_variables, rng=worker_rng,
+                            cfg=distractor_cfg, unit_z=None if units_meta is None else units_meta["z"])
+                    kept = distractors.columns
+                    for name, zd in distractors.scales.items():   # the same exact rescale on the observed copy
+                        k = variables.index(name)
+                        if x_noisy is not None:
+                            x_noisy[:, k] = np.ldexp(x_noisy[:, k], int(zd))
+                        if bars is not None:
+                            bars[:, k] = np.ldexp(bars[:, k], int(zd))
+                    if kept:
+                        distractor_counts["n_distractor_instances"] += 1
+                        distractor_counts["n_distractor_columns"] += len(kept)
+                        distractor_counts["n_distractor_scale_fallbacks"] += distractors.scale_fallbacks
+                        distractor_meta = {"columns": list(kept), "scales": dict(distractors.scales)}
+
                 mask_unused_variable_columns(
-                    arrays=(x_support,),
+                    arrays=(x_support,) if x_noisy is None else (x_support, x_noisy),
                     variables=variables,
                     skeleton_tokens=skeleton,
                     padding=padding,
+                    keep=kept,
                 )
+                if bars is not None and padding == "zero":
+                    # a zeroed column carries no bar: the model must not see a bar on a column that is not there
+                    visible = {token for token in skeleton if token in variable_set} | set(kept)
+                    for k, name in enumerate(variables):
+                        if name not in visible:
+                            bars[:, k] = np.nan
 
                 # Drawn BEFORE the task blocks: an unconditioned (condition-dropout) instance
                 # still gets a predict_y block, but pinned to the SUFFIX so the expression is in
@@ -663,6 +748,8 @@ def _producer_worker(
                 # add ZERO truncation pressure -- the expression prior's truncation shaping
                 # stays exactly what it is without the features.
                 complexity_draw: dict[str, Any] | None = None
+                noise_block_variant: str | None = None
+                noise_block_items: list | None = None
                 predict_y_draw: dict[str, Any] | None = None
                 residual_draw: dict[str, Any] | None = None
                 task_mask: list[bool] | None = None
@@ -679,7 +766,8 @@ def _producer_worker(
                     # recorded in metadata for later splits.
                     # element = (name, tokens, numeric, masked, segments)
                     prefix_elements: list[tuple] = []
-                    hypothesis_element: tuple | None = None
+                    # every hypothesized block, in their fixed order: the noise model, then complexity
+                    hypothesis_elements: list[tuple] = []
                     suffix_elements: list[tuple] = []
 
                     if mask_mode is not None and budget < 1:
@@ -730,10 +818,51 @@ def _producer_worker(
                             # PROMPTED: the caller states the complexity, so it is compact and
                             # entirely harness-owned. The bytes spelling belongs to the
                             # hypothesis circumstance alone (owner ruling 2026-08-27).
-                            block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
-                            block_numeric = [float("nan"), float(mu), float("nan")]
-                            block_masked = [True, True, True]
-                            variant = "float"
+                            # The stated form (owner 2026-12-05): exact, (mean, spread) or a [lower, upper] range,
+                            # mixed by complexity_block.forms (FlashANSRDataset fills it in for every config).
+                            forms = complexity_cfg.get("forms") or (
+                                {"spread": 1.0} if complexity_cfg.get("spread") is not None else {"exact": 1.0})
+                            form_draw, form = float(worker_rng.random()), None
+                            for form_name in ("exact", "spread", "bounds"):
+                                if form_name in forms:
+                                    form = form_name
+                                    form_draw -= float(forms[form_name])
+                                    if form_draw < 0.0:
+                                        break
+                            if form == "exact":
+                                block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
+                                block_numeric = [float("nan"), float(mu), float("nan")]
+                                block_masked = [True, True, True]
+                                variant = "float"
+                            elif form == "spread":
+                                # A mean and a spread (owner rulings 2026-11-13): the caller states roughly
+                                # where the complexity lies, sigma log-normal in complexity units, the stated
+                                # mean mu + sigma * eps. sigma -> 0 is the exact statement.
+                                spread_cfg = complexity_cfg["spread"]
+                                complexity_sigma = float(spread_cfg["median"]) * math.exp(
+                                    float(spread_cfg["log_sd"]) * float(worker_rng.standard_normal()))
+                                complexity_stated = float(mu) + complexity_sigma * float(worker_rng.standard_normal())
+                                block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPACT_CONSTANT_TOKEN,
+                                                COMPLEXITY_END_TOKEN]
+                                block_numeric = [float("nan"), complexity_stated, complexity_sigma, float("nan")]
+                                block_masked = [True, True, True, True]
+                                variant = "spread"
+                            else:
+                                # A range (owner 2026-12-05): the true complexity lies uniformly inside
+                                # [lower, upper]; the half-width is log-normal like the spread. The lower bound is
+                                # clipped at 0 (no complexity is negative), so "at most upper" is a range too.
+                                bounds_cfg = complexity_cfg["bounds"]
+                                half_width = float(bounds_cfg["median"]) * math.exp(
+                                    float(bounds_cfg["log_sd"]) * float(worker_rng.standard_normal()))
+                                complexity_low = float(mu) - 2.0 * half_width * float(worker_rng.random())
+                                complexity_high = complexity_low + 2.0 * half_width
+                                complexity_low = max(complexity_low, 0.0)
+                                block_tokens = [COMPLEXITY_START_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPACT_CONSTANT_TOKEN,
+                                                COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
+                                block_numeric = [float("nan"), float("nan"), complexity_low, complexity_high,
+                                                 float("nan")]
+                                block_masked = [True] * 5
+                                variant = "bounds"
                         # +1 for the standalone <hypothesize> boundary this variant needs.
                         need = len(block_tokens) + (1 if variant == "hypothesis" else 0)
                         if need <= budget:
@@ -741,12 +870,65 @@ def _producer_worker(
                             element = ("complexity", block_tokens, block_numeric, block_masked,
                                        [TASK_SEGMENT_COMPLEXITY] * len(block_tokens))
                             if variant == "hypothesis":
-                                hypothesis_element = element
+                                hypothesis_elements.append(element)
                             else:
                                 prefix_elements.append(element)
                             complexity_draw = {"mu": mu, "variant": variant}
+                            if variant == "spread":
+                                complexity_draw.update(stated=complexity_stated, sigma=complexity_sigma)
+                            elif variant == "bounds":
+                                complexity_draw.update(low=complexity_low, high=complexity_high)
                         else:
                             n_skipped_task_blocks += 1
+
+                    # The noise block (owner 2026-12-05): the noise model that generated the data, from the
+                    # problem's realized draw. Three-way draw like complexity: hypothesized (after the licence,
+                    # spelled in bytes, supervised), prompted (compact, harness-owned) or absent. Outliers are not
+                    # in it: the outlier head's pre-pass is their hypothesis.
+                    noise_mode = None
+                    if noise_cfg is not None:
+                        mode_draw = worker_rng.random()
+                        if mode_draw < float(noise_cfg["p_hypothesize"]):
+                            noise_mode = "hypothesis"
+                        elif mode_draw < float(noise_cfg["p_hypothesize"]) + float(noise_cfg["p_present"]):
+                            noise_mode = "prompted"
+                    if noise_mode is not None:
+                        items = noise_items(problem.noise, variables)
+                        if items is None:
+                            n_skipped_task_blocks += 1
+                        else:
+                            hypothesized = noise_mode == "hypothesis"
+                            block_tokens, block_numeric = [NOISE_START_TOKEN], [float("nan")]
+                            for token, value in items:
+                                if token is not None:
+                                    block_tokens.append(token)
+                                    block_numeric.append(float("nan"))
+                                elif hypothesized:
+                                    span = [IEEE754_START_TOKEN, *float64_to_byte_tokens(float(value)),
+                                            IEEE754_END_TOKEN]
+                                    block_tokens += span
+                                    block_numeric += [float("nan")] * len(span)
+                                else:
+                                    block_tokens.append(COMPACT_CONSTANT_TOKEN)
+                                    block_numeric.append(float(value))
+                            block_tokens.append(NOISE_END_TOKEN)
+                            block_numeric.append(float("nan"))
+                            # +1 for the <hypothesize> boundary unless a hypothesized complexity already paid for it
+                            need = len(block_tokens) + (1 if hypothesized and not hypothesis_elements else 0)
+                            if need <= budget:
+                                budget -= need
+                                element = ("noise", block_tokens, block_numeric,
+                                           [not hypothesized] * len(block_tokens),
+                                           [TASK_SEGMENT_NOISE] * len(block_tokens))
+                                if hypothesized:
+                                    hypothesis_elements.insert(0, element)
+                                else:
+                                    prefix_elements.append(element)
+                                noise_block_variant = noise_mode
+                                # {token, value} records: one Arrow type, so compile()/save() can store them
+                                noise_block_items = [{"token": t, "value": v} for t, v in items]
+                            else:
+                                n_skipped_task_blocks += 1
 
                     if (predict_y_cfg is not None
                             and x_support.shape[0] >= int(predict_y_cfg["min_n_support"])
@@ -778,6 +960,10 @@ def _producer_worker(
                             y_encoder = np.delete(y_encoder, j, axis=0)
                             if outlier_mask is not None:
                                 outlier_mask = np.delete(outlier_mask, j, axis=0)
+                            if x_noisy is not None:
+                                x_noisy = np.delete(x_noisy, j, axis=0)
+                            if bars is not None:
+                                bars = np.delete(bars, j, axis=0)
                             block_tokens = [PREDICT_Y_START_TOKEN, POINT_START_TOKEN]
                             block_numeric = [float("nan"), float("nan")]
                             block_masked = [True, True]
@@ -859,15 +1045,23 @@ def _producer_worker(
                     #     zero bytes".
                     #  4. It picks from what predict_y LEFT. predict_y deletes its row above;
                     #     drawing before that would let the two race for the same point.
+                    #  5. Not under errors in the law's inputs: the point is shown as observed, x_obs, but the
+                    #     residual y_obs - f(x_true) differs from the computable y_obs - f(x_obs) by an unobservable
+                    #     f(x_true) - f(x_obs) -- the irreducible loss of 1. (Errors on distractors are harmless.)
+                    law_columns = [k for k, name in enumerate(variables[:x_support.shape[1]]) if name in set(skeleton)]
+                    x_noise_on_law = x_noisy is not None and not np.array_equal(
+                        x_noisy[:, law_columns], x_support[:, law_columns])
                     if (residual_cfg is not None
                             and noise_spec is not None
+                            and not x_noise_on_law
                             and condition_mask_value is not False
                             and x_support.shape[0] >= int(residual_cfg["min_n_support"])
                             and worker_rng.random() < float(residual_cfg["p_present"])):
                         n_dims = x_support.shape[1]
                         if 4 + n_dims + IEEE754_SPAN_LENGTH <= budget:
                             j = int(worker_rng.integers(x_support.shape[0]))
-                            point = x_support[j].astype(NUMERIC_DTYPE_NP)
+                            # the point as the model SEES it (observed inputs under errors in x)
+                            point = (x_support if x_noisy is None else x_noisy)[j].astype(NUMERIC_DTYPE_NP)
                             # Differenced in the ENCODER's dtype, so the target is exactly
                             # the displacement present in the data the model sees.
                             residual_value = float(
@@ -902,7 +1096,7 @@ def _producer_worker(
                     if len(prefix_elements) > 1:
                         prefix_elements = [prefix_elements[int(k)]
                                            for k in worker_rng.permutation(len(prefix_elements))]
-                    if hypothesis_element is not None:
+                    if hypothesis_elements:
                         # THE BOUNDARY (owner ruling 2026-08-27). Everything before it is
                         # given -- fixed, compact, harness-owned -- and may not recur after
                         # it; everything after it is the model's, spelled in bits. It is a
@@ -911,7 +1105,7 @@ def _producer_worker(
                         # ONCE and licenses the whole run that follows.
                         prefix_elements.append(("hypothesize", [HYPOTHESIS_TOKEN], [float("nan")],
                                                 [True], [TASK_SEGMENT_EXPRESSION]))
-                        prefix_elements.append(hypothesis_element)
+                        prefix_elements.extend(hypothesis_elements)
                     if len(suffix_elements) > 1 and worker_rng.random() < 0.5:
                         suffix_elements.reverse()
                     block_order = {"prefix": [e[0] for e in prefix_elements],
@@ -981,6 +1175,9 @@ def _producer_worker(
                     # Present on EVERY instance of a units run (the batch's metadata fields are read
                     # from the first instance's keys): None = identity units.
                     metadata["units"] = units_meta
+                if distractor_cfg is not None:
+                    # Present on every instance of a distractor run: None = every unused column zeroed.
+                    metadata["distractors"] = distractor_meta
                 # First-class optional condition (CFG): ONLY when enabled (prob > 0), mark this
                 # example conditioned (True, prob 1 - unconditional_prob) or unconditioned (False).
                 # The key is emitted iff the feature is active, so condition_mask present <=> feature
@@ -1003,6 +1200,14 @@ def _producer_worker(
                 if complexity_cfg is not None:
                     metadata["complexity_mu"] = None if complexity_draw is None else complexity_draw["mu"]
                     metadata["complexity_variant"] = None if complexity_draw is None else complexity_draw["variant"]
+                    if complexity_cfg.get("spread") is not None:
+                        metadata["complexity_stated"] = None if complexity_draw is None else complexity_draw.get("stated")
+                        metadata["complexity_sigma"] = None if complexity_draw is None else complexity_draw.get("sigma")
+                        metadata["complexity_low"] = None if complexity_draw is None else complexity_draw.get("low")
+                        metadata["complexity_high"] = None if complexity_draw is None else complexity_draw.get("high")
+                if noise_cfg is not None:
+                    metadata["noise_block_variant"] = noise_block_variant
+                    metadata["noise_block_items"] = noise_block_items
                 if predict_y_cfg is not None:
                     metadata["predict_y"] = predict_y_draw
                 if residual_cfg is not None:
@@ -1023,8 +1228,13 @@ def _producer_worker(
                 if input_num is not None:
                     metadata["input_num"] = input_num
 
-                x_tensors_batch[i, : x_support.shape[0], : x_support.shape[1]] = x_support
-                x_tensors_batch[i, x_support.shape[0]:, :] = 0
+                x_encoder = x_support if x_noisy is None else x_noisy
+                x_tensors_batch[i, : x_encoder.shape[0], : x_encoder.shape[1]] = x_encoder
+                x_tensors_batch[i, x_encoder.shape[0]:, :] = 0
+                if err_tensors_batch is not None:
+                    err_tensors_batch[i] = np.nan
+                    if bars is not None:
+                        err_tensors_batch[i, : bars.shape[0]] = bars
 
                 y_tensors_batch[i, : y_encoder.shape[0], : y_encoder.shape[1]] = y_encoder
                 y_tensors_batch[i, y_encoder.shape[0]:, :] = 0
@@ -1071,6 +1281,8 @@ def _producer_worker(
                 for status, count in units_counts.items():
                     payload[f"n_units_{status}"] = count
                 payload["n_units_redraws"] = units_redraws
+            if distractor_cfg is not None:
+                payload.update(distractor_counts)
             if tagged_targets:
                 # Instances whose tagged canonicalization folded a degenerate sub-expression
                 # to a non-finite spelling while filling THIS batch (tagged targets only).

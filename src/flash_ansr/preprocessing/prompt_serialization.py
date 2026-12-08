@@ -5,6 +5,8 @@ Promptable properties are BARE prefix elements the harness force-feeds and loss-
 permute per instance. :meth:`PromptSerializer.serialize_prompt_prefix` emits the decoding
 prefix in this form; :func:`apply_emission_flag` inserts the emission-format flags.
 """
+import numbers
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -13,13 +15,36 @@ from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.preprocessing.schemas import PromptPrefix
 
 
+
+def complexity_form(complexity: Any) -> tuple[str, tuple[float, ...]]:
+    """Classify a requested complexity (owner 2026-12-05): a real is ``exact``; a ``(mu, sigma)`` pair or a mapping
+    ``{"mean": mu, "std": sigma}`` is ``spread``; a mapping ``{"low": a, "high": b}`` with ``a <= b`` is ``bounds``.
+    All values in simplipy complexity units. Raises ``TypeError`` for anything else."""
+    if isinstance(complexity, Mapping):
+        keys = set(complexity)
+        if keys == {"low", "high"}:
+            low, high = float(complexity["low"]), float(complexity["high"])
+            if not low <= high:
+                raise TypeError(f"complexity range needs low <= high, got {complexity!r}")
+            return "bounds", (low, high)
+        if keys == {"mean", "std"}:
+            return "spread", (float(complexity["mean"]), float(complexity["std"]))
+        raise TypeError(f"a complexity mapping must be {{'low', 'high'}} or {{'mean', 'std'}}, got {sorted(keys)}")
+    if isinstance(complexity, (tuple, list)):
+        if len(complexity) != 2 or not all(isinstance(v, numbers.Real) for v in complexity):
+            raise TypeError(f"a complexity pair must be (mu, sigma) reals, got {complexity!r}")
+        return "spread", (float(complexity[0]), float(complexity[1]))
+    if isinstance(complexity, numbers.Real):
+        return "exact", (float(complexity),)
+    raise TypeError(f"complexity must be a real, (mu, sigma), {{'mean', 'std'}} or {{'low', 'high'}}, got {complexity!r}")
+
 class PromptSerializer:
     """Serialize decoding prompt prefixes into token sequences consumable by the model."""
 
     def __init__(self, tokenizer: Tokenizer) -> None:
         self.tokenizer = tokenizer
 
-    def serialize_prompt_prefix(self, *, complexity: float | int | None = None) -> dict[str, Any]:
+    def serialize_prompt_prefix(self, *, complexity: float | int | tuple[float, float] | None = None) -> dict[str, Any]:
         """Serialize a decoding prompt prefix: ``<bos>``, an optional complexity block, ``<expression>``.
 
 Training emits the complexity block BARE, as a prefix element -- ``<complexity>``,
@@ -28,9 +53,11 @@ Training emits the complexity block BARE, as a prefix element -- ``<complexity>`
 
         Parameters
         ----------
-        complexity : float or int, optional
+        complexity : float or int or (float, float), optional
             Target complexity in **simplipy mu** (roughly 1e3-1e6, NOT a token count), or ``None``
-            to omit the block.
+            to omit the block. A pair ``(mu, sigma)`` states a mean and a spread, both in mu units,
+            for models trained with ``complexity_block.spread``: the block then carries two
+            ``<float>`` tokens, as those models were trained.
 
         Returns
         -------
@@ -51,9 +78,21 @@ Training emits the complexity block BARE, as a prefix element -- ``<complexity>`
         if complexity is not None and all(
                 token in self.tokenizer for token in ("<complexity>", "<float>", "</complexity>")):
             emit_complexity = True
-            tokens.extend(["<complexity>", "<float>", "</complexity>"])
-            numeric_values.extend([np.nan, float(complexity), np.nan])
-            prompt_mask.extend([True, True, True])
+            form, values = complexity_form(complexity)
+            if form == "bounds":
+                if "<range>" not in self.tokenizer:
+                    raise KeyError("a complexity range needs a model trained with the <range> token")
+                tokens.extend(["<complexity>", "<range>", "<float>", "<float>", "</complexity>"])
+                numeric_values.extend([np.nan, np.nan, values[0], values[1], np.nan])
+                prompt_mask.extend([True] * 5)
+            elif form == "spread":
+                tokens.extend(["<complexity>", "<float>", "<float>", "</complexity>"])
+                numeric_values.extend([np.nan, values[0], values[1], np.nan])
+                prompt_mask.extend([True, True, True, True])
+            else:
+                tokens.extend(["<complexity>", "<float>", "</complexity>"])
+                numeric_values.extend([np.nan, float(complexity), np.nan])
+                prompt_mask.extend([True, True, True])
 
         missing_tokens: list[str] = []
         if "<bos>" not in self.tokenizer:
@@ -157,7 +196,7 @@ def apply_emission_flag(prefix: PromptPrefix, emission: str, tokenizer: Any) -> 
 def prepare_prompt_prefix(
         preprocessor: PromptSerializer | None,
         *,
-        complexity: int | float | None) -> PromptPrefix | None:
+        complexity: int | float | tuple[float, float] | None) -> PromptPrefix | None:
     """Serialize the prompt prefix into tokens usable by the transformer."""
     if preprocessor is None:
         return None

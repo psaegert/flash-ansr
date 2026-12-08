@@ -23,6 +23,24 @@ class RMSNorm(nn.Module):
         return output * self.weight
 
 
+class QKNorm(nn.Module):
+    """RMS norm of each head's queries or keys over the head dimension, with a learnable gain, computed in float32.
+
+    The attention-stability fix of the T8.3 rehearsal (owner 2026-12-05; QK-norm as in Dehghani et al. 2023 and
+    OLMo 2): normalized queries and keys bound the attention logits, the sharpness behind the encoder's gradient
+    spikes (staged run 1), while the fused attention kernels stay usable."""
+
+    def __init__(self, head_dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(head_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x32 = x.float()
+        normed = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (normed * self.weight.float()).type_as(x)
+
+
 class SetNormBase(nn.Module):
     @abstractmethod
     def forward(self, x: torch.Tensor, attn_mask: torch.Tensor | None = None) -> torch.Tensor:

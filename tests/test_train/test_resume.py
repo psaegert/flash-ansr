@@ -237,3 +237,31 @@ def test_resume_matches_baseline_loss_curve() -> None:
     assert len(resumed_lrs) == len(baseline_lrs[half_steps:])
     for resumed_lr, expected_lr in zip(resumed_lrs, baseline_lrs[half_steps:]):
         torch.testing.assert_close(torch.tensor(resumed_lr), torch.tensor(expected_lr), rtol=1e-6, atol=1e-8)
+
+
+def test_a_checkpoint_is_marked_complete_only_after_every_file_is_written() -> None:
+    # a job killed mid-save leaves a directory without the marker; the chained job resumes from the newest marked one
+    from flash_ansr.train.train import CHECKPOINT_COMPLETE_MARKER
+
+    trainer = _build_resume_trainer(with_scheduler=True, scaler_enabled=True)
+    trainer.model.save = lambda directory, errors="ignore": (os.makedirs(directory, exist_ok=True),  # type: ignore[attr-defined]
+                                                             save_weights(trainer.model, directory))
+    with tempfile.TemporaryDirectory() as tmpdir, mock.patch("flash_ansr.train.train.save_config"), \
+            mock.patch("flash_ansr.train.train.load_config", return_value={}):
+        trainer._save_checkpoint(25, tmpdir)
+        marker = os.path.join(tmpdir, "checkpoint_25", CHECKPOINT_COMPLETE_MARKER)
+        assert open(marker).read().strip() == "25"
+        real_save = torch.save
+
+        def dies_at_training_state(obj, path, *a, **k):  # type: ignore[no-untyped-def]
+            if path.endswith("training_state.pt"):
+                raise OSError("Disk quota exceeded")
+            return real_save(obj, path, *a, **k)
+
+        with mock.patch("flash_ansr.train.train.torch.save", side_effect=dies_at_training_state):
+            try:
+                trainer._save_checkpoint(50, tmpdir)
+            except OSError:
+                pass
+        assert os.path.isdir(os.path.join(tmpdir, "checkpoint_50"))
+        assert not os.path.exists(os.path.join(tmpdir, "checkpoint_50", CHECKPOINT_COMPLETE_MARKER))

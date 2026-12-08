@@ -148,6 +148,9 @@ class FlashANSRModel(nn.Module):
         decoder_use_xsa_self_attn: bool = False,
         decoder_self_attn_gate: bool = False,
         decoder_cross_attn_gate: bool = False,
+        decoder_attn_qk_norm: bool = False,
+        encoder_attn_gate: bool = False,
+        encoder_attn_qk_norm: bool = False,
 
         decoder_block_norm_position: str = "pre",
         encoder_block_norm_position: str = "pre",
@@ -163,6 +166,7 @@ class FlashANSRModel(nn.Module):
 
         encoder_mask_query_norms: bool = False,
         sanitize_input_num: bool = False,
+        encoder_error_bars: bool = False,
 
         decoder_data_mode: str = "cross_attention",
         decoder_data_norm: str = "rms",
@@ -194,8 +198,12 @@ class FlashANSRModel(nn.Module):
             raise ValueError(f"pre_encoder_bits must be 16, 32 or 64, got {pre_encoder_bits}")
         self.pre_encoder_bits = pre_encoder_bits
 
+        # Error bars (owner 2026-12-05; flash_ansr.data.error_bars): each point carries [x, y, lower bars, upper bars],
+        # three columns per coordinate, NaN where no bar is given. Off by default: older checkpoints load unchanged.
+        self.encoder_error_bars = bool(encoder_error_bars)
+        self.encoder_data_columns = encoder_max_n_variables * (3 if self.encoder_error_bars else 1)
         self.pre_encoder = IEEE754PreEncoder(
-            input_size=encoder_max_n_variables, bits=pre_encoder_bits)
+            input_size=self.encoder_data_columns, bits=pre_encoder_bits)
 
         self.pre_encoder_numeric_tokens = IEEE754PreEncoder(input_size=1, bits=pre_encoder_bits)
         self.pre_encoder_noise_scale = pre_encoder_noise_scale
@@ -218,6 +226,8 @@ class FlashANSRModel(nn.Module):
             norm_position=encoder_block_norm_position,
             use_checkpointing=use_checkpointing,
             mask_query_norms=encoder_mask_query_norms,
+            attn_gate=encoder_attn_gate,
+            attn_qk_norm=encoder_attn_qk_norm,
         )
 
         if self.encoder.output_dim != decoder_model_dim:
@@ -244,6 +254,8 @@ class FlashANSRModel(nn.Module):
             use_xsa_self_attn=decoder_use_xsa_self_attn,
             gate_self_attn=decoder_self_attn_gate,
             gate_cross_attn=decoder_cross_attn_gate,
+            qk_norm_self_attn=decoder_attn_qk_norm,
+            qk_norm_cross_attn=decoder_attn_qk_norm,
             block_norm_position=decoder_block_norm_position,
             use_checkpointing=use_checkpointing,
             data_mode=decoder_data_mode,
@@ -546,6 +558,11 @@ class FlashANSRModel(nn.Module):
             decoder_use_xsa_self_attn=config_.get("decoder_use_xsa_self_attn", False),
             decoder_self_attn_gate=config_.get("decoder_self_attn_gate", False),
             decoder_cross_attn_gate=config_.get("decoder_cross_attn_gate", False),
+            # The attention-stability fix (owner 2026-12-05): QK-norm in the decoder's self- and cross-attention, and
+            # the output gate plus QK-norm in every encoder attention block. Off by default: older checkpoints load.
+            decoder_attn_qk_norm=config_.get("decoder_attn_qk_norm", False),
+            encoder_attn_gate=config_.get("encoder_attn_gate", False),
+            encoder_attn_qk_norm=config_.get("encoder_attn_qk_norm", False),
 
             decoder_block_norm_position=config_.get("decoder_block_norm_position", "pre"),
             encoder_block_norm_position=config_.get("encoder_block_norm_position", "pre"),
@@ -561,6 +578,7 @@ class FlashANSRModel(nn.Module):
 
             encoder_mask_query_norms=config_.get("encoder_mask_query_norms", False),
             sanitize_input_num=config_.get("sanitize_input_num", False),
+            encoder_error_bars=config_.get("encoder_error_bars", False),
 
             decoder_data_mode=data_mode,
             decoder_data_norm=config_.get("decoder_data_norm", "rms"),
@@ -590,10 +608,11 @@ class FlashANSRModel(nn.Module):
         # Read-and-trust was how a scrambled pre-encoding stayed invisible: D and E come off the
         # tensor, so a pre-encoder whose width disagrees with this model's is absorbed silently.
         # Check them against what this model was BUILT for.
-        if D != self.encoder_max_n_variables or E != self.pre_encoder.encoding_size:
+        if D != self.encoder_data_columns or E != self.pre_encoder.encoding_size:
             raise ValueError(
                 f"pre-encoding shape (D={D}, E={E}) disagrees with the model "
                 f"(encoder_max_n_variables={self.encoder_max_n_variables}, "
+                f"encoder_error_bars={self.encoder_error_bars}, "
                 f"pre_encoder.encoding_size={self.pre_encoder.encoding_size}). A dtype/width "
                 f"mismatch upstream reshapes rather than converts; refusing to encode.")
 
@@ -788,6 +807,8 @@ class FlashANSRModel(nn.Module):
         return self._logits(decoder_output)
 
     def complexity_prefix(self, mu: "float | int | None" = None, *,
+                          sigma: "float | None" = None,
+                          bounds: "tuple[float, float] | None" = None,
                           hypothesize: bool = False,
                           mask: "str | None" = None) -> tuple[list[int], list[float]]:
         """The generation prompt, up to the point where the model takes over.
@@ -807,6 +828,9 @@ class FlashANSRModel(nn.Module):
         for an accuracy-complexity front from one model. ``mu`` is simplipy's integer
         measure of the MASKED target (``engine.complexity``), exactly as trained.
 
+        ``sigma`` adds a spread to the stated ``mu`` (both in mu units) for a model trained with
+        ``complexity_block.spread``: the block then carries two ``<float>`` tokens, mean then spread.
+
         ``mu`` and ``hypothesize`` COMPOSE: state what you know, let the model hypothesize
         the rest. What you stated may not be hypothesized again -- the decode grammar bans
         re-opening a block already in the prefix, so the two never contradict each other.
@@ -820,13 +844,17 @@ class FlashANSRModel(nn.Module):
 
         Returns ``(initial_tokens, input_num)`` for generation.
         """
-        if mu is None and not hypothesize and mask is None:
+        if sigma is not None and mu is None:
+            raise ValueError("sigma is the spread of a stated complexity: give mu as well")
+        if bounds is not None and (mu is not None or sigma is not None):
+            raise ValueError("bounds=(low, high) states a complexity range on its own: drop mu and sigma")
+        if mu is None and bounds is None and not hypothesize and mask is None:
             raise ValueError("give at least one of mu=<value> (condition on a stated "
                              "complexity), hypothesize=True (let the model author property "
                              "blocks), or mask=... (promptable target format)")
         # Deferred import: flash_ansr.data imports the model package, not the other way around.
         from flash_ansr.data.serialization import (
-            COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN, COMPLEXITY_START_TOKEN,
+            COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPLEXITY_START_TOKEN,
             HYPOTHESIS_TOKEN, MASK_MODE_TOKENS)
 
         required: list[str] = []
@@ -836,6 +864,8 @@ class FlashANSRModel(nn.Module):
             required.append(MASK_MODE_TOKENS[mask])
         if mu is not None:
             required += [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
+        if bounds is not None:
+            required += [COMPLEXITY_START_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
         if hypothesize:
             required.append(HYPOTHESIS_TOKEN)
         missing = [token for token in required if token not in self.tokenizer]
@@ -848,10 +878,25 @@ class FlashANSRModel(nn.Module):
             tokens.append(self.tokenizer[MASK_MODE_TOKENS[mask]])
             numeric.append(float("nan"))
         if mu is not None:
-            tokens += [self.tokenizer[COMPLEXITY_START_TOKEN],
-                       self.tokenizer[COMPACT_CONSTANT_TOKEN],
+            if sigma is None:
+                tokens += [self.tokenizer[COMPLEXITY_START_TOKEN],
+                           self.tokenizer[COMPACT_CONSTANT_TOKEN],
+                           self.tokenizer[COMPLEXITY_END_TOKEN]]
+                numeric += [float("nan"), float(mu), float("nan")]
+            else:
+                tokens += [self.tokenizer[COMPLEXITY_START_TOKEN],
+                           self.tokenizer[COMPACT_CONSTANT_TOKEN],
+                           self.tokenizer[COMPACT_CONSTANT_TOKEN],
+                           self.tokenizer[COMPLEXITY_END_TOKEN]]
+                numeric += [float("nan"), float(mu), float(sigma), float("nan")]
+        if bounds is not None:
+            low, high = (float(value) for value in bounds)
+            if not low <= high:
+                raise ValueError(f"bounds must satisfy low <= high, got {bounds!r}")
+            tokens += [self.tokenizer[COMPLEXITY_START_TOKEN], self.tokenizer[COMPLEXITY_RANGE_TOKEN],
+                       self.tokenizer[COMPACT_CONSTANT_TOKEN], self.tokenizer[COMPACT_CONSTANT_TOKEN],
                        self.tokenizer[COMPLEXITY_END_TOKEN]]
-            numeric += [float("nan"), float(mu), float("nan")]
+            numeric += [float("nan"), float("nan"), low, high, float("nan")]
         if hypothesize:
             # The boundary. The model was never trained to utter it -- only the harness may
             # hand over the pen -- and everything after it carries loss.

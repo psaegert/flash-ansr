@@ -1,0 +1,116 @@
+# v25.0-T8.3-rehearsal-120M (owner 2026-12-05): the full real rehearsal of T8.3, 2M steps. T8.3-120M (release 0.20.0)
+# plus: one attention-stability fix in every attention block (output gate + QK-norm, encoder and decoder), distractor
+# columns (staged run S2's block), the stated complexity in three forms (exact / mean + spread / lower-upper range,
+# thirds), the 13 new operators in two weight tiers (0.25 / 0.05), margin loss kept. A twin with the derivation prior
+# follows; the better of the two, with small fixes, becomes the real T8.3.
+# Validation: the training stream's complexity forms; no distractors (as staged run S3), so the
+# validation CE stays comparable to S3's.
+#
+# Validation stream: the same generative shape, noise model and task blocks as training (complexity forms, noise
+# block, predict_y), but NO distractors and NO changes of units (review 2026-12-06: 20 % and 29 % of training
+# instances carry them), so val CE reads a simpler mix than training and is not a clean overfitting signal; it stays
+# comparable to S3's. Conditioned throughout
+# (condition_dropout 0), so validation CE stays a pure conditioned metric.
+source:
+  catalog: './catalog_train.yaml'
+  sampling:
+    n_support: prior
+    n_validation: 0
+    noise:
+      # Structure x shape x level noise model with errors in x and error bars (owner 2026-12-05): the bars are the
+      # noise's 16/84 % quantiles, quoted from the reading for value-dependent structures (proportional, power; owner
+      # 2026-12-06: from the clean value they gave it away). design/T8.3_NOISE_AND_ERROR_BARS.md; needs symbolic-data
+      # 0.19.0+noisebars5 or later; the families live in
+      # symbolic_data.noise_registry). Levels are the
+      # standardized scale (1.4826 MAD = 1) relative to the robust spread of the clean values.
+      p_clean: 0.30
+      level: [1.0e-4, 0.3]
+      structure:
+        weights: {homoscedastic: 0.40, proportional: 0.30, power: 0.10, input: 0.10, random: 0.10}
+        power_exponent: [0.25, 0.75]       # sigma ~ |f|^q
+        input_slope: [-1.5, 1.5]           # sigma ~ exp(a z(rank x_j)), x_j one of the VISIBLE inputs
+        random_log_sd: [0.25, 1.0]         # per-point lognormal sigma, r ~ Uniform (stated in the block)
+        p_composed: 0.25                   # sigma^2 = floor^2 + structure^2 (non-homoscedastic only)
+      shape:
+        weights: {gaussian: 0.50, uniform: 0.05, laplace: 0.10, student_t: 0.10, cauchy: 0.05,
+                  skew_normal: 0.10, asymmetric_laplace: 0.05, lognormal: 0.05}
+        student_t_df: [1.5, 30.0]          # log-uniform
+        skew_normal_alpha: [2.0, 10.0]     # |alpha|, sign drawn
+        asymmetric_laplace_kappa: [0.3333, 3.0]   # log-uniform
+      x:                                   # errors in x: of the noised instances, on the visible inputs
+        p_instance: 0.20
+        columns: {mean: 0.5, concentration: 1.0}   # per-instance rate ~ Beta(0.5, 0.5): beta-binomial columns
+        level: [1.0e-4, 0.1]               # the instance level, log-uniform
+        level_log_sd: 0.5                  # per-column jitter (reflected: each level stays log-uniform)
+        p_shared_model: 0.5                # all noised inputs share one structure x shape model
+      error_bars:                          # exact 68.27 % intervals; ONE reporting style per dataset
+        styles: {none: 0.62, y_only: 0.13, all: 0.20, ragged: 0.05}   # y bars on 35.5 % of noised instances
+        p_ragged: 0.5                      # per noised coordinate, in the ragged style
+      # Outlier prior, matching training exactly (see the symbolic_data.noise docstring).
+      outliers:
+        p_instance: 0.10                    # no literature analogue
+        rate: {name: beta, a: 1.0, b: 9.0}  # Kennedy et al. 2017; Oztuerk & Karabatsos 2017;
+                                            # matches ADBench's 47 real datasets (p50 6.3%)
+        magnitude: {name: lognormal, median: 5.0, sigma: 1.4}   # smooth, unbounded, fades
+                                            # both ends; log-scaling per Hogg, Bovy & Lang 2010
+        scale: neighbour                    # kappa vs what the nearest neighbour in x misses
+        sign: {mixed: 0.5, up: 0.25, down: 0.25}   # per problem; ours, unsourced
+        min_count: 1                        # Hoeting, Raftery & Madigan 1996
+tokenizer: './tokenizer.yaml'
+padding: 'zero'
+target_dialect: 'tagged'
+complexity_block:
+  p_present: 0.4
+  p_hypothesize: 0.2
+  # The stated complexity comes in three forms, a third each (owner 2026-12-05): exact; a mean and a spread (staged
+  # run S3: sigma log-normal in simplipy complexity units, median 20,000, log-sd 1); and a [lower, upper] range that
+  # contains the true value uniformly, its half-width drawn like sigma (lower bound clipped at 0). The range form is
+  # <complexity> <range> <float> <float> </complexity>.
+  forms: {exact: 1, spread: 1, bounds: 1}
+  spread:
+    median: 20000
+    log_sd: 1.0
+  bounds:
+    median: 20000
+    log_sd: 1.0
+# Promptable masking + constant infilling:
+# flags 5/5/90 all/fittable/unmasked; partial on 10% of unflagged instances with
+# per-slot 50/25/25 placeheld/expanded/compact; <predict_constants> attaches at
+# 0.5 after flagged skeletons and 0.9 on partial instances (>=1 placeholder,
+# CFG-conditioned, collection-stable only -- the gate withholds engine-internal
+# values). Prompt elements permute per instance; suffix pair swaps 50/50.
+mask_block:
+  p_mask_all: 0.05
+  p_mask_fittable: 0.05
+  p_partial: 0.1
+  p_placeheld: 0.5
+  p_predict_constants_flagged: 0.5
+  p_predict_constants_partial: 0.9
+
+predict_y_block:
+  p_present: 0.3333333333333333
+  p_conditional: 0.5
+  min_n_support: 8
+
+# <predict_residual>: how far the observation at a point sits off the law -- the same shape
+# as predict_y and the same cost, but a different question. The point is NOT held out (the
+# observation has to reach the model through the encoder for the target to be answerable),
+# the block is dropped rather than moved on an unconditioned instance (with nulled memory
+# the observation is unreachable in either placement), and it draws its point from what
+# predict_y left. p_clean above means ~30% of these targets are exactly zero, which is not
+# degenerate: telling a clean instance from a contaminated one is part of the task.
+residual_block:
+  p_present: 0.3333333333333333
+  p_conditional: 0.5
+  min_n_support: 8
+
+# Error bars (owner 2026-12-05): emit each point's lower/upper bars for the encoder (model: encoder_error_bars).
+error_bars: true
+
+# The noise block (owner 2026-12-05): the noise model that generated the data, from the problem's realized draw, as a
+# task block like complexity: hypothesized after <hypothesize> (before the expression, so every sampled candidate
+# carries its own; spelled in bytes, supervised) or prompted (a caller states a known noise model; compact, no loss).
+# Outliers are not in it: the outlier head's pre-pass is their hypothesis.
+noise_block:
+  p_present: 0.10
+  p_hypothesize: 0.25

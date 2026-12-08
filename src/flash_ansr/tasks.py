@@ -19,6 +19,7 @@ not by the benchmark driver.
 """
 from __future__ import annotations
 
+from flash_ansr.data.error_bars import assemble_data
 import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -175,8 +176,9 @@ def _seeded_generator(device: Any, seed: int | None) -> torch.Generator | None:
 
 
 def _encoder_batch(X: np.ndarray, y: np.ndarray, n_variables: int,
-                   device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack ``(X, y)`` into the (1, n_points, n_variables + 1) tensor the encoder reads."""
+                   device: torch.device | str, error_bars: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack ``(X, y)`` into the (1, n_points, n_variables + 1) tensor the encoder reads (three times as wide, with
+    NaN bars, for a model built with ``encoder_error_bars``)."""
     x_arr = torch.as_tensor(np.asarray(X, dtype=NUMERIC_DTYPE_NP))
     y_arr = torch.as_tensor(np.asarray(y, dtype=NUMERIC_DTYPE_NP)).reshape(-1, 1)
     if x_arr.ndim == 1:
@@ -187,7 +189,7 @@ def _encoder_batch(X: np.ndarray, y: np.ndarray, n_variables: int,
     if not bool(torch.isfinite(y_arr).all()):
         raise ValueError("y contains non-finite values; drop or impute them before scoring.")
 
-    data = torch.cat([torch.as_tensor(pad_input_set(x_arr, n_variables)), y_arr], dim=-1)
+    data = assemble_data(torch.as_tensor(pad_input_set(x_arr, n_variables)), y_arr, None, error_bars=error_bars)
     data = data.unsqueeze(0).to(device)
     attn_mask = torch.ones(1, data.shape[1], dtype=torch.bool, device=device)
     return data, attn_mask
@@ -227,7 +229,8 @@ def _conditioning(estimator: Any, X: Any, y: Any, *, conditioned: bool, n_rows: 
     if conditioned:
         if X is None or y is None:
             raise ValueError(f"{verb}() needs X and y unless conditioned=False.")
-        data, attn_mask = _encoder_batch(X, y, estimator.n_variables, model.device)
+        data, attn_mask = _encoder_batch(X, y, estimator.n_variables, model.device,
+                                         error_bars=bool(getattr(model, "encoder_error_bars", False)))
         return data, attn_mask, None
 
     if not getattr(model, "optional_condition", False):
@@ -238,7 +241,8 @@ def _conditioning(estimator: Any, X: Any, y: Any, *, conditioned: bool, n_rows: 
         # Discarded by the null substitution -- shape is all that matters.
         X = np.zeros((1, estimator.n_variables), dtype=NUMERIC_DTYPE_NP)
         y = np.zeros((1,), dtype=NUMERIC_DTYPE_NP)
-    data, attn_mask = _encoder_batch(X, y, estimator.n_variables, model.device)
+    data, attn_mask = _encoder_batch(X, y, estimator.n_variables, model.device,
+                                         error_bars=bool(getattr(model, "encoder_error_bars", False)))
     mask = torch.zeros(n_rows, dtype=torch.bool, device=model.device)
     return data, attn_mask, mask
 
@@ -355,7 +359,8 @@ def score_outliers(estimator: Any, X: np.ndarray, y: np.ndarray) -> np.ndarray:
     eos = _require(tokenizer, "<eos>", "score_outliers")
 
     device = model.device
-    data, attn_mask = _encoder_batch(X, y, estimator.n_variables, device)
+    data, attn_mask = _encoder_batch(X, y, estimator.n_variables, device,
+                                     error_bars=bool(getattr(model, "encoder_error_bars", False)))
 
     # A minimal <bos> <eos> decoder input: the head reads point_representations, which the ENCODER
     # populates, so the decoder side only has to be well-formed, never meaningful.

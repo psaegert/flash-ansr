@@ -22,6 +22,7 @@ from tqdm import tqdm
 from flash_ansr.model import FlashANSRModel
 from flash_ansr.data import FlashANSRDataset
 from flash_ansr.data.collate import mask_float_targets
+from flash_ansr.data.error_bars import assemble_data
 from flash_ansr.utils.config_io import load_config, save_config, unfold_config
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.train.optimizers import build_optimizer
@@ -102,7 +103,10 @@ FRESH_RUN_TRAIN_SETTINGS: dict[str, Any] = {
 }
 
 TASK_SEGMENT_NAMES = {0: "expression", 1: "complexity", 2: "predict_y", 3: "predict_constants",
-                      4: "predict_residual"}
+                      4: "predict_residual", 5: "noise"}
+
+#: The file a checkpoint directory gets last, once every other file is written (resume picks only those).
+CHECKPOINT_COMPLETE_MARKER = "COMPLETE"
 
 
 def _per_task_ce(logits: torch.Tensor, labels: torch.Tensor, segments: torch.Tensor,
@@ -198,7 +202,7 @@ def _ce_split_metrics(batch: "dict[str, Any]", logits: torch.Tensor,
 
     # THE ANCHOR (owner request 2026-08-24): expression CE on instances shaped exactly
     # like the base task -- nothing that precedes the expression informs it (complexity
-    # block absent; predict_y and predict_residual absent or in the CONDITIONAL
+    # and noise blocks absent; predict_y and predict_residual absent or in the CONDITIONAL
     # position, which follows the expression and cannot reach its logits under causal
     # masking). In a base arm every instance qualifies, so the anchor equals the plain expression CE; across arms it
     # is the like-for-like main-task curve. It does NOT equalize the data distribution:
@@ -208,8 +212,11 @@ def _ce_split_metrics(batch: "dict[str, Any]", logits: torch.Tensor,
     mask_mode_list = batch.get('mask_mode')
     n_placeholders_list = batch.get('n_placeholders')
     predict_residual = batch.get('predict_residual')
+    noise_variant_list = batch.get('noise_block_variant')
     anchor = rows([
         (complexity_variant_list is None or complexity_variant_list[i] is None)
+        # a noise block (prompted or hypothesized) precedes the expression and informs it, like complexity
+        and (noise_variant_list is None or noise_variant_list[i] is None)
         and (predict_y is None or predict_y[i] is None or bool(predict_y[i]["conditional"]))
         and (predict_residual is None or predict_residual[i] is None
              or bool(predict_residual[i]["conditional"]))
@@ -1044,7 +1051,7 @@ class Trainer:
             self._apply_prompt_mask(micro_batch)
             self._apply_task_mask(micro_batch)
             self._apply_float_target_mask(micro_batch)
-            data_tensor = torch.cat([micro_batch['x_tensors'], micro_batch['y_tensors']], dim=-1)
+            data_tensor = assemble_data(micro_batch['x_tensors'], micro_batch['y_tensors'], micro_batch.get('err_tensors'), error_bars=bool(getattr(self.model, 'encoder_error_bars', False)))
 
             if self.amp_dtype == torch.float32:
                 autocast_context = torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=False)
@@ -1242,7 +1249,7 @@ class Trainer:
                 self._apply_prompt_mask(batch)
                 self._apply_task_mask(batch)
                 self._apply_float_target_mask(batch)
-                data_tensor = torch.cat([batch['x_tensors'], batch['y_tensors']], dim=-1)
+                data_tensor = assemble_data(batch['x_tensors'], batch['y_tensors'], batch.get('err_tensors'), error_bars=bool(getattr(self.model, 'encoder_error_bars', False)))
 
                 with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype):
                     # val keeps unconditional_prob=0.0 -> condition_mask is all-True (== None == fully
@@ -1358,6 +1365,10 @@ class Trainer:
             reference='relative',
             recursive=True,
             resolve_paths=True)
+        # Written last: a job killed mid-save (wall time, a full quota) leaves a directory without it, and a chained
+        # job resumes from the newest directory that has it, never from a half-written one.
+        with open(os.path.join(save_directory, CHECKPOINT_COMPLETE_MARKER), "w") as handle:
+            handle.write(f"{step}\n")
         print(f"Checkpoint saved at {save_directory}")
 
     def _check_fresh_run_settings(self) -> None:

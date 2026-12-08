@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from flash_ansr.model.common import FeedForward, SetNormBase, get_norm_layer
+from flash_ansr.model.common.components import QKNorm
 from flash_ansr.model.encoders.base import SetEncoder
 
 
@@ -42,7 +43,9 @@ class MultiheadAttentionBlock(nn.Module):
         dropout: float = 0.0,
         bias: bool = True,
         is_self_attention: bool = False,
-        query_is_projected: bool = False
+        query_is_projected: bool = False,
+        use_gate: bool = False,
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         if dim_out % n_heads != 0:
@@ -69,6 +72,11 @@ class MultiheadAttentionBlock(nn.Module):
             self.w_kv = nn.Linear(dim_kv, 2 * dim_out, bias=bias)
 
         self.w_o = nn.Linear(dim_out, dim_out, bias=bias)
+        # The attention-stability fix (owner 2026-12-05), as in the decoder: an elementwise, head-specific sigmoid
+        # gate on the attention output computed from the query stream (Qiu et al. 2025), and QK-norm. Off by default.
+        self.w_g: nn.Linear | None = nn.Linear(dim_q, dim_out, bias=bias) if use_gate else None
+        self.q_norm: QKNorm | None = QKNorm(self.head_dim) if use_qk_norm else None
+        self.k_norm: QKNorm | None = QKNorm(self.head_dim) if use_qk_norm else None
 
     def forward(
         self,
@@ -105,6 +113,8 @@ class MultiheadAttentionBlock(nn.Module):
         q = q.view(batch_size, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(batch_size, seq_len_kv, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(batch_size, seq_len_kv, self.n_heads, self.head_dim).transpose(1, 2)
+        if self.q_norm is not None and self.k_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
 
         # Reshape mask for PyTorch's SDPA (scaled dot-product attention).
         # Input mask is (B, L_kv). We need it to be broadcastable to (B, H, L_q, L_kv).
@@ -121,6 +131,8 @@ class MultiheadAttentionBlock(nn.Module):
         )
 
         attn_output = attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len_q, -1)
+        if self.w_g is not None:
+            attn_output = attn_output * torch.sigmoid(self.w_g(query))
         return self.w_o(attn_output)
 
 
@@ -182,6 +194,8 @@ class MAB(nn.Module):
         ffn_norm: str = "none",
         norm_position: str = "pre",
         mask_query_norms: bool = False,
+        attn_gate: bool = False,
+        attn_qk_norm: bool = False,
     ):
         super().__init__()
         self.use_checkpointing = use_checkpointing
@@ -202,7 +216,9 @@ class MAB(nn.Module):
             n_heads=n_heads,
             dropout=dropout,
             is_self_attention=is_self_attention,
-            query_is_projected=query_is_projected
+            query_is_projected=query_is_projected,
+            use_gate=attn_gate,
+            use_qk_norm=attn_qk_norm,
         )
 
         # In post-norm, the residual norm on the attention sub-layer must match
@@ -313,7 +329,7 @@ class MAB(nn.Module):
 class SAB(nn.Module):
     """Self-attention block operating on set elements."""
 
-    def __init__(self, dim: int, n_heads: int, ffn_hidden_dim: Optional[int] = None, dropout: float = 0.0, attn_norm: str = "none", ffn_norm: str = "none", use_checkpointing: bool = False, norm_position: str = "pre"):
+    def __init__(self, dim: int, n_heads: int, ffn_hidden_dim: Optional[int] = None, dropout: float = 0.0, attn_norm: str = "none", ffn_norm: str = "none", use_checkpointing: bool = False, norm_position: str = "pre", attn_gate: bool = False, attn_qk_norm: bool = False):
         super().__init__()
         self.mab = MAB(
             dim_q=dim, dim_kv=dim, dim=dim, n_heads=n_heads,
@@ -323,6 +339,8 @@ class SAB(nn.Module):
             attn_norm=attn_norm,
             ffn_norm=ffn_norm,
             norm_position=norm_position,
+            attn_gate=attn_gate,
+            attn_qk_norm=attn_qk_norm,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -353,7 +371,7 @@ class ISAB(nn.Module):
     inducing points — and already receives the set mask on its key/value stream.
     """
 
-    def __init__(self, dim_in: int, dim_out: int, n_heads: int, n_inducing_points: int, ffn_hidden_dim: Optional[int] = None, dropout: float = 0.0, attn_norm: str = "none", ffn_norm: str = "none", use_checkpointing: bool = False, norm_position: str = "pre", mask_query_norms: bool = False):
+    def __init__(self, dim_in: int, dim_out: int, n_heads: int, n_inducing_points: int, ffn_hidden_dim: Optional[int] = None, dropout: float = 0.0, attn_norm: str = "none", ffn_norm: str = "none", use_checkpointing: bool = False, norm_position: str = "pre", mask_query_norms: bool = False, attn_gate: bool = False, attn_qk_norm: bool = False):
         super().__init__()
         self.inducing_points = nn.Parameter(torch.randn(1, n_inducing_points, dim_out))
         nn.init.xavier_uniform_(self.inducing_points)
@@ -365,6 +383,8 @@ class ISAB(nn.Module):
             attn_norm=attn_norm, ffn_norm=ffn_norm,
             query_is_projected=True,
             norm_position=norm_position,
+            attn_gate=attn_gate,
+            attn_qk_norm=attn_qk_norm,
         )
         self.mab_self = MAB(
             dim_q=dim_in, dim_kv=dim_out, dim=dim_out, n_heads=n_heads,
@@ -373,6 +393,8 @@ class ISAB(nn.Module):
             attn_norm=attn_norm, ffn_norm=ffn_norm,
             norm_position=norm_position,
             mask_query_norms=mask_query_norms,
+            attn_gate=attn_gate,
+            attn_qk_norm=attn_qk_norm,
         )
 
     def forward(self, x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -416,7 +438,7 @@ class ISAB(nn.Module):
 class PMA(nn.Module):
     """Pooling by multi-head attention module turning sets into fixed-size summaries."""
 
-    def __init__(self, dim: int, n_heads: int, n_seeds: int, ffn_hidden_dim: Optional[int] = None, dropout: float = 0.0, attn_norm: str = "none", ffn_norm: str = "none", use_checkpointing: bool = False, norm_position: str = "pre"):
+    def __init__(self, dim: int, n_heads: int, n_seeds: int, ffn_hidden_dim: Optional[int] = None, dropout: float = 0.0, attn_norm: str = "none", ffn_norm: str = "none", use_checkpointing: bool = False, norm_position: str = "pre", attn_gate: bool = False, attn_qk_norm: bool = False):
         super().__init__()
         self.seed_vectors = nn.Parameter(torch.randn(1, n_seeds, dim))
         nn.init.xavier_uniform_(self.seed_vectors)
@@ -428,6 +450,8 @@ class PMA(nn.Module):
             attn_norm=attn_norm, ffn_norm=ffn_norm,
             query_is_projected=True,
             norm_position=norm_position,
+            attn_gate=attn_gate,
+            attn_qk_norm=attn_qk_norm,
         )
 
     def forward(self, x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
@@ -498,6 +522,8 @@ class SetTransformer(SetEncoder):
         attn_norm: str = "none", ffn_norm: str = "none", output_norm: str = "none", use_checkpointing: bool = False,
         norm_position: str = "pre",
         mask_query_norms: bool = False,
+        attn_gate: bool = False,
+        attn_qk_norm: bool = False,
     ):
         super().__init__()
         if isinstance(n_inducing_points, int):
@@ -506,12 +532,12 @@ class SetTransformer(SetEncoder):
         self.embedding = nn.Linear(input_dim, model_dim)
 
         self.isabs = nn.ModuleList([
-            ISAB(model_dim, model_dim, n_heads, n_ip, ffn_hidden_dim=ffn_hidden_dim, dropout=dropout, attn_norm=attn_norm, ffn_norm=ffn_norm, use_checkpointing=use_checkpointing, norm_position=norm_position, mask_query_norms=mask_query_norms)
+            ISAB(model_dim, model_dim, n_heads, n_ip, ffn_hidden_dim=ffn_hidden_dim, dropout=dropout, attn_norm=attn_norm, ffn_norm=ffn_norm, use_checkpointing=use_checkpointing, norm_position=norm_position, mask_query_norms=mask_query_norms, attn_gate=attn_gate, attn_qk_norm=attn_qk_norm)
             for n_ip in n_inducing_points
         ])
-        self.pma = PMA(model_dim, n_heads, n_seeds, ffn_hidden_dim=ffn_hidden_dim, dropout=dropout, attn_norm=attn_norm, ffn_norm=ffn_norm, use_checkpointing=use_checkpointing, norm_position=norm_position)
+        self.pma = PMA(model_dim, n_heads, n_seeds, ffn_hidden_dim=ffn_hidden_dim, dropout=dropout, attn_norm=attn_norm, ffn_norm=ffn_norm, use_checkpointing=use_checkpointing, norm_position=norm_position, attn_gate=attn_gate, attn_qk_norm=attn_qk_norm)
         self.sabs = nn.ModuleList([
-            SAB(model_dim, n_heads, ffn_hidden_dim=ffn_hidden_dim, dropout=dropout, attn_norm=attn_norm, ffn_norm=ffn_norm, use_checkpointing=use_checkpointing, norm_position=norm_position)
+            SAB(model_dim, n_heads, ffn_hidden_dim=ffn_hidden_dim, dropout=dropout, attn_norm=attn_norm, ffn_norm=ffn_norm, use_checkpointing=use_checkpointing, norm_position=norm_position, attn_gate=attn_gate, attn_qk_norm=attn_qk_norm)
             for _ in range(n_sab)
         ])
         self.output_norm = get_norm_layer(output_norm, model_dim)

@@ -5,6 +5,7 @@ pre-generated symbolic-regression problems can be tokenized, preprocessed and co
 padded tensor batches consumed during training.
 """
 import copy
+import math
 import os
 import time
 import warnings
@@ -19,6 +20,7 @@ from tqdm import tqdm
 
 from flash_ansr.data.collate import BatchFormatter
 from flash_ansr.data.serialization import (
+    COMPLEXITY_RANGE_TOKEN,
     HYPOTHESIS_TOKEN,
     MASK_MODE_TOKENS,
     PREDICT_CONSTANTS_TOKENS,
@@ -33,6 +35,8 @@ from flash_ansr.data.serialization import (
 )
 from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
+from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
+from flash_ansr.data.noise_block import NOISE_TOKENS
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
@@ -76,6 +80,33 @@ def _validate_task_block(raw: "dict[str, Any] | None", *, name: str,
             raise ValueError(f"{name}.{key} must be a positive integer, got {raw[key]!r}")
         validated[key] = value
     return validated
+
+
+COMPLEXITY_FORMS = ("exact", "spread", "bounds")
+
+
+def _validate_complexity_forms(raw: Any) -> dict[str, float]:
+    """``complexity_block.forms``: the mixture over the three STATED forms (owner 2026-12-05) -- ``exact`` (one value),
+    ``spread`` (a mean and a spread) and ``bounds`` (a lower and an upper bound). Non-negative weights over a subset of
+    the three, normalized here; at least one positive."""
+    if not isinstance(raw, dict) or not raw or not set(raw) <= set(COMPLEXITY_FORMS):
+        raise ValueError(f"complexity_block.forms must map a subset of {list(COMPLEXITY_FORMS)} to weights, got {raw!r}")
+    out = {key: float(value) for key, value in raw.items()}
+    if not all(math.isfinite(value) and value >= 0 for value in out.values()) or sum(out.values()) <= 0:
+        raise ValueError(f"complexity_block.forms: weights must be finite, non-negative and not all zero, got {raw!r}")
+    total = sum(out.values())
+    return {key: value / total for key, value in out.items() if value > 0}
+
+
+def _validate_complexity_spread(raw: Any) -> dict[str, float]:
+    """``complexity_block.spread``: the log-normal prior of the stated spread sigma, in simplipy complexity units --
+    exactly ``median`` and ``log_sd``, both positive (no bounds on sigma itself; owner 2026-11-13)."""
+    if not isinstance(raw, dict) or set(raw) != {"median", "log_sd"}:
+        raise ValueError(f"complexity_block.spread must carry exactly ['log_sd', 'median'], got {raw!r}")
+    out = {key: float(raw[key]) for key in ("median", "log_sd")}
+    if not all(math.isfinite(value) and value > 0 for value in out.values()):
+        raise ValueError(f"complexity_block.spread: median and log_sd must be positive and finite, got {raw!r}")
+    return out
 
 
 class FlashANSRDataset:
@@ -122,6 +153,9 @@ class FlashANSRDataset:
         residual_block: "dict[str, Any] | None" = None,
         mask_block: "dict[str, Any] | None" = None,
         units_block: "dict[str, Any] | None" = None,
+        distractor_block: "dict[str, Any] | None" = None,
+        error_bars: bool = False,
+        noise_block: "dict[str, Any] | None" = None,
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
@@ -196,9 +230,37 @@ class FlashANSRDataset:
         # <predict_y> auxiliary block, requiring the expression wrappers and their block
         # tokens up front. A PROMPTED complexity is compact, a HYPOTHESIZED one is spelled
         # in bits, and no instance carries both (owner ruling 2026-08-27).
+        # An optional `spread` (owner rulings 2026-11-13) turns the stated complexity into a mean and a spread:
+        # the block carries (mu + sigma * eps, sigma), sigma log-normal in complexity units, eps standard normal.
+        # Optional `forms` and `bounds` (owner 2026-12-05, T8.3 rehearsal): a stated complexity comes in one of three
+        # forms -- exact, (mean, spread), or a [lower, upper] range drawn uniformly around the true value, its half-width
+        # log-normal like the spread -- mixed by `forms`. Without `forms`, a config with `spread` states the spread form
+        # and one without states the exact form, as before.
+        extras: dict[str, Any] = {}
+        if isinstance(complexity_block, dict):
+            complexity_block = dict(complexity_block)
+            for key in ("spread", "bounds", "forms"):
+                if key in complexity_block:
+                    extras[key] = complexity_block.pop(key)
         self.complexity_block = _validate_task_block(
             complexity_block, name="complexity_block",
             probability_keys=("p_present", "p_hypothesize"))
+        if self.complexity_block is not None:
+            for key in ("spread", "bounds"):
+                if key in extras:
+                    self.complexity_block[key] = _validate_complexity_spread(extras[key])
+            if "forms" in extras:
+                forms = _validate_complexity_forms(extras["forms"])
+            else:
+                forms = {"spread": 1.0} if "spread" in self.complexity_block else {"exact": 1.0}
+            for form in ("spread", "bounds"):
+                if form in forms and form not in self.complexity_block:
+                    raise ValueError(f"complexity_block.forms states {form!r}: give complexity_block.{form} "
+                                     f"(median, log_sd) as well")
+            if "bounds" in forms and COMPLEXITY_RANGE_TOKEN not in tokenizer:
+                raise ValueError(f"complexity_block.forms 'bounds' requires the {COMPLEXITY_RANGE_TOKEN} token "
+                                 f"in the tokenizer")
+            self.complexity_block["forms"] = forms
         if self.complexity_block is not None:
             if self.complexity_block["p_present"] + self.complexity_block["p_hypothesize"] > 1.0:
                 raise ValueError("complexity_block: p_present + p_hypothesize must not exceed 1.0 "
@@ -249,6 +311,29 @@ class FlashANSRDataset:
         if self.units_block is not None and target_dialect != TARGET_DIALECT_TAGGED:
             raise ValueError("units_block requires target_dialect='tagged': the law's dimensions are inferred "
                              "on the tagged canonical target.")
+        # Distractors (owner rulings 2026-11-13; flash_ansr.data.distractors): some unused input columns keep their
+        # drawn values. They only exist where unused columns are zeroed at all.
+        self.distractor_block = validate_distractor_block(distractor_block)
+        # Error bars (owner 2026-12-05): emit each point's lower/upper bars ("err_tensors"), for a model built with
+        # encoder_error_bars. The bars come from the source's structure x shape noise model (symbolic-data).
+        self.error_bars = bool(error_bars)
+        # The noise block (owner 2026-12-05; flash_ansr.data.noise_block): the generating noise model as a task block,
+        # hypothesized after <hypothesize> or prompted, like complexity. Needs the structure x shape noise model.
+        self.noise_block = _validate_task_block(noise_block, name="noise_block",
+                                                probability_keys=("p_present", "p_hypothesize"))
+        if self.noise_block is not None:
+            if self.noise_block["p_present"] + self.noise_block["p_hypothesize"] > 1.0:
+                raise ValueError("noise_block: p_present + p_hypothesize must not exceed 1.0")
+            spec = getattr(source, "noise_spec", None)
+            if spec is None or getattr(spec, "structure", None) is None:
+                raise ValueError("noise_block needs a source with symbolic-data's structure x shape noise model "
+                                 "(source.sampling.noise with structure and shape)")
+            needed = [*NOISE_TOKENS, *((HYPOTHESIS_TOKEN,) if self.noise_block["p_hypothesize"] > 0.0 else ())]
+            missing = [t for t in needed if t not in tokenizer]
+            if missing:
+                raise ValueError(f"noise_block needs these tokens in the tokenizer: {missing}")
+        if self.distractor_block is not None and padding != "zero":
+            raise ValueError("distractor_block requires padding='zero': with any other padding no column is zeroed.")
         if (self.complexity_block is not None or self.predict_y_block is not None
                 or self.mask_block is not None or self.residual_block is not None):
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
@@ -281,6 +366,9 @@ class FlashANSRDataset:
             residual_block=self.residual_block,
             mask_block=self.mask_block,
             units_block=self.units_block,
+            distractor_block=self.distractor_block,
+            error_bars=self.error_bars,
+            noise_block=self.noise_block,
         )
         self._preprocessor_prompt_config = (
             copy.deepcopy(preprocessor.prompt_config) if preprocessor is not None else None
@@ -413,6 +501,9 @@ class FlashANSRDataset:
             residual_block=config_.get("residual_block"),
             mask_block=config_.get("mask_block"),
             units_block=config_.get("units_block"),
+            distractor_block=config_.get("distractor_block"),
+            error_bars=bool(config_.get("error_bars", False)),
+            noise_block=config_.get("noise_block"),
         )
 
     def save(
@@ -834,7 +925,7 @@ class FlashANSRDataset:
                 # over the run, logged by the trainer.
                 for counter_key in ("n_skipped_task_blocks",
                                     "n_dropped_nonfinite", "n_dropped_truncation",
-                                    *UNITS_COUNTER_KEYS):
+                                    *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS):
                     value = metadata_and_constants.get(counter_key)
                     if value is not None:
                         self.stream_counters[counter_key] = (
@@ -850,6 +941,9 @@ class FlashANSRDataset:
                         for c in metadata_and_constants["constants"]
                     ],
                 }
+                if self._stream.error_bars:   # a COPY: the ring slot is recycled on refill (see residual below)
+                    batch_dict["err_tensors"] = torch.from_numpy(
+                        self._stream.buffers["err_tensors"][completed_slot_idx]).clone()
                 # T0 contract (key present <=> feature on): the contamination labels are
                 # emitted only when the source runs a noise mixture.
                 if getattr(self._stream.source, "noise_spec", None) is not None:

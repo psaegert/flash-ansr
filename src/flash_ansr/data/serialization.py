@@ -36,6 +36,9 @@ COMPACT_CONSTANT_TOKEN = "<float>"
 # the predict_y tokens are new with this feature.
 COMPLEXITY_START_TOKEN = "<complexity>"
 COMPLEXITY_END_TOKEN = "</complexity>"
+# A stated complexity RANGE (T8.3 rehearsal, owner 2026-12-05): <complexity> <range> <float> <float> </complexity>,
+# lower then upper bound; the marker tells it apart from the (mean, spread) pair, which has the same two <float>s.
+COMPLEXITY_RANGE_TOKEN = "<range>"
 PREDICT_Y_START_TOKEN = "<predict_y>"
 PREDICT_Y_END_TOKEN = "</predict_y>"
 POINT_START_TOKEN = "<point>"

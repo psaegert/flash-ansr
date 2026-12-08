@@ -189,3 +189,6 @@ cython_debug/
 
 # Local training runs and downloaded checkpoints
 runs/
+
+# local, untracked configs (restricted or machine-specific: holdout lists, paths)
+*.local.yaml
