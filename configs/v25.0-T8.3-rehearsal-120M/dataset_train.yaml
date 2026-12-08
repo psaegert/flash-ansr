@@ -5,8 +5,7 @@
 # follows; the better of the two, with small fixes, becomes the real T8.3.
 #
 # v25.0-T8.3-120M: T8.1-120M's training stream plus the units augmentation of arm Uh (units_block below; owner
-# 2026-11-03), which passed the pre-registered decider on T8-3M (fastsrb SRRs 16.7 -> 32.5 % at 1,024 draws, paired
-# McNemar p 2e-4; in-range catalogs unchanged).
+# 2026-11-03).
 #
 # v25.0-T1 train dataset. Priors are pinned explicitly, never defaulted.
 #

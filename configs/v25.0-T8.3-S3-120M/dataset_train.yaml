@@ -2,8 +2,7 @@
 # and a spread on the stated complexity (complexity_block.spread below; owner 2026-11-13). Stage 2's header follows.
 #
 # v25.0-T8.3-S2-120M: stage 2 of the T8.3 staged runs = stage 1's stream plus two data changes (owner 2026-11-13):
-#   - the units augmentation of arm Uh (units_block below; owner 2026-11-03), which passed the pre-registered decider
-#     on T8-3M (fastsrb exact recoveries 16.7 -> 32.5 % at 1,024 draws, paired McNemar p 2e-4; in-range unchanged);
+#   - the units augmentation of arm Uh (units_block below; owner 2026-11-03);
 #   - distractors (distractor_block below; flash_ansr.data.distractors): 20 % of instances keep some unused input
 #     columns as drawn instead of zeroing them, one and then each further one with a fair coin (only limit: the
 #     zeroed columns), each scaled like a randomly chosen used variable when the instance's units changed.
