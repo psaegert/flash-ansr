@@ -463,6 +463,15 @@ class Trainer:
         # that guarantees it costs one reduction per parameter per step, so it is opt-in (see run()).
         self._touch_all_parameters = False
 
+        # Per-module gradient norms, measured before clipping, logged every step as grad_norm/<module> (off by
+        # default). A module is a parameter's owning module path cut to module_grad_norm_depth components, so
+        # encoder.embedding, encoder.isabs.0 and decoder.layers.3 each get one norm at the default depth 3.
+        self.module_grad_norms = bool(self.config.get('module_grad_norms', False))
+        self.module_grad_norm_depth = int(self.config.get('module_grad_norm_depth', 3))
+        if self.module_grad_norm_depth < 1:
+            raise ValueError(f"module_grad_norm_depth must be at least 1, got {self.module_grad_norm_depth}")
+        self._module_grad_norm_layout: "tuple[list[tuple[torch.nn.Parameter, int]], list[str]] | None" = None
+
         # Outlier-head auxiliary loss (noise mixture). weight 0.0 <=> off. pos_weight
         # rebalances the BCE positive class; the ruling starts at 1.0 (calibrated suspicion
         # scores) -- raise only if the head under-fires.
@@ -1131,6 +1140,7 @@ class Trainer:
         # from the top of the method for the same reason.
         if do_optimizer_step:
             self.scaler.unscale_(self.optimizer)
+            module_norms = self._module_gradient_norms() if self.module_grad_norms else None
             total_gradient_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), 2.0)
 
             # The step's one host transfer: every scalar at once, then the finiteness check
@@ -1147,6 +1157,9 @@ class Trainer:
             put("z", total_z_loss)
             put("loss", total_loss)
             put("grad_norm", total_gradient_norm)
+            if module_norms is not None:
+                for key, norm in module_norms.items():
+                    put(f"grad_norm/{key}", norm)
             put("log_z", logit_scale_sums[0])
             put("absmean", logit_scale_sums[1])
             put("n_positions", logit_scale_sums[2])
@@ -1178,6 +1191,9 @@ class Trainer:
                 # the logit projection's largest row norm alongside them.
                 extra["train_log_z"] = values["log_z"] / values["n_positions"]
                 extra["train_logit_absmean"] = values["absmean"] / values["n_positions"]
+            if module_norms is not None:
+                for key in module_norms:
+                    extra[f"grad_norm/{key}"] = values[f"grad_norm/{key}"]
             if "head_row_norm_max" in values:
                 extra["head_row_norm_max"] = values["head_row_norm_max"]
             if self.outlier_loss_weight > 0.0:
@@ -1202,6 +1218,37 @@ class Trainer:
                 self._log_metrics(step, values["ce"], values["loss"], values["grad_norm"])
             if self.lr_scheduler is not None:
                 self.lr_scheduler.step()
+
+    def _module_gradient_norms(self) -> dict[str, torch.Tensor]:
+        """``{module: L2 norm of its parameters' gradients}``, on the device, for the parameters that have one.
+
+        One fused norm over all gradients and one scatter into the modules; the caller moves the values to the host
+        with the step's other scalars. The modules are the parameters' owning module paths cut to
+        ``module_grad_norm_depth`` components (a compiled model's ``_orig_mod.`` prefix is dropped).
+        """
+        if self._module_grad_norm_layout is None:
+            keys: list[str] = []
+            layout: list[tuple[torch.nn.Parameter, int]] = []
+            for name, p in self.model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                name = name.removeprefix("_orig_mod.")
+                owner = name.split(".")[:-1]
+                key = ".".join(owner[:self.module_grad_norm_depth]) if owner else name
+                if key not in keys:
+                    keys.append(key)
+                layout.append((p, keys.index(key)))
+            self._module_grad_norm_layout = (layout, keys)
+        layout, keys = self._module_grad_norm_layout
+        present = [(p.grad, index) for p, index in layout if p.grad is not None]
+        if not present:
+            return {}
+        norms = torch._foreach_norm([grad for grad, _ in present])
+        squares = torch.stack(norms).float().square()
+        index = torch.tensor([i for _, i in present], device=squares.device)
+        totals = torch.zeros(len(keys), device=squares.device).index_add_(0, index, squares).sqrt()
+        seen = sorted({i for _, i in present})
+        return {keys[i]: totals[i] for i in seen}
 
     def _effective_validate_num_workers(self) -> int | None:
         """Worker count for the validation pool: the explicit override, else ``num_workers``."""

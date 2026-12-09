@@ -135,6 +135,10 @@ a fresh run must set `input_projections: adamuon` (the trainer refuses otherwise
 other `FRESH_RUN_TRAIN_SETTINGS`). `regroup_adamuon_state` carries a checkpoint's optimizer state
 from one grouping to the other: unmoved tensors keep their moments, moved ones start fresh.
 
+`module_grad_norms: true` logs the gradient norm of every module before clipping, every step, as
+`grad_norm/<module>` (the module path cut to `module_grad_norm_depth` components, default 3, so
+`encoder.embedding`, `encoder.isabs.0` and `decoder.layers.3` each get one).
+
 Two auxiliary terms join the cross-entropy: `outlier_loss_weight` (the per-point outlier head)
 and `z_loss_weight` (PaLM's log² Z in fp32, the restoring force on the loss-flat shared logit
 offset; 0.0 turns it off). The logit scale is logged every step as `train_log_z`,

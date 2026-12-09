@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `regroup_adamuon_state` carries an AdaMuon checkpoint's optimizer state from one `input_projections` grouping to
   the other: tensors that keep their update keep their moments, the moved ones start fresh.
+- `module_grad_norms: true` in train.yaml logs every module's gradient norm before clipping, every step, as
+  `grad_norm/<module>` (module paths cut to `module_grad_norm_depth` components, default 3). Off by default.
 - A checkpoint whose optimizer state does not fit the run's groups now fails with a message that names
   `input_projections` and `regroup_adamuon_state`.
 

@@ -427,6 +427,7 @@ class TestTrainerIntegration:
                                                           "betas": [0.9, 0.95], "momentum": 0.95, "nesterov": True, "ns_steps": 5,
                                                           "input_projections": "adamuon"}}
         cfg["z_loss_weight"] = 1.0e-4
+        cfg["module_grad_norms"] = True
         train_yaml.write_text(yaml.safe_dump(cfg))
 
         logged: list[dict] = []
@@ -440,6 +441,15 @@ class TestTrainerIntegration:
         keys = {k for entry in logged if isinstance(entry, dict) for k in entry}
         for key in ("train_z_loss", "train_log_z", "train_logit_absmean", "head_row_norm_max"):
             assert key in keys, (key, sorted(keys))
+        # The per-module pre-clip gradient norms: one per module at depth 3, and together the total norm.
+        step_logs = [entry for entry in logged if isinstance(entry, dict) and "grad_norm/encoder.embedding" in entry]
+        assert len(step_logs) == 2
+        for entry in step_logs:
+            modules = {k: v for k, v in entry.items() if k.startswith("grad_norm/")}
+            assert {"grad_norm/encoder.embedding", "grad_norm/encoder.isabs.0", "grad_norm/decoder.layers.0",
+                    "grad_norm/next_token_head.0"} <= set(modules), sorted(modules)
+            total = math.sqrt(sum(v * v for v in modules.values()))
+            assert total == pytest.approx(entry["total_gradient_norm"], rel=1e-4)
         # Every Muon matrix has been stepped: its second-moment buffer exists, and it is non-zero wherever the
         # matrix had a gradient (the numeric-token projection has none on batches without numeric tokens).
         muon_group = next(g for g in trainer.optimizer.param_groups if g["use_muon"])
