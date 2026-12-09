@@ -95,6 +95,16 @@ COMPLEXITY_TOKENS = (COMPLEXITY_START_TOKEN, COMPLEXITY_END_TOKEN)
 #: their enclosing bag, not paired tags.
 TAGGED_DELIMITER_TOKENS = ("<add>", "</add>", "<sub>", "<mul>", "</mul>", "<div>")
 
+#: The lattice bags of the tagged dialect, by operator: an engine that declares ``max`` / ``min``
+#: spells them ``<max> ... </max>`` / ``<min> ... </min>`` (SimpliPy 0.15). Only such engines
+#: emit them, so they are not part of the delimiter set every tagged tokenizer must carry.
+TAGGED_LATTICE_BAGS = {"max": ("<max>", "</max>"), "min": ("<min>", "</min>")}
+
+#: Every token whose presence makes a sequence TAGGED -- the delimiters plus the lattice bags,
+#: the same set SimpliPy's readers use to tell the dialects apart. A sequence whose only tags
+#: are lattice bags (``<max> x1 x2 </max>``) is tagged too.
+TAGGED_DIALECT_TOKENS = TAGGED_DELIMITER_TOKENS + tuple(token for bag in TAGGED_LATTICE_BAGS.values() for token in bag)
+
 #: v24 target-dialect gate: 'explicit' (default) targets the binary-prefix expression
 #: exactly as today; 'tagged' targets the engine's TAGGED CANONICAL output (contract
 #: A3) -- simplify run IN the tagged dialect per problem, every numeric literal riding

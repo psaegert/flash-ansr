@@ -29,6 +29,7 @@ from flash_ansr.data.serialization import (
     PREDICT_Y_TOKENS,
     COMPACT_CONSTANT_TOKEN,
     TAGGED_DELIMITER_TOKENS,
+    TAGGED_LATTICE_BAGS,
     TARGET_DIALECT_EXPLICIT,
     TARGET_DIALECT_TAGGED,
     TARGET_DIALECTS,
@@ -218,7 +219,7 @@ class FlashANSRDataset:
         if engine is not None:
             engine_tokens = set(engine.operator_arity)
             if target_dialect == TARGET_DIALECT_TAGGED:
-                for operator, bag in (("max", ("<max>", "</max>")), ("min", ("<min>", "</min>"))):
+                for operator, bag in TAGGED_LATTICE_BAGS.items():
                     if operator in engine_tokens:
                         engine_tokens.update(bag)
             missing_engine_tokens = sorted(token for token in engine_tokens if token not in tokenizer)
