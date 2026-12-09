@@ -197,12 +197,12 @@ class TestSurface:
     def test_parameter_roles_cover_the_prefix_parameters(self, tokenizer, engine) -> None:  # type: ignore[no-untyped-def]
         model, _ = _model(tokenizer, engine)
         from flash_ansr.train.optimizers import parameter_roles
-        roles = parameter_roles(model)
+        roles = parameter_roles(model, input_projections="adamuon")
         assert roles["decoder.data_tags"] == "constant"
         assert roles["decoder.data_norm.weight"] == "vector"
         assert not any("cross_attention" in name or "cross_attn" in name for name in roles)
         from flash_ansr.train.optimizers import adamuon_param_groups
-        groups = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01)
+        groups = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01, input_projections="adamuon")
         assert sum(len(g["params"]) for g in groups) == sum(1 for p in model.parameters() if p.requires_grad)
 
     def test_from_config_and_save_load_round_trip(self, tokenizer, engine, tmp_path) -> None:  # type: ignore[no-untyped-def]

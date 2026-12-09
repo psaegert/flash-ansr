@@ -104,7 +104,7 @@ class TestMuonBranch:
         with torch.no_grad():
             y = teacher(x) * 3.0
         model = _toy()
-        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.0, adam_weight_decay=0.0), lr=2e-2)
+        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.0, adam_weight_decay=0.0, input_projections="adamuon"), lr=2e-2)
         first = _loss(model, x, y).item()
         for _ in range(300):
             opt.zero_grad()
@@ -118,7 +118,7 @@ class TestStateRoundTrip:
         torch.manual_seed(5)
         x, y = torch.randn(16, 6), torch.randn(16, 3)
         model = _toy()
-        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.05, adam_weight_decay=0.01), lr=1e-2)
+        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.05, adam_weight_decay=0.01, input_projections="adamuon"), lr=1e-2)
         for _ in range(3):
             opt.zero_grad()
             _loss(model, x, y).backward()
@@ -128,7 +128,7 @@ class TestStateRoundTrip:
 
         resumed = _toy()
         resumed.load_state_dict(saved_model)
-        opt2 = AdaMuon(adamuon_param_groups(resumed, weight_decay=0.05, adam_weight_decay=0.01), lr=1e-2)
+        opt2 = AdaMuon(adamuon_param_groups(resumed, weight_decay=0.05, adam_weight_decay=0.01, input_projections="adamuon"), lr=1e-2)
         opt2.load_state_dict(saved_opt)
         for _ in range(2):
             for m, o in ((model, opt), (resumed, opt2)):
@@ -150,7 +150,7 @@ class TestParameterRoles:
         return FlashANSRModel(simplipy_engine=SimpliPyEngine.load("base", install=True), tokenizer=tokenizer, **kwargs)
 
     def test_every_parameter_has_one_role(self, model) -> None:  # type: ignore[no-untyped-def]
-        roles = parameter_roles(model)
+        roles = parameter_roles(model, input_projections="adamuon")
         names = [n for n, p in model.named_parameters() if p.requires_grad]
         assert sorted(roles) == sorted(names)
         params = dict(model.named_parameters())
@@ -178,7 +178,7 @@ class TestParameterRoles:
         assert any(params[n].ndim >= 3 and r == ROLE_CONSTANT for n, r in roles.items()), "no learned constant found"
 
     def test_groups_partition_the_parameters(self, model) -> None:  # type: ignore[no-untyped-def]
-        groups = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01)
+        groups = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01, input_projections="adamuon")
         seen = [id(p) for g in groups for p in g["params"]]
         assert len(seen) == len(set(seen)) == sum(1 for p in model.parameters() if p.requires_grad)
         by_role = {g["role"]: g for g in groups}
@@ -201,7 +201,7 @@ class TestParameterRoles:
         assert all(math.isclose(g["lr"], 1e-5) for g in opt.param_groups)
 
     def test_generic_modules_get_their_roles_by_type(self) -> None:
-        roles = parameter_roles(nn.Sequential(nn.Embedding(5, 4), nn.Linear(4, 3), nn.LayerNorm(3)))
+        roles = parameter_roles(nn.Sequential(nn.Embedding(5, 4), nn.Linear(4, 3), nn.LayerNorm(3)), input_projections="adamuon")
         assert roles["0.weight"] == ROLE_EMBEDDING
         assert roles["1.weight"] == ROLE_HIDDEN_MATRIX
         assert roles["1.bias"] == ROLE_VECTOR and roles["2.weight"] == ROLE_VECTOR
@@ -290,7 +290,7 @@ class TestRoleRule:
         return _rule_test_model()
 
     def test_every_role_agrees_with_how_the_parameter_is_used(self, model) -> None:  # type: ignore[no-untyped-def]
-        assert _rule_violations(model, parameter_roles(model)) == {}
+        assert _rule_violations(model, parameter_roles(model, input_projections="adamuon")) == {}
 
     def test_the_check_catches_the_legacy_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
         """The gate fails on the grouping models were trained with before the rule: its two dense input projections
@@ -306,11 +306,18 @@ class TestRoleRule:
         for mode in (INPUT_PROJECTIONS_RULE, INPUT_PROJECTIONS_LEGACY):
             assert parameter_roles(extended, input_projections=mode)["extra_projection.weight"] == ROLE_HIDDEN_MATRIX
 
+    def test_the_library_functions_take_no_default_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
+        """Only build_optimizer holds the config default; a bare call elsewhere must say which grouping it means."""
+        with pytest.raises(TypeError):
+            parameter_roles(model)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01)  # type: ignore[call-arg]
+
     def test_a_raw_matrix_parameter_is_refused(self) -> None:
         module = nn.Module()
         module.table = nn.Parameter(torch.zeros(4, 3))
         with pytest.raises(ValueError, match="2-D parameter outside nn.Linear"):
-            parameter_roles(module)
+            parameter_roles(module, input_projections="adamuon")
 
     def test_the_legacy_grouping_is_the_pre_rule_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
         """``input_projections: adamw`` builds the groups the pre-rule code built, parameter for parameter and in

@@ -92,7 +92,7 @@ def _declared_linear_weights(model: nn.Module, method: str) -> set[int]:
     return ids
 
 
-def parameter_roles(model: nn.Module, *, input_projections: str = INPUT_PROJECTIONS_RULE) -> dict[str, str]:
+def parameter_roles(model: nn.Module, *, input_projections: str) -> dict[str, str]:
     """Role of every trainable parameter of ``model``, derived from ``ROLE_RULE`` by module type.
 
     ``nn.Linear`` weights are dense linear maps (``hidden_matrix``); ``nn.Embedding`` weights are lookup tables
@@ -105,7 +105,8 @@ def parameter_roles(model: nn.Module, *, input_projections: str = INPUT_PROJECTI
     code could apply it as a dense map or read it as a table, and the rule needs to know which.
 
     ``input_projections="adamw"`` reproduces the grouping of models trained before the rule: the layers the
-    model's ``input_projections()`` returns are then ``embedding`` (see ``INPUT_PROJECTIONS``).
+    model's ``input_projections()`` returns are then ``embedding`` (see ``INPUT_PROJECTIONS``). It has no default
+    here, so every caller states the grouping it means; ``build_optimizer`` holds the config default.
     """
     if input_projections not in INPUT_PROJECTIONS:
         raise ValueError(f"input_projections must be one of {INPUT_PROJECTIONS}, got {input_projections!r}")
@@ -157,7 +158,7 @@ def _grouped_parameter_names(model: nn.Module, *, weight_decay: float, adam_weig
 
 
 def adamuon_param_groups(model: nn.Module, *, weight_decay: float, adam_weight_decay: float,
-                         input_projections: str = INPUT_PROJECTIONS_RULE) -> list[dict[str, Any]]:
+                         input_projections: str) -> list[dict[str, Any]]:
     """The three AdaMuon parameter groups, every trainable parameter in exactly one of them.
 
     hidden matrices -> AdaMuon with ``weight_decay``; lookup tables, learned constants and output projections ->
