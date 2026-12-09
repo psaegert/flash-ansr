@@ -20,7 +20,7 @@ import numpy as np
 from simplipy.utils import codify
 from symbolic_data.token_ops import apply_variable_mapping
 
-from flash_ansr.refine import fit_sort_key
+from flash_ansr.refine import fit_sort_key, used_columns
 from flash_ansr.scoring import PARETO_RANK_NOT_COMPUTED, RankingConfig, order_rows, resolve_ranking
 from flash_ansr.utils.tensor_ops import pad_input_set
 
@@ -90,7 +90,11 @@ _LAMBDA_CACHE: dict[tuple[int, tuple[str, ...], int], Callable[..., Any]] = {}
 
 def evaluate_prefix(engine: Any, expression_prefix: Sequence[str], X: Any, *, n_variables: int | None = None) -> np.ndarray:
     """Evaluate a realized prefix expression (constants substituted, ``x1..xN``) on ``X`` through
-    the engine's realizations. ``X`` is padded to ``n_variables`` columns (default: its own width)."""
+    the engine's realizations. ``X`` is padded to ``n_variables`` columns (default: its own width).
+
+    NaN in ``X`` is a missing value and never reaches the expression: a row that misses a variable the
+    expression reads gets NaN, the other rows are evaluated (a NaN in a column the expression does not
+    read is irrelevant to it)."""
     X_arr = np.asarray(X.detach().cpu().numpy() if hasattr(X, 'detach') else (X.values if hasattr(X, 'values') else X), dtype=np.float64)
     if X_arr.ndim == 1:
         X_arr = X_arr.reshape(-1, 1)
@@ -98,6 +102,16 @@ def evaluate_prefix(engine: Any, expression_prefix: Sequence[str], X: Any, *, n_
     if X_arr.shape[1] > width:
         X_arr = X_arr[:, :width]
     X_arr = pad_input_set(X_arr, width)
+    holes = np.isnan(X_arr)
+    if holes.any():
+        used = sorted(k for k in used_columns(expression_prefix) if k < width)
+        rows = ~holes[:, used].any(axis=1) if used else np.ones(X_arr.shape[0], dtype=bool)
+        out = np.full((X_arr.shape[0], 1), np.nan)
+        if rows.any():
+            present = X_arr[rows]
+            present[np.isnan(present)] = 0.0   # columns the expression does not read
+            out[rows] = evaluate_prefix(engine, expression_prefix, present, n_variables=width)
+        return out
     key = (id(engine), tuple(map(str, expression_prefix)), width)
     fn = _LAMBDA_CACHE.get(key)
     if fn is None:

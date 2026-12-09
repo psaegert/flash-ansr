@@ -315,3 +315,34 @@ def test_a_candidate_that_does_not_read_the_holes_is_fitted_and_scored_on_every_
     fvu = float(np.mean((y - c * x1) ** 2) / np.var(y))
     assert result.candidates
     assert min(cand.fvu for cand in result.candidates) == pytest.approx(fvu, rel=1e-6)
+
+
+def test_nan_never_reaches_an_expression_at_prediction(monkeypatch):
+    import flash_ansr.inference as inference
+    X, y = _holes()
+    nsr = _oracle(["+", "*", "2.5", "pow", "x1", "2", "sin", "x2"])
+    result = nsr.fit(X, y, seed=0)
+    engine = nsr.simplipy_engine
+    original = engine.code_to_lambda
+    calls: list[int] = []
+
+    def guarded(code):  # type: ignore[no-untyped-def]
+        fn = original(code)
+
+        def checked(*args):  # type: ignore[no-untyped-def]
+            calls.append(len(args))
+            assert not any(np.isnan(np.asarray(a, dtype=float)).any() for a in args), "NaN reached the expression"
+            return fn(*args)
+        return checked
+
+    monkeypatch.setattr(inference, "_LAMBDA_CACHE", {})
+    monkeypatch.setattr(engine, "code_to_lambda", guarded)
+    holes = np.isnan(X[:, 1])
+    for prediction in (nsr.predict(X), result.predict(X)):
+        prediction = np.asarray(prediction).reshape(-1)
+        assert np.isnan(prediction[holes]).all() and np.isfinite(prediction[~holes]).all()
+        np.testing.assert_allclose(prediction[~holes], np.asarray(result.predict(X[~holes])).reshape(-1))
+    assert calls, "vacuous: the guarded expression was never called"
+    # an expression that does not read the holey column predicts every row
+    one = _oracle(["*", "2.5", "pow", "x1", "2"])
+    assert np.isfinite(np.asarray(one.fit(X, y, seed=0).predict(X))).all()

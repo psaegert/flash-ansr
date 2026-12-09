@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it as absent, each candidate is fitted and scored (FVU included) on the rows where y and the variables it reads are
   present, and `predict` returns NaN where such a variable is missing. Rows without y are not shown to the encoder.
   `inf` in `X` is refused, and a model with the default encoding still refuses any non-finite `X`.
+- Evaluating a candidate on `X` (`FlashANSR.predict`, `FitResult.predict`, `Candidate.evaluate`) never hands NaN to
+  the expression: a row that misses a variable the expression reads gets NaN without being evaluated. This holds for
+  every model.
 - `regroup_adamuon_state` carries an AdaMuon checkpoint's optimizer state from one `input_projections` grouping to
   the other: tensors that keep their update keep their moments, the moved ones start fresh.
 - `module_grad_norms: true` in train.yaml logs every module's gradient norm before clipping, every step, as
