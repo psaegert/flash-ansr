@@ -17,7 +17,9 @@ from flash_ansr.flash_ansr import _candidate_rows
 from flash_ansr.model.flash_ansr_model import FlashANSRModel
 from flash_ansr.model.pre_encoder import IEEE754PreEncoder, float_to_ieee754_bits
 from flash_ansr.model.tokenizer import Tokenizer
+from flash_ansr.inference import FitResult
 from flash_ansr.refine import candidate_view, used_columns
+from flash_ansr.scoring import order_rows, resolve_ranking, score_row, two_part_strength
 from flash_ansr.tasks import _encoder_batch
 from flash_ansr.utils.config_io import load_config
 
@@ -274,9 +276,13 @@ def test_a_candidate_is_fitted_on_the_rows_its_own_variables_have():
     np.testing.assert_array_equal(Xb, [[1.0, 2.0], [5.0, 6.0]])
     complete = np.ones((3, 2))
     assert candidate_view(["x1"], complete, y[:3])[0] is complete, "complete data passes through"
-    X2, y2, payload = _candidate_rows({"expression": ["*", "<constant>", "x1"], "y_variance": -1.0}, X, y)
+    X2, y2, payload = _candidate_rows({"expression": ["*", "<constant>", "x1"], "y_variance": float(np.var(y))}, X, y)
     assert payload["y_variance"] == pytest.approx(np.var([1.0, 3.0, 10.0])), "FVU on the candidate's own rows"
     assert len(X2) == len(y2) == 3
+    assert payload["n_rows"] == 3 and payload["coverage"] == 0.75
+    assert payload["variance_ratio"] == pytest.approx(np.var([1.0, 3.0, 10.0]) / np.var(y))
+    _, _, full = _candidate_rows({"expression": ["x2"], "y_variance": 7.0}, X[[0, 1, 3]], y[[0, 1, 3]])
+    assert full["y_variance"] == 7.0 and full["coverage"] == 1.0, "every row present: the fit-wide variance, untouched"
 
 
 def _oracle(law: list[str]) -> FlashANSR:
@@ -346,3 +352,99 @@ def test_nan_never_reaches_an_expression_at_prediction(monkeypatch):
     # an expression that does not read the holey column predicts every row
     one = _oracle(["*", "2.5", "pow", "x1", "2"])
     assert np.isfinite(np.asarray(one.fit(X, y, seed=0).predict(X))).all()
+
+
+# --- ranking with missing values: one two-part code over all rows ----------------------------------------------------
+
+A_LAW = ["+", "*", "1.0", "x1", "*", "0.1", "x2"]   # reads x1 and x2
+B_LAW = ["*", "1.0", "x1"]                          # reads x1 only
+
+
+def _partial_rows():  # type: ignore[no-untyped-def]
+    """100 rows; x2 missing on 40, x1 on 10 of those: A has 60 rows, B has 90. A fits its rows far better."""
+    rng = np.random.default_rng(1)
+    x1, w, v = rng.normal(size=(3, 100))
+    y = x1 + 0.1 * w + 0.05 * v
+    X = np.stack([x1, w], axis=1)
+    X[:40, 1] = np.nan
+    X[:10, 0] = np.nan
+    return X, y
+
+
+def _row(name: str, expression: list[str], fvu: float, coverage: float) -> dict:
+    return {"name": name, "expression": expression, "fvu": fvu, "coverage": coverage, "fvu_all": fvu, "mdl": 9000.0,
+            "constant_count": 0, "log_prob": None, "score": 0.0, "pareto_rank": -1}
+
+
+def test_the_ranking_codes_every_row_and_a_front_reads_the_same_fit():
+    # 100 rows; A reads x1 and x2 and predicts 60 of them at FVU 0.01, B reads x1 and predicts 90 at FVU 0.02
+    rows = [_row("A", ["+", "x1", "x2"], 0.01, 0.6), _row("B", ["x1"], 0.02, 0.9)]
+    ordered = order_rows([dict(r) for r in rows], resolve_ranking("mdl"), n_points=100)
+    assert [r["name"] for r in ordered] == ["B", "A"]
+    bits = two_part_strength(100) * 9.0
+    score = {r["name"]: r["score"] for r in ordered}
+    assert score["A"] == pytest.approx(0.6 * np.log10(0.01) + bits) and score["B"] == pytest.approx(0.9 * np.log10(0.02) + bits)
+    own_rows_only = [{k: v for k, v in r.items() if k not in ("coverage", "fvu_all")} for r in rows]
+    assert [r["name"] for r in order_rows(own_rows_only, resolve_ranking("mdl"), n_points=100)] == ["A", "B"], \
+        "vacuous: ranked on their own rows, A would come first"
+    front = order_rows([dict(r) for r in rows], resolve_ranking("pareto"), n_points=100)
+    assert {r["name"]: r["pareto_rank"] for r in front} == {"B": 0, "A": 1}, "B is shorter AND fits better once coded"
+
+
+def test_complete_data_is_scored_from_fvu_alone():
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(64, 2))
+    y = X[:, 0] + 0.1 * X[:, 1] + 0.05 * rng.normal(size=64)
+    result = _oracle(A_LAW).fit(X, y, seed=0)
+    weights = result.ranking.weights_for(result.n_points)
+    assert result.candidates
+    for c in result.candidates:
+        assert (c.n_rows, c.coverage, c.fvu_all) == (64, 1.0, c.fvu)
+        before = score_row({"fvu": c.fvu, "expression": c.expression, "constant_count": c.constant_count,
+                            "log_prob": c.log_prob, "mdl": c.mdl}, weights)
+        assert c.score == before, "bit for bit the score a row without coverage gets"
+    assert [c.score for c in result.rerank().candidates] == [c.score for c in result.candidates]
+
+
+def test_each_candidate_counts_its_own_present_rows():
+    X, y = _partial_rows()
+    for law, used in ((A_LAW, [0, 1]), (B_LAW, [0])):
+        result = _oracle(law).fit(X, y, seed=0)
+        own = int((~np.isnan(X[:, used]).any(axis=1)).sum())
+        assert result.n_points == 100 and result.candidates
+        for c in result.candidates:
+            assert c.n_rows == own and c.coverage == own / 100
+        fitted = [i for i, status in enumerate(result.ledger.fit_status) if status == 0]
+        assert fitted and all(result.ledger.coverage[i] == own / 100 for i in fitted)
+
+
+def test_a_candidate_gains_nothing_by_predicting_fewer_rows():
+    X, y = _partial_rows()
+    a = _oracle(A_LAW).fit(X, y, seed=0).best
+    b = _oracle(B_LAW).fit(X, y, seed=0).best
+    assert a is not None and b is not None
+    assert a.fvu < b.fvu / 2, "vacuous: on its own rows A must fit clearly better"
+    assert b.score < a.score, "coded on all 100 rows, B is the shorter description"
+    for c in (a, b):
+        assert c.score == pytest.approx(c.coverage * np.log10(c.fvu_all) + two_part_strength(100) * c.mdl / 1000.0)
+
+
+def test_coverage_is_shown_saved_and_reranked(tmp_path):
+    import pickle
+    X, y = _partial_rows()
+    result = _oracle(A_LAW).fit(X, y, seed=0)
+    frame = result.to_dataframe()
+    columns = list(frame.columns)
+    assert columns[columns.index("fvu") + 1] == "coverage" and (frame["coverage"] == 0.6).all()
+    path = tmp_path / "result.pkl"
+    result.save(path)
+    loaded = FitResult.load(path)
+    keep = [(c.n_rows, c.coverage, c.fvu_all, c.score) for c in result.candidates]
+    assert [(c.n_rows, c.coverage, c.fvu_all, c.score) for c in loaded.candidates] == keep
+    assert [c.score for c in loaded.rerank().candidates] == [c.score for c in result.candidates]
+    payload = pickle.load(open(path, "rb"))
+    payload["format_version"] = 4
+    stale = tmp_path / "stale.pkl"
+    pickle.dump(payload, open(stale, "wb"))
+    with pytest.raises(ValueError, match="Re-run the fit"):
+        FitResult.load(stale)

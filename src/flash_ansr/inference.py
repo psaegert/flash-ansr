@@ -29,7 +29,7 @@ FIT_OK = 0        # refined successfully (finite fvu); carries fitted constants
 FIT_FAILED = 1    # a VALID expression whose constant refinement did not converge
 INVALID = 2       # not a valid expression (rejected before refinement)
 
-RESULT_FORMAT_VERSION = 4   # 4: n_points (the two-part code's support size)
+RESULT_FORMAT_VERSION = 5   # 4: n_points (the two-part code's support size); 5: per-candidate n_rows, coverage, fvu_all
 
 
 @dataclass
@@ -57,6 +57,11 @@ class Candidate:
     spelling: str | None = None         # constant-ladder variant: which fitted constants were re-spelled how (``c0=/ 3 2;c2=0``); None for a fitted draw
     typed_frozen: int = 0               # PREDICTED literals kept verbatim in a typed position (pow exponent / rootn index); 0 on the shipped path
     typed_thaw: str | None = None       # a `freeze_then_free` duplicate: the typed token indices it re-fitted; None otherwise
+    # Missing input values: a candidate is fitted on the rows where its own inputs (and y) are present. `fvu` is the
+    # FVU on those rows; the ranking codes every row (scoring.ranking_fvu), so read `fvu` together with `coverage`.
+    n_rows: int | None = None           # rows the candidate was fitted and scored on
+    coverage: float = 1.0               # n_rows over the fit's rows with a finite y; 1 on complete data
+    fvu_all: float | None = None        # residual mean square on those rows over var(y) on ALL rows (== fvu at coverage 1)
 
     def render(self, *, return_prefix: bool = False, precision: int | None = None,
                variable_mapping: dict[str, str] | None = None, engine: Any = None) -> list[str] | str:
@@ -157,6 +162,9 @@ class CandidateLedger:
     result_index: list[int] = field(default_factory=list)     # index into FitResult.candidates; -1 if none
     spelling: list[str] = field(default_factory=list)        # constant-ladder record; '' for a fitted draw / non-fitted row
     parent: list[int] = field(default_factory=list)          # ledger row of the beam a ladder variant was re-spelled from; -1 otherwise
+    n_rows: list[int] = field(default_factory=list)          # rows a fitted candidate was fitted on; -1 for non-fitted rows
+    coverage: list[float] = field(default_factory=list)      # n_rows over the fit's finite-y rows; nan for non-fitted rows
+    fvu_all: list[float] = field(default_factory=list)       # the coded fit (Candidate.fvu_all); nan for non-fitted rows
 
     def __len__(self) -> int:
         return len(self.token_lists)
@@ -223,8 +231,9 @@ class FitResult:
         else:
             mode = self.ranking.mode if ranking is None else str(ranking)
             cfg = resolve_ranking(mode, **knobs)
-        rows = [{'index': i, 'fvu': c.fvu, 'mdl': c.mdl, 'expression': list(c.expression), 'constant_count': c.constant_count,
-                 'log_prob': c.log_prob, 'score': 0.0, 'pareto_rank': PARETO_RANK_NOT_COMPUTED} for i, c in enumerate(self.candidates)]
+        rows = [{'index': i, 'fvu': c.fvu, 'coverage': c.coverage, 'fvu_all': c.fvu_all, 'mdl': c.mdl,
+                 'expression': list(c.expression), 'constant_count': c.constant_count, 'log_prob': c.log_prob,
+                 'score': 0.0, 'pareto_rank': PARETO_RANK_NOT_COMPUTED} for i, c in enumerate(self.candidates)]
         ordered = order_rows(rows, cfg, n_points=self.n_points)
         new_rank_of = {row['index']: new_rank for new_rank, row in enumerate(ordered)}
         candidates = [replace(self.candidates[row['index']], score=float(row['score']), pareto_rank=int(row['pareto_rank']), rank=new_rank)
@@ -250,6 +259,9 @@ class FitResult:
                 "log_prob": c.log_prob,
                 "score": c.score,
                 "fvu": c.fvu,
+                "coverage": c.coverage,
+                "n_rows": c.n_rows,
+                "fvu_all": c.fvu_all,
                 "n_nodes": c.n_nodes,
                 "mu": c.mu,
                 "mdl": c.mdl,
@@ -289,7 +301,10 @@ class FitResult:
             payload = pickle.load(fh)
         version = int(payload.get('format_version', 0))
         if version != RESULT_FORMAT_VERSION:
-            raise ValueError(f"FitResult payload format {version} is not the supported format {RESULT_FORMAT_VERSION}")
+            raise ValueError(
+                f"FitResult payload format {version} is not the supported format {RESULT_FORMAT_VERSION}: it was saved by "
+                f"another version of flash-ansr (format 5 adds each candidate's coverage, which the ranking reads). "
+                f"Re-run the fit with this version.")
         return cls(
             candidates=[Candidate(**c) for c in payload['candidates']],
             ledger=CandidateLedger(**payload['ledger']),
@@ -370,6 +385,9 @@ def build_candidate_ledger(
     result_index: list[int] = []
     spelling: list[str] = []
     parent: list[int] = []
+    n_rows: list[int] = []
+    coverage: list[float] = []
+    fvu_all: list[float] = []
     seen: set[tuple] = set()
 
     def _fitted_row(i: int, r: dict) -> None:
@@ -389,6 +407,9 @@ def build_candidate_ledger(
         result_index.append(i)
         spelling.append(str(r.get("spelling") or ""))
         parent.append(-1)
+        n_rows.append(-1 if r.get("n_rows") is None else int(r["n_rows"]))
+        coverage.append(float(r.get("coverage", 1.0)))
+        fvu_all.append(float(r.get("fvu_all", r["fvu"])))
 
     def _unfitted_row(v: bool) -> None:
         fvu.append(float("nan"))
@@ -404,6 +425,9 @@ def build_candidate_ledger(
         result_index.append(-1)
         spelling.append("")
         parent.append(-1)
+        n_rows.append(-1)
+        coverage.append(float("nan"))
+        fvu_all.append(float("nan"))
 
     for rb, lp in zip(raw_beams, log_probs):
         rb_list = [int(t) for t in rb]
@@ -449,5 +473,5 @@ def build_candidate_ledger(
         valid=valid, fit_status=fit_status, constants=constants,
         n_nodes=n_nodes, n_constants=n_constants, mdl=mdl, score=score,
         pareto_rank=pareto_rank, rank=rank, result_index=result_index,
-        spelling=spelling, parent=parent,
+        spelling=spelling, parent=parent, n_rows=n_rows, coverage=coverage, fvu_all=fvu_all,
     )

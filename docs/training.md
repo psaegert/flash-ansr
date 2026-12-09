@@ -61,8 +61,10 @@ Missing values are drawn completely at random over the columns the encoder is sh
 distractors), a whole number at a time together with its error bars. y is never missing. The training noise on the
 pre-encodings (`pre_encoder_noise_scale`) leaves absent inputs at exactly zero.
 
-At inference, such a model takes NaN in `X` as a missing value: each candidate is fitted and scored on the rows where
-y and the variables it reads are present (see `flash_ansr.refine.candidate_view`).
+At inference, such a model takes NaN in `X` as a missing value. Each candidate is fitted on the rows where y and the
+variables it reads are present (`flash_ansr.refine.candidate_view`), and is ranked by one two-part code over every row
+with a finite y, in which a row it cannot predict is coded at the variance of y (`flash_ansr.scoring.ranking_fvu`;
+see [Missing values](getting_started.md#missing-values)).
 
 The `catalog_*.yaml` itself is a generative recipe; its `type: lample_charton` recipe carries the operator weights, the expression-length distribution, and the literal/support priors. This `catalog_train.yaml` *is* the training recipe (there is no shortcut "name" for it; it ships in the bundle).
 

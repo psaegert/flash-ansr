@@ -177,11 +177,35 @@ def count_constants(expression: Iterable[str] | None) -> int:
 #: have to enter negated. `fvu` is required in every mode: it is the only term that measures fit, and
 #: a ranking without it would order candidates purely on shape.
 #:
+def ranking_fvu(result: Mapping[str, Any]) -> Any:
+    """The fit term every ranking reads: ``fvu`` when the candidate predicts every row of the fit, else the
+    two-part code over all ``n`` rows with a finite target.
+
+    With missing input values a candidate predicts only the ``n_c`` rows where its own inputs are present. The
+    code covers all ``n`` rows: those ``n_c`` under the candidate's residual mean square ``MSE_c``, every other
+    row under the variance of the target on all ``n`` rows. On the ``score_row`` scale its data term is
+    ``(n_c / n) * log10(MSE_c / var(y))``. A row carries ``coverage = n_c / n`` and ``fvu_all = MSE_c / var(y)``,
+    and this returns ``fvu_all ** coverage``, whose ``log10`` is that term, so the scalar score and a ``pareto``
+    front read the same quantity. ``fvu`` stays the FVU on the candidate's own rows, which is what is shown.
+    A row without ``coverage``, or at coverage 1, is read exactly as before: its ``fvu``.
+    """
+    coverage = result.get('coverage')
+    if coverage is None or float(coverage) >= 1.0:
+        return result.get('fvu', np.nan)
+    fvu_all = result.get('fvu_all')
+    if fvu_all is None:
+        return float('nan')
+    value = float(fvu_all)
+    if not np.isfinite(value) or value < 0.0:
+        return value
+    return max(value, FLOAT64_EPS) ** float(coverage)
+
+
 #: `mdl` is priced on the REALIZED expression; `n_nodes`, `n_constant_placeholders` and
 #: `n_typed_literals` are counted on the EMITTED one. That is deliberate (RANKING_SPEC.md section 3):
 #: the two spellings answer different questions, and mixing them silently would be the bug.
 RANKING_METRICS: dict[str, Any] = {
-    'fvu': lambda r: r.get('fvu'),
+    'fvu': ranking_fvu,   # the FVU on the candidate's rows, or the two-part code over all rows (missing inputs)
     # BITS, converted from the milli-bit price the row stores, so every weight in `weighted` mode
     # is per natural unit (a node, a constant, a bit, a nat).
     'mdl': lambda r: (None if r.get('mdl') is None else float(r['mdl']) / MILLIBITS_PER_BIT),
@@ -396,7 +420,8 @@ def resolve_ranking(
 
 def score_row(result: Mapping[str, Any], weights: Mapping[str, float]) -> float:
     """The scalar score of one result row under `weights` (the `effective_weights` of a resolved
-    `mdl` or `weighted` ranking): ``log10(fvu) + sum_k w_k * m_k``.
+    `mdl` or `weighted` ranking): ``log10(fvu) + sum_k w_k * m_k``, where ``fvu`` is :func:`ranking_fvu` (the row's
+    ``fvu`` unless it was fitted on part of the rows).
 
     Routed through :func:`score_from_fvu` for the four terms it knows (nodes, constants,
     likelihood, mdl) so the frozen 0.13 behaviour -- the eps floor, +inf for a non-finite or
@@ -404,7 +429,7 @@ def score_row(result: Mapping[str, Any], weights: Mapping[str, float]) -> float:
     re-implemented; the two count metrics it does not know are plain addends. Adding ``0.0``
     leaves a float bit-identical, so an absent weight changes nothing.
     """
-    fvu = result.get('fvu', np.nan)
+    fvu = ranking_fvu(result)
     expression = result.get('expression') or []
     constant_count = result.get('constant_count')
     if constant_count is None:

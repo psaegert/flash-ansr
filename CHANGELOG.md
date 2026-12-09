@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Saved `FitResult`s move to format 5**, which adds each candidate's `n_rows`, `coverage` and `fvu_all`; the
+  ranking reads them. A result saved in an earlier format is refused at `FitResult.load` with a message saying so;
+  re-run the fit.
 - **AdaMuon's parameter groups follow one rule, derived from the module types.** A parameter's optimizer follows
   how its input enters: every dense linear map (an `nn.Linear` weight) uses AdaMuon, except the output heads' final
   projections; lookup tables (`nn.Embedding`), those projections and the input-independent parameters (biases, norm
@@ -35,9 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[0, 2 x rate]`. A value goes missing whole, with its error bars; y is never missing. The stream counts
   `n_missing_instances` and `n_missing_values`.
 - `fit()` with a model built with `encoder_absent_inputs: zero` takes NaN in `X` as a missing value: the encoder sees
-  it as absent, each candidate is fitted and scored (FVU included) on the rows where y and the variables it reads are
-  present, and `predict` returns NaN where such a variable is missing. Rows without y are not shown to the encoder.
-  `inf` in `X` is refused, and a model with the default encoding still refuses any non-finite `X`.
+  it as absent, each candidate is fitted on the rows where y and the variables it reads are present, and `predict`
+  returns NaN where such a variable is missing. Rows without y are not shown to the encoder. `inf` in `X` is refused,
+  and a model with the default encoding still refuses any non-finite `X`.
+- With missing values, candidates are ranked by one two-part code over every row with a finite y: a candidate's own
+  rows under its residual variance, each row it cannot predict under the variance of y. The fit term of the score is
+  `coverage * log10(fvu_all)` (`flash_ansr.scoring.ranking_fvu`), and a `pareto` front reads the same quantity: a row
+  a candidate cannot predict costs it what it would cost a constant. `Candidate` (and `FitResult.to_dataframe()`, the ledger) carry
+  `n_rows`, `coverage` (`n_rows` over the rows with a finite y) and `fvu_all` (the residual mean square over the
+  variance of y on all rows); `fvu` stays the FVU on the candidate's own rows. On complete data `coverage` is 1 and
+  every score is unchanged, to the bit.
 - Evaluating a candidate on `X` (`FlashANSR.predict`, `FitResult.predict`, `Candidate.evaluate`) never hands NaN to
   the expression: a row that misses a variable the expression reads gets NaN without being evaluated. This holds for
   every model.

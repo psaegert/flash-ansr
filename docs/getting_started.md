@@ -105,9 +105,18 @@ A `Candidate` carries `expression` (the candidate as the model stated it, refine
 ## Missing values
 
 A model built with `encoder_absent_inputs: zero` accepts NaN in `X` as a missing value. The encoder is shown the
-value as absent; each candidate's constants are fitted, and its FVU taken, on the rows where y and the variables it
-reads are present; `predict` returns NaN for a row that misses a variable the expression reads. Rows without y are
-dropped. For any other model, `X` must be finite.
+value as absent. Each candidate's constants are fitted on the rows where y and the variables it reads are present;
+its `n_rows` counts them, `coverage` is their share of the rows with a finite y, and its `fvu` is taken on them.
+
+The ranking does not compare FVUs taken on different rows. It codes every row with a finite y once: a candidate's
+own rows under its residual variance, and each row it cannot predict under the variance of y, which is what that
+row would cost a constant. The fit term of the score is therefore `coverage * log10(fvu_all)`, where `fvu_all` is
+the candidate's residual mean square over the variance of y on all rows. Read `fvu` together with `coverage`: a
+candidate with a lower `fvu` on fewer rows can rank below one that predicts more of them. On complete data,
+`coverage` is 1 and the score is the usual one.
+
+`predict` returns NaN for a row that misses a variable the expression reads. Rows without y are dropped. For any
+other model, `X` must be finite.
 
 ## The generation alone
 `model.generate(X, y, draws=..., seed=...)` runs only the first phase and returns a `Generation`: the raw draws as token ids with their log-likelihoods, the encoder memory and the prompt they continued. It writes nothing to the estimator.

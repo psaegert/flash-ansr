@@ -58,6 +58,7 @@ from flash_ansr.scoring import (
     is_constant_token,
     normalize_variance,
     order_rows,
+    ranking_fvu,
     score_from_fvu,
     score_row,
 )
@@ -106,6 +107,13 @@ class Result(TypedDict):
     #: The typed token indices this row re-fitted after the frozen round (the `freeze_then_free`
     #: duplicate), space separated; None for a row that is not such a duplicate.
     typed_thaw: str | None
+    #: Rows the candidate was fitted and scored on: a finite y and every input it reads present.
+    n_rows: int | None
+    #: `n_rows` over the fit's rows with a finite y; below 1 only with missing input values.
+    coverage: float
+    #: The residual mean square on those rows over var(y) on ALL of them; equals `fvu` at coverage 1.
+    #: The ranking reads `fvu_all ** coverage` (scoring.ranking_fvu); `fvu` is what is shown.
+    fvu_all: float
 
 
 _GLOBAL_SIMPLIPY_ENGINE: SimpliPyEngine | None = None
@@ -376,8 +384,9 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
     Public because a candidate fitted OUTSIDE the generation loop (another method's expression
     joining the pool) goes through the same pass: ``payload`` carries ``constant_ladder``,
     ``ranking_weights``, ``expression`` (the abstracted tokens), ``log_prob``, ``y_variance``,
-    ``n_variables``, ``method``, ``n_restarts``, ``p0_noise``, ``p0_noise_kwargs``; ``result``
-    carries the parent's ``fvu``, ``mdl``, ``score``."""
+    ``n_variables``, ``method``, ``n_restarts``, ``p0_noise``, ``p0_noise_kwargs`` (and, from
+    :func:`_candidate_rows`, the parent's ``coverage`` and ``variance_ratio``); ``result`` carries the
+    parent's ``fvu``, ``mdl``, ``score``."""
     ladder = payload.get('constant_ladder')
     if ladder is None or result.get('mdl') is None:
         return None
@@ -389,8 +398,9 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
     log_prob = payload.get('log_prob')
 
     def score_fn(fvu: float, mdl: float, constant_count: int) -> float:
-        return score_row({'fvu': fvu, 'expression': expression_tokens, 'constant_count': constant_count,
-                          'log_prob': log_prob, 'mdl': mdl}, weights)
+        # a variant is refitted on its parent's rows: the same coverage and variance ratio
+        return score_row({'fvu': fvu, **_coded_fit(payload, fvu), 'expression': expression_tokens,
+                          'constant_count': constant_count, 'log_prob': log_prob, 'mdl': mdl}, weights)
 
     # Rounds: a re-spelled variant is itself a fitted candidate (a redundant pair of constants
     # collapses into one float in the first round, which then deserves its own spelling). Each
@@ -461,6 +471,7 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
         'complexity': variant_complexity,
         'mdl': variant['mdl'],
         'fvu': variant['fvu'],
+        **_coded_fit(payload, float(variant['fvu'])),
         'score': variant_score,
         'fits': _serialize_fits(variant_refiner),
         'valid_fit': True,
@@ -480,7 +491,7 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
 _respell_result = respell_result   # the private spelling, kept for the refine worker's call sites
 
 
-_RESPELL_PARENT_KEYS = ('log_prob', 'fvu', 'score', 'expression', 'constant_count', 'mdl', 'complexity',
+_RESPELL_PARENT_KEYS = ('log_prob', 'fvu', 'n_rows', 'coverage', 'fvu_all', 'score', 'expression', 'constant_count', 'mdl', 'complexity',
                         'requested_complexity', 'raw_beam', 'beam', 'raw_beam_decoded', 'constants_emitted',
                         'pruned_variant', 'typed_frozen', 'typed_thaw')
 
@@ -598,16 +609,44 @@ def _thawed_variants(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarra
 
 def _candidate_rows(payload: dict[str, Any], X: np.ndarray,
                     y: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """With missing input values (NaN in X, a model that reads absent inputs as zeros), a candidate is fitted,
-    scored and priced on the rows where its own variables and y are present, and its FVU uses the variance of y on
-    those same rows. Complete data passes through unchanged."""
+    """The rows a candidate is fitted on, and what its ranking needs to code the rest.
+
+    With missing input values (NaN in X, a model that reads absent inputs as zeros), a candidate is fitted and
+    priced on the rows where its own variables and y are present, and its ``fvu`` uses the variance of y on those
+    same rows. The payload gains ``n_rows`` (those rows), ``coverage`` (``n_rows`` over the rows with a finite y)
+    and ``variance_ratio`` (var(y) on its rows over var(y) on all of them), from which :func:`_coded_fit` gives
+    the ranking its fit term. Complete data passes through unchanged at coverage 1, and so does a candidate whose
+    inputs are present on every row (with the fit-wide variance, so its ``fvu`` is the complete-data one)."""
+    y_arr = np.asarray(y)
+    n_points = int(np.isfinite(y_arr.reshape(y_arr.shape[0], -1)).all(axis=1).sum())
     if not np.isnan(np.asarray(X)).any():
-        return X, y, payload
+        return X, y, {**payload, 'n_rows': n_points, 'coverage': 1.0, 'variance_ratio': 1.0}
     X, y = candidate_view(payload['expression'], X, y)
-    finite = np.asarray(y).reshape(-1)
-    finite = finite[np.isfinite(finite)]
-    variance = float(np.var(finite)) if finite.size > 1 else float('nan')
-    return X, y, {**payload, 'y_variance': variance}
+    n_rows = int(np.asarray(y).shape[0])
+    if n_rows >= n_points:
+        return X, y, {**payload, 'n_rows': n_rows, 'coverage': 1.0, 'variance_ratio': 1.0}
+    variance = float(np.var(np.asarray(y).reshape(-1))) if n_rows > 1 else float('nan')
+    all_variance = float(payload['y_variance'])
+    # a constant target is constant on every subset of its rows: both variances are 0, the FVUs agree
+    ratio = variance / all_variance if all_variance > 0.0 else 1.0
+    return X, y, {**payload, 'y_variance': variance, 'n_rows': n_rows, 'coverage': n_rows / n_points,
+                  'variance_ratio': ratio}
+
+
+def _coded_fit(payload: dict[str, Any], fvu: float) -> dict[str, Any]:
+    """``n_rows``, ``coverage`` and ``fvu_all`` of a row fitted under ``payload`` (see :func:`_candidate_rows`).
+
+    ``fvu_all`` is the residual mean square on the candidate's rows over var(y) on all rows, i.e. ``fvu`` times
+    the variance ratio; :func:`flash_ansr.scoring.ranking_fvu` turns it into the fit term of the two-part code
+    over all rows. At coverage 1 it is ``fvu`` itself, so complete data scores exactly as before."""
+    coverage = float(payload.get('coverage', 1.0))
+    if coverage >= 1.0:
+        fvu_all = float(fvu)
+    else:
+        ratio = float(payload['variance_ratio'])
+        # y constant on the candidate's own rows: its fvu is 0 (exact) or inf, and the coded fit says the same
+        fvu_all = float(fvu) * ratio if ratio > 0.0 else float(fvu)
+    return {'n_rows': payload.get('n_rows'), 'coverage': coverage, 'fvu_all': fvu_all}
 
 
 def _refine_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -762,8 +801,9 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
     # (permissive differs on 1.0-1.7% of holdout laws, up to +62%), and training data is generated
     # at simplify_mode: permissive.
     mdl: float | None = _price_realized(simplipy_engine, refiner, expression_tokens)
+    coded = _coded_fit(payload, fvu)
     score = score_row(
-        {'fvu': fvu, 'expression': expression_tokens, 'constant_count': constant_count,
+        {'fvu': fvu, **coded, 'expression': expression_tokens, 'constant_count': constant_count,
          'log_prob': payload.get('log_prob'), 'mdl': mdl},
         payload['ranking_weights'],
     )
@@ -773,6 +813,7 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
     result = {
         'log_prob': payload['log_prob'],
         'fvu': fvu,
+        **coded,
         'score': score,
         'expression': payload['expression'],
         'constant_count': payload['constant_count'],
@@ -2115,6 +2156,11 @@ class FlashANSR(BaseEstimator):
         entry: Result = {
             'log_prob': payload['log_prob'],
             'fvu': payload['fvu'],
+            # the ranking reads these with `fvu` (scoring.ranking_fvu): dropping them would rank a candidate fitted on
+            # part of the rows by its own-row FVU
+            'n_rows': payload.get('n_rows'),
+            'coverage': float(payload.get('coverage', 1.0)),
+            'fvu_all': float(payload.get('fvu_all', payload['fvu'])),
             'score': payload['score'],
             'expression': payload['expression'],
             'constant_count': int(payload.get('constant_count', self._count_constants(payload['expression']))),
@@ -2208,7 +2254,11 @@ class FlashANSR(BaseEstimator):
         Parameters
         ----------
         X : ndarray or Tensor or DataFrame
-            Feature matrix where rows index observations and columns variables.
+            Feature matrix where rows index observations and columns variables. A model built with
+            ``encoder_absent_inputs: zero`` takes NaN as a missing value: each candidate is fitted on the
+            rows where y and the variables it reads are present, and ranked by one two-part code over
+            every row with a finite y, in which a row it cannot predict is coded at the variance of y
+            (``Candidate.coverage``, :func:`flash_ansr.scoring.ranking_fvu`).
         y : ndarray or Tensor or DataFrame or Series
             Target values. Multi-output targets are unsupported.
         variable_names : list[str] or dict[str, str] or {'auto'} or None, optional
@@ -2308,6 +2358,9 @@ class FlashANSR(BaseEstimator):
                 spelling=r.get('spelling'),
                 typed_frozen=int(r.get('typed_frozen', 0) or 0),
                 typed_thaw=r.get('typed_thaw'),
+                n_rows=None if r.get('n_rows') is None else int(r['n_rows']),
+                coverage=float(r.get('coverage', 1.0)),
+                fvu_all=float(r.get('fvu_all', r.get('fvu', float('nan')))),
             ))
         return FitResult(
             candidates=candidates,
@@ -2845,7 +2898,7 @@ class FlashANSR(BaseEstimator):
                 top_k_resolved = self._resolve_prune_count(len(prune_count_candidates))
 
                 if top_k_resolved > 0:
-                    sorted_results = sorted(prune_count_candidates, key=lambda r: r.get('fvu', np.inf))
+                    sorted_results = sorted(prune_count_candidates, key=ranking_fvu)
                     top_results = sorted_results[:top_k_resolved]
 
                     seen_expressions = {tuple(r['expression']) for r in results}

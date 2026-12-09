@@ -173,8 +173,11 @@ def ladder_floor(entry: Mapping[str, Any], weights: Mapping[str, float], config:
     fvu = float(entry.get('fvu', float('nan')))
     if not math.isfinite(fvu):
         return math.inf
-    row = {'fvu': fvu / (10.0 ** float(config.max_decades)), 'expression': [], 'constant_count': 0,
-           'log_prob': entry.get('log_prob'), 'mdl': 0.0}
+    scale = 10.0 ** float(config.max_decades)
+    row = {'fvu': fvu / scale, 'expression': [], 'constant_count': 0, 'log_prob': entry.get('log_prob'), 'mdl': 0.0}
+    if entry.get('coverage') is not None:   # fitted on part of the rows: the same improvement of its coded fit
+        fvu_all = entry.get('fvu_all')
+        row.update({'coverage': entry['coverage'], 'fvu_all': None if fvu_all is None else float(fvu_all) / scale})
     return float(score_fn(row, weights))
 
 
