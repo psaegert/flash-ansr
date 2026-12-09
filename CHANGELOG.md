@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   memory) get their own role, `constant`, in the same AdamW group as before.
 - **The dense input projections move to AdaMuon for new runs.** The encoder's projection of the support rows and the
   decoder's projection of numeric tokens were on AdamW as "input embeddings". They are dense maps over an
-  always-active bit vector: a run of coherent sign-like AdamW steps there shifts every instance's encoding alike and
-  can erase what it says about the data, which a training loss spike was traced to. The optimizer block's
+  always-active bit vector, so they get orthogonalized updates: AdamW's sign-like steps there shift every instance's
+  encoding alike. The optimizer block's
   `input_projections` selects the grouping. It defaults to `adamw`, the old grouping, so existing configs and
   checkpoints resume and reproduce unchanged. A fresh run must set `adamuon`: the trainer refuses it otherwise
   (`FRESH_RUN_TRAIN_SETTINGS`), unless `legacy_train_settings` names the key with a reason. The T8.3 config sets it.
