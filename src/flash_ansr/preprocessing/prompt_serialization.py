@@ -15,7 +15,6 @@ from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.preprocessing.schemas import PromptPrefix
 
 
-
 def complexity_form(complexity: Any) -> tuple[str, tuple[float, ...]]:
     """Classify a requested complexity (owner 2026-12-05): a real is ``exact``; a ``(mu, sigma)`` pair or a mapping
     ``{"mean": mu, "std": sigma}`` is ``spread``; a mapping ``{"low": a, "high": b}`` with ``a <= b`` is ``bounds``.
@@ -37,6 +36,7 @@ def complexity_form(complexity: Any) -> tuple[str, tuple[float, ...]]:
     if isinstance(complexity, numbers.Real):
         return "exact", (float(complexity),)
     raise TypeError(f"complexity must be a real, (mu, sigma), {{'mean', 'std'}} or {{'low', 'high'}}, got {complexity!r}")
+
 
 class PromptSerializer:
     """Serialize decoding prompt prefixes into token sequences consumable by the model."""
@@ -91,7 +91,7 @@ Training emits the complexity block BARE, as a prefix element -- ``<complexity>`
                 prompt_mask.extend([True, True, True, True])
             else:
                 tokens.extend(["<complexity>", "<float>", "</complexity>"])
-                numeric_values.extend([np.nan, float(complexity), np.nan])
+                numeric_values.extend([np.nan, values[0], np.nan])
                 prompt_mask.extend([True, True, True])
 
         missing_tokens: list[str] = []

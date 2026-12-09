@@ -242,7 +242,7 @@ def _conditioning(estimator: Any, X: Any, y: Any, *, conditioned: bool, n_rows: 
         X = np.zeros((1, estimator.n_variables), dtype=NUMERIC_DTYPE_NP)
         y = np.zeros((1,), dtype=NUMERIC_DTYPE_NP)
     data, attn_mask = _encoder_batch(X, y, estimator.n_variables, model.device,
-                                         error_bars=bool(getattr(model, "encoder_error_bars", False)))
+                                     error_bars=bool(getattr(model, "encoder_error_bars", False)))
     mask = torch.zeros(n_rows, dtype=torch.bool, device=model.device)
     return data, attn_mask, mask
 
