@@ -64,7 +64,7 @@ from flash_ansr.model.flash_ansr_model import _VRAM_GUARD_FRACTION
 from flash_ansr.utils.generation import GenerationConfig, SoftmaxSamplingConfig, suggest_batch_size, suggest_batch_size_dims, _FULL_CAP_MIN_VRAM_GB, _spill_over_budget
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import NonFiniteExpressionError, record_non_finite_drop, simplify_and_mask, simplify_realized
-from flash_ansr.data.serialization import TAGGED_DELIMITER_TOKENS
+from flash_ansr.data.serialization import TAGGED_DIALECT_TOKENS
 from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
 from flash_ansr.utils.tensor_ops import pad_input_set
 from flash_ansr.inference import Candidate, FitResult, build_candidate_ledger, _best_constants
@@ -1092,14 +1092,16 @@ class FlashANSR(BaseEstimator):
     def _is_constant_token(token: str) -> bool:
         return is_constant_token(token)
 
-    _TAGGED_DELIMITERS = frozenset(TAGGED_DELIMITER_TOKENS)
+    _TAGGED_TOKENS = frozenset(TAGGED_DIALECT_TOKENS)
 
     def _ensure_explicit_dialect(self, tokens: list[str]) -> list[str] | None:
         """v24 models emit the engine's tagged canonical dialect; the refiner and every
         downstream consumer read explicit binary-prefix. One conversion, at the decode
-        boundary. A sequence that carries tagged delimiters but does not parse is a
-        malformed emission and returns None (an invalid candidate, not an error)."""
-        if not any(t in self._TAGGED_DELIMITERS for t in tokens):
+        boundary, triggered by ANY tagged token -- a lattice bag such as ``<max> ... </max>`` included,
+        which an engine declaring max / min emits even where no other bag occurs. A sequence that
+        carries tagged tokens but does not parse is a malformed emission and returns None (an
+        invalid candidate, not an error)."""
+        if not any(t in self._TAGGED_TOKENS for t in tokens):
             return tokens
         try:
             return list(self.simplipy_engine.to_prefix(list(tokens)))
