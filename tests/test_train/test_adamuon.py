@@ -13,12 +13,15 @@ import math
 import pytest
 import torch
 from torch import nn
+from torch.overrides import TorchFunctionMode
 
 from flash_ansr import get_path
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.train.optimizers import (
-    ROLE_EMBEDDING, ROLE_HIDDEN_MATRIX, ROLE_OUTPUT_PROJECTION, ROLE_VECTOR,
+    INPUT_PROJECTIONS_LEGACY, INPUT_PROJECTIONS_RULE, ROLE_CONSTANT, ROLE_EMBEDDING, ROLE_HIDDEN_MATRIX,
+    ROLE_OUTPUT_PROJECTION, ROLE_VECTOR,
     AdaMuon, adamuon_param_groups, build_optimizer, newton_schulz_orthogonalize, parameter_roles,
+    regroup_adamuon_state,
 )
 from flash_ansr.utils.config_io import load_config
 
@@ -160,17 +163,19 @@ class TestParameterRoles:
         head_proj = f"next_token_head.{len(model.next_token_head) - 1}.weight"
         assert roles[head_proj] == ROLE_OUTPUT_PROJECTION
         assert roles["next_token_head.0.weight"] == ROLE_HIDDEN_MATRIX
-        assert roles["numeric_embedding.weight"] == ROLE_EMBEDDING
+        # The dense input projections are hidden matrices like every other dense map (ROLE_RULE).
+        assert roles["numeric_embedding.weight"] == ROLE_HIDDEN_MATRIX
+        assert roles["encoder.embedding.weight"] == ROLE_HIDDEN_MATRIX
         assert roles["decoder.tok_embeddings.weight"] == ROLE_EMBEDDING
         assert roles["decoder.layers.0.self_attention.w_q.weight"] == ROLE_HIDDEN_MATRIX
         assert roles["decoder.layers.0.self_attention.w_q.bias"] == ROLE_VECTOR
         assert roles["decoder.layers.0.self_attn_norm.weight"] == ROLE_VECTOR
         # The learned constant vectors and the broadcast-shaped norm gains, where the test model has them.
-        for name, role in [("null_memory", ROLE_EMBEDDING), ("encoder.isabs.0.inducing_points", ROLE_EMBEDDING),
-                           ("encoder.pma.seed_vectors", ROLE_EMBEDDING), ("encoder.isabs.0.mab_self.norm_q.gamma", ROLE_VECTOR)]:
+        for name, role in [("null_memory", ROLE_CONSTANT), ("encoder.isabs.0.inducing_points", ROLE_CONSTANT),
+                           ("encoder.pma.seed_vectors", ROLE_CONSTANT), ("encoder.isabs.0.mab_self.norm_q.gamma", ROLE_VECTOR)]:
             if name in roles:
                 assert roles[name] == role, name
-        assert any(params[n].ndim >= 3 and r == ROLE_EMBEDDING for n, r in roles.items()), "no learned constant vector found"
+        assert any(params[n].ndim >= 3 and r == ROLE_CONSTANT for n, r in roles.items()), "no learned constant found"
 
     def test_groups_partition_the_parameters(self, model) -> None:  # type: ignore[no-untyped-def]
         groups = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01)
@@ -195,11 +200,213 @@ class TestParameterRoles:
         sched.step()
         assert all(math.isclose(g["lr"], 1e-5) for g in opt.param_groups)
 
-    def test_generic_modules_get_the_fallback_roles(self) -> None:
+    def test_generic_modules_get_their_roles_by_type(self) -> None:
         roles = parameter_roles(nn.Sequential(nn.Embedding(5, 4), nn.Linear(4, 3), nn.LayerNorm(3)))
         assert roles["0.weight"] == ROLE_EMBEDDING
         assert roles["1.weight"] == ROLE_HIDDEN_MATRIX
         assert roles["1.bias"] == ROLE_VECTOR and roles["2.weight"] == ROLE_VECTOR
+
+
+def _rule_test_model():  # type: ignore[no-untyped-def]
+    """The test config with every optional part on (null memory, outlier head), so each kind of parameter occurs."""
+    from simplipy import SimpliPyEngine
+    from flash_ansr.model.flash_ansr_model import FlashANSRModel
+    cfg = load_config(get_path("configs", "test", "model.yaml"))
+    kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
+    kwargs.update(optional_condition=True, outlier_head=True)
+    tokenizer = Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
+    torch.manual_seed(0)
+    return FlashANSRModel(simplipy_engine=SimpliPyEngine.load("base", install=True), tokenizer=tokenizer, **kwargs)
+
+
+class _ParameterUses(TorchFunctionMode):
+    """Records how each parameter enters the computation: as the weight of a dense linear map (``F.linear`` or a
+    matrix product) or as a lookup table (``F.embedding``)."""
+
+    _PRODUCTS = {"matmul", "mm", "bmm", "einsum", "addmm", "baddbmm", "addbmm", "tensordot", "__matmul__", "__rmatmul__"}
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.names = {id(p): n for n, p in model.named_parameters()}
+        self.dense: set[str] = set()
+        self.lookup: set[str] = set()
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+        kwargs = kwargs or {}
+        name = getattr(func, "__name__", "")
+        if name == "linear":
+            weight = args[1] if len(args) > 1 else kwargs.get("weight")
+            if id(weight) in self.names:
+                self.dense.add(self.names[id(weight)])
+        elif name == "embedding":
+            weight = args[1] if len(args) > 1 else kwargs.get("weight")
+            if id(weight) in self.names:
+                self.lookup.add(self.names[id(weight)])
+        elif name in self._PRODUCTS:
+            for arg in list(args) + list(kwargs.values()):
+                if id(arg) in self.names:
+                    self.dense.add(self.names[id(arg)])
+        return func(*args, **kwargs)
+
+
+def _rule_violations(model: nn.Module, roles: dict[str, str]) -> dict[str, str]:
+    """``{parameter: what is wrong}`` for every role that contradicts ``ROLE_RULE`` given how a forward pass (with
+    numeric tokens, a null-memory row and the outlier head) actually uses the parameter."""
+    from flash_ansr.utils.numeric import NUMERIC_DTYPE
+    torch.manual_seed(1)
+    B, M, T = 3, 10, 6
+    data = torch.randn(B, M, model.encoder_data_columns, dtype=NUMERIC_DTYPE)
+    mask = torch.ones(B, M, dtype=torch.bool)
+    tokens = torch.randint(0, len(model.tokenizer), (B, T))
+    input_num = torch.full((B, T, 1), float("nan"), dtype=NUMERIC_DTYPE)
+    input_num[:, 2, 0] = 1.5
+    condition = torch.tensor([True, False, True])
+    uses = _ParameterUses(model)
+    with torch.no_grad(), uses:
+        model(tokens, data, input_num=input_num, data_attn_mask=mask, condition_mask=condition)
+        model.outlier_head(model.point_representations)
+    outputs = {f"{n}.weight" for n, m in model.named_modules() if any(m is h for h in model.output_projections())}
+    wrong: dict[str, str] = {}
+    for name, role in roles.items():
+        if name in uses.lookup and role != ROLE_EMBEDDING:
+            wrong[name] = f"a lookup table on {role}"
+        elif name in uses.dense and name not in outputs and role != ROLE_HIDDEN_MATRIX:
+            wrong[name] = f"a dense linear map on {role}"
+        elif name in outputs and role != ROLE_OUTPUT_PROJECTION:
+            wrong[name] = f"an output projection on {role}"
+        elif role == ROLE_HIDDEN_MATRIX and name not in uses.dense:
+            wrong[name] = "on AdaMuon but never applied as a dense linear map"
+    unused = sorted(n for n in roles if n not in uses.dense | uses.lookup and roles[n] in (ROLE_HIDDEN_MATRIX, ROLE_EMBEDDING))
+    assert not unused, f"the forward pass leaves matrices unexercised, the check would be blind to them: {unused}"
+    return wrong
+
+
+class TestRoleRule:
+    """``ROLE_RULE`` checked against how the parameters are used, not against a list: a forward pass records which
+    parameters enter as dense linear maps and which as lookup tables, and every role must agree."""
+
+    @pytest.fixture(scope="class")
+    def model(self):  # type: ignore[no-untyped-def]
+        return _rule_test_model()
+
+    def test_every_role_agrees_with_how_the_parameter_is_used(self, model) -> None:  # type: ignore[no-untyped-def]
+        assert _rule_violations(model, parameter_roles(model)) == {}
+
+    def test_the_check_catches_the_legacy_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
+        """The gate fails on the grouping models were trained with before the rule: its two dense input projections
+        on AdamW, as if they were lookup tables."""
+        wrong = _rule_violations(model, parameter_roles(model, input_projections=INPUT_PROJECTIONS_LEGACY))
+        assert wrong == {"encoder.embedding.weight": "a dense linear map on embedding",
+                         "numeric_embedding.weight": "a dense linear map on embedding"}
+
+    def test_a_new_dense_layer_gets_its_role_from_its_type(self, model) -> None:  # type: ignore[no-untyped-def]
+        """A layer nobody listed anywhere: it is an nn.Linear, so it is a hidden matrix, in either grouping."""
+        extended = copy.deepcopy(model)
+        extended.extra_projection = nn.Linear(5, 7)
+        for mode in (INPUT_PROJECTIONS_RULE, INPUT_PROJECTIONS_LEGACY):
+            assert parameter_roles(extended, input_projections=mode)["extra_projection.weight"] == ROLE_HIDDEN_MATRIX
+
+    def test_a_raw_matrix_parameter_is_refused(self) -> None:
+        module = nn.Module()
+        module.table = nn.Parameter(torch.zeros(4, 3))
+        with pytest.raises(ValueError, match="2-D parameter outside nn.Linear"):
+            parameter_roles(module)
+
+    def test_the_legacy_grouping_is_the_pre_rule_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
+        """``input_projections: adamw`` builds the groups the pre-rule code built, parameter for parameter and in
+        the same order, so an old checkpoint's optimizer state lines up index for index."""
+        def pre_rule_roles(m):  # type: ignore[no-untyped-def]  # the pre-rule FlashANSRModel.parameter_roles, verbatim
+            embedding_ids = {id(x.weight) for x in [m.numeric_embedding, m.encoder.embedding, m.decoder.tok_embeddings]}
+            output_ids = {id(x.weight) for x in [m.next_token_head[-1]] + ([m.outlier_head[-1]] if m.outlier_head is not None else [])}
+            linear_ids = {id(x.weight) for x in m.modules() if isinstance(x, nn.Linear)}
+            roles = {}
+            for name, p in m.named_parameters():
+                if id(p) in output_ids:
+                    roles[name] = "output_projection"
+                elif id(p) in embedding_ids:
+                    roles[name] = "embedding"
+                elif p.ndim == 1 or p.numel() == p.shape[-1]:
+                    roles[name] = "vector"
+                elif p.ndim >= 3:
+                    roles[name] = "embedding"
+                elif id(p) in linear_ids:
+                    roles[name] = "hidden_matrix"
+            return roles
+        names = {id(p): n for n, p in model.named_parameters()}
+        legacy = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01, input_projections=INPUT_PROJECTIONS_LEGACY)
+        old = pre_rule_roles(model)
+        expected = [[n for n, r in old.items() if r == "hidden_matrix"],
+                    [n for n, r in old.items() if r in ("embedding", "output_projection")],
+                    [n for n, r in old.items() if r == "vector"]]
+        assert [[names[id(p)] for p in g["params"]] for g in legacy] == expected
+        assert [g["role"] for g in legacy] == ["hidden_matrix", "embedding_and_output", "vector"]
+
+    def test_build_optimizer_keeps_old_configs_and_records_the_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
+        spec = {"name": "AdaMuon", "kwargs": {"lr": 1, "weight_decay": 0.1, "adam_weight_decay": 0.01}}
+        old = build_optimizer(spec, model)
+        assert old.input_projections == INPUT_PROJECTIONS_LEGACY
+        spec["kwargs"]["input_projections"] = "adamuon"
+        new = build_optimizer(spec, model)
+        assert new.input_projections == INPUT_PROJECTIONS_RULE
+        muon_old = {id(p) for g in old.param_groups if g["use_muon"] for p in g["params"]}
+        muon_new = {id(p) for g in new.param_groups if g["use_muon"] for p in g["params"]}
+        assert muon_new - muon_old == {id(m.weight) for m in model.input_projections()}
+        assert muon_old <= muon_new
+        with pytest.raises(ValueError, match="input_projections must be one of"):
+            build_optimizer({"name": "AdaMuon", "kwargs": {"lr": 1, "input_projections": "sgd"}}, model)
+
+    def test_regrouped_state_keeps_every_unmoved_moment_and_restarts_the_moved(self, model) -> None:  # type: ignore[no-untyped-def]
+        from flash_ansr.utils.numeric import NUMERIC_DTYPE
+        trained = copy.deepcopy(model)
+        opt = AdaMuon(adamuon_param_groups(trained, weight_decay=0.1, adam_weight_decay=0.01,
+                                           input_projections=INPUT_PROJECTIONS_LEGACY), lr=1e-3)
+        torch.manual_seed(2)
+        B, M, T = 2, 8, 5
+        data = torch.randn(B, M, trained.encoder_data_columns, dtype=NUMERIC_DTYPE)
+        tokens = torch.randint(0, len(trained.tokenizer), (B, T))
+        input_num = torch.full((B, T, 1), float("nan"), dtype=NUMERIC_DTYPE)
+        input_num[:, 1, 0] = 0.25
+        for _ in range(2):
+            trained(tokens, data, input_num=input_num).float().square().mean().backward()
+            opt.step()
+            opt.zero_grad()
+        saved = copy.deepcopy(opt.state_dict())
+        regrouped = regroup_adamuon_state(saved, trained, saved_input_projections=INPUT_PROJECTIONS_LEGACY,
+                                          input_projections=INPUT_PROJECTIONS_RULE, weight_decay=0.1, adam_weight_decay=0.01)
+        new = AdaMuon(adamuon_param_groups(trained, weight_decay=0.1, adam_weight_decay=0.01,
+                                           input_projections=INPUT_PROJECTIONS_RULE), lr=1e-3)
+        new.load_state_dict(regrouped)
+        moved = {id(m.weight) for m in trained.input_projections()}
+        for group in new.param_groups:
+            assert group["lr"] == pytest.approx(1e-3)
+            for p in group["params"]:
+                if id(p) in moved:
+                    assert not new.state[p], "a parameter that changed update must start from fresh state"
+                elif p.grad is None and opt.state[p] == {}:
+                    continue
+                else:
+                    for key, value in opt.state[p].items():
+                        assert torch.equal(torch.as_tensor(new.state[p][key]), torch.as_tensor(value)), key
+        with pytest.raises(ValueError, match="does not match input_projections='adamuon'"):
+            regroup_adamuon_state(saved, trained, saved_input_projections=INPUT_PROJECTIONS_RULE,
+                                  input_projections=INPUT_PROJECTIONS_RULE, weight_decay=0.1, adam_weight_decay=0.01)
+
+    def test_a_fresh_adamuon_run_must_use_the_rule(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
+        import shutil
+        import yaml
+        from flash_ansr.train import Trainer
+        cfg_dir = tmp_path / "cfg"
+        shutil.copytree(get_path("configs", "test"), cfg_dir)
+        train_yaml = cfg_dir / "train.yaml"
+        cfg = yaml.safe_load(train_yaml.read_text())
+        cfg["optimizer"] = {"name": "AdaMuon", "kwargs": {"lr": 1, "weight_decay": 0.1, "adam_weight_decay": 0.01}}
+        train_yaml.write_text(yaml.safe_dump(cfg))
+        trainer = Trainer.from_config(str(train_yaml))
+        with pytest.raises(ValueError, match="optimizer.kwargs.input_projections: 'adamuon'"):
+            trainer._check_fresh_run_settings()
+        cfg["legacy_train_settings"] = {"optimizer_input_projections": "reproduces a run trained before the rule"}
+        train_yaml.write_text(yaml.safe_dump(cfg))
+        Trainer.from_config(str(train_yaml))._check_fresh_run_settings()
 
 
 class TestTrainerIntegration:
@@ -217,7 +424,8 @@ class TestTrainerIntegration:
         train_yaml = cfg_dir / "train.yaml"
         cfg = yaml.safe_load(train_yaml.read_text())
         cfg["optimizer"] = {"name": "AdaMuon", "kwargs": {"lr": 1, "weight_decay": 0.1, "adam_weight_decay": 0.01,
-                                                          "betas": [0.9, 0.95], "momentum": 0.95, "nesterov": True, "ns_steps": 5}}
+                                                          "betas": [0.9, 0.95], "momentum": 0.95, "nesterov": True, "ns_steps": 5,
+                                                          "input_projections": "adamuon"}}
         cfg["z_loss_weight"] = 1.0e-4
         train_yaml.write_text(yaml.safe_dump(cfg))
 
@@ -232,11 +440,19 @@ class TestTrainerIntegration:
         keys = {k for entry in logged if isinstance(entry, dict) for k in entry}
         for key in ("train_z_loss", "train_log_z", "train_logit_absmean", "head_row_norm_max"):
             assert key in keys, (key, sorted(keys))
-        # Every Muon matrix has been stepped: its second-moment buffer exists and is non-zero.
+        # Every Muon matrix has been stepped: its second-moment buffer exists, and it is non-zero wherever the
+        # matrix had a gradient (the numeric-token projection has none on batches without numeric tokens).
         muon_group = next(g for g in trainer.optimizer.param_groups if g["use_muon"])
+        names = {id(p): n for n, p in trainer.model.named_parameters()}
+        idle = []
         for p in muon_group["params"]:
             state = trainer.optimizer.state[p]
-            assert "second_moment" in state and float(state["second_moment"].abs().sum()) > 0
+            assert "second_moment" in state, names[id(p)]
+            if float(state["momentum_buffer"].abs().sum()) > 0:
+                assert float(state["second_moment"].abs().sum()) > 0, names[id(p)]
+            else:
+                idle.append(names[id(p)])
+        assert idle in ([], ["numeric_embedding.weight"]), idle
 
 
 class TestBatchedStepEquivalence:

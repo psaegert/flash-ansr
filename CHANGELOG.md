@@ -6,6 +6,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **AdaMuon's parameter groups follow one rule, derived from the module types.** A parameter's optimizer follows
+  how its input enters: every dense linear map (an `nn.Linear` weight) uses AdaMuon, except the output heads' final
+  projections; lookup tables (`nn.Embedding`), those projections and the input-independent parameters (biases, norm
+  gains, learned constant tensors) use AdamW (`flash_ansr.train.optimizers.ROLE_RULE`). `parameter_roles` derives
+  every role from it; models name only their output heads (`output_projections()`). `FlashANSRModel.parameter_roles`,
+  the hand-written list it replaces, is removed. Learned constant tensors (inducing points, seed vectors, the null
+  memory) get their own role, `constant`, in the same AdamW group as before.
+- **The dense input projections move to AdaMuon for new runs.** The encoder's projection of the support rows and the
+  decoder's projection of numeric tokens were on AdamW as "input embeddings". They are dense maps over an
+  always-active bit vector: a run of coherent sign-like AdamW steps there shifts every instance's encoding alike and
+  can erase what it says about the data, which a training loss spike was traced to. The optimizer block's
+  `input_projections` selects the grouping. It defaults to `adamw`, the old grouping, so existing configs and
+  checkpoints resume and reproduce unchanged. A fresh run must set `adamuon`: the trainer refuses it otherwise
+  (`FRESH_RUN_TRAIN_SETTINGS`), unless `legacy_train_settings` names the key with a reason. The T8.3 config sets it.
+
+### Added
+- `regroup_adamuon_state` carries an AdaMuon checkpoint's optimizer state from one `input_projections` grouping to
+  the other: tensors that keep their update keep their moments, the moved ones start fresh.
+- A checkpoint whose optimizer state does not fit the run's groups now fails with a message that names
+  `input_projections` and `regroup_adamuon_state`.
+
 ## [0.20.2] - 2026-12-06
 
 ### Fixed

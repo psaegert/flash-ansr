@@ -51,6 +51,8 @@ def test_stage_1_is_a_valid_fresh_run_on_simplipy_014():
     for key, value in FRESH_RUN_SETTINGS.items():
         assert model[key] == value, key
     for key, value in FRESH_RUN_TRAIN_SETTINGS.items():
+        if key == "optimizer_input_projections":
+            continue  # the AdaMuon role rule came after stage 1, which trained with the pre-rule grouping
         assert train[key] == value, key
     assert "legacy_train_settings" not in train and "legacy_model_settings" not in train
     assert model["simplipy_engine"] == _load("v25.0-T8.3-S1-120M", "catalog_train.yaml")["simplipy_engine"] == "acj-5-4-llm"

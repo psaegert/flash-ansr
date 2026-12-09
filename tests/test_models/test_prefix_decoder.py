@@ -196,8 +196,9 @@ class TestCaches:
 class TestSurface:
     def test_parameter_roles_cover_the_prefix_parameters(self, tokenizer, engine) -> None:  # type: ignore[no-untyped-def]
         model, _ = _model(tokenizer, engine)
-        roles = model.parameter_roles()
-        assert roles["decoder.data_tags"] == "embedding"
+        from flash_ansr.train.optimizers import parameter_roles
+        roles = parameter_roles(model)
+        assert roles["decoder.data_tags"] == "constant"
         assert roles["decoder.data_norm.weight"] == "vector"
         assert not any("cross_attention" in name or "cross_attn" in name for name in roles)
         from flash_ansr.train.optimizers import adamuon_param_groups

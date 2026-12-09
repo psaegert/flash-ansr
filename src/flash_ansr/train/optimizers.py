@@ -2,10 +2,10 @@
 
 AdaMuon (Si, Zhang, Shen 2025, arXiv:2507.11005) is Muon with an element-wise second moment on the
 orthogonalized update and an RMS-aligned rescaling, so the AdamW learning-rate schedule is reused
-unchanged. As in the reference implementation (github.com/Chongjie-Si/AdaMuon) it optimizes the
-hidden weight matrices only; embeddings, the output projections and every one-dimensional
-parameter stay on AdamW. Both live in ONE ``torch.optim.Optimizer`` here so the trainer's
-scheduler, checkpoints and resume see a single object.
+unchanged. Which parameters it optimizes follows one rule (``ROLE_RULE``): a parameter's optimizer
+follows how its input enters. Every dense linear map goes to AdaMuon; lookup tables, the output heads'
+final projections and the input-independent parameters stay on AdamW. Both live in ONE
+``torch.optim.Optimizer`` here so the trainer's scheduler, checkpoints and resume see a single object.
 """
 from __future__ import annotations
 
@@ -23,11 +23,28 @@ _NS_COEFFICIENTS = (3.4445, -4.7750, 2.0315)
 # The RMS every AdaMuon update is rescaled to, the paper's Adam-matching constant.
 _RMS_TARGET = 0.2
 
-ROLE_HIDDEN_MATRIX = "hidden_matrix"
-ROLE_EMBEDDING = "embedding"
-ROLE_OUTPUT_PROJECTION = "output_projection"
-ROLE_VECTOR = "vector"
-PARAMETER_ROLES = (ROLE_HIDDEN_MATRIX, ROLE_EMBEDDING, ROLE_OUTPUT_PROJECTION, ROLE_VECTOR)
+#: The rule every parameter role follows. ``parameter_roles`` derives the roles from it by module type, so a
+#: layer added later gets its role from what it is, not from a list someone has to remember to update.
+ROLE_RULE = (
+    "A parameter's optimizer follows how its input enters: every dense linear map (an nn.Linear weight) is a "
+    "hidden matrix and uses AdaMuon, except the output heads' final projections; lookup tables (nn.Embedding, "
+    "one-hot input), those output projections and the input-independent parameters (biases, norm gains, learned "
+    "constant tensors) use AdamW.")
+
+ROLE_HIDDEN_MATRIX = "hidden_matrix"          # a dense linear map: AdaMuon
+ROLE_EMBEDDING = "embedding"                  # a lookup table (one-hot input): AdamW, decayed
+ROLE_CONSTANT = "constant"                    # a learned input-independent tensor (inducing points, seeds): AdamW, decayed
+ROLE_OUTPUT_PROJECTION = "output_projection"  # an output head's final projection: AdamW, decayed
+ROLE_VECTOR = "vector"                        # a bias or norm gain: AdamW, not decayed
+PARAMETER_ROLES = (ROLE_HIDDEN_MATRIX, ROLE_EMBEDDING, ROLE_CONSTANT, ROLE_OUTPUT_PROJECTION, ROLE_VECTOR)
+
+#: ``input_projections`` values. "adamuon" is the rule. "adamw" reproduces models trained before the rule, which
+#: kept the dense layers that read the model's raw numeric input (the model's ``input_projections()``) on AdamW
+#: as if they were lookup tables. Fed an always-active bit vector, such a layer turns AdamW's sign-like steps into
+#: one shift shared by every input, which can erase what the representation says about the data.
+INPUT_PROJECTIONS_RULE = "adamuon"
+INPUT_PROJECTIONS_LEGACY = "adamw"
+INPUT_PROJECTIONS = (INPUT_PROJECTIONS_RULE, INPUT_PROJECTIONS_LEGACY)
 
 
 def newton_schulz_orthogonalize_batched(matrices: Tensor, steps: int = 5, eps: float = 1e-7) -> Tensor:
@@ -62,64 +79,137 @@ def newton_schulz_orthogonalize(matrix: Tensor, steps: int = 5, eps: float = 1e-
     return newton_schulz_orthogonalize_batched(matrix.unsqueeze(0), steps=steps, eps=eps).squeeze(0)
 
 
-def _module_parameter_names(model: nn.Module, module: nn.Module) -> set[str]:
-    ids = {id(p) for p in module.parameters(recurse=False)}
-    return {name for name, p in model.named_parameters() if id(p) in ids}
+def _declared_linear_weights(model: nn.Module, method: str) -> set[int]:
+    """``id`` of the weight of every module ``model.<method>()`` returns; each must be an ``nn.Linear``."""
+    declared = getattr(model, method, None)
+    if not callable(declared):
+        return set()
+    ids: set[int] = set()
+    for module in declared():
+        if not isinstance(module, nn.Linear):
+            raise ValueError(f"{type(model).__name__}.{method}() must return nn.Linear modules, got {type(module).__name__}")
+        ids.add(id(module.weight))
+    return ids
 
 
-def parameter_roles(model: nn.Module) -> dict[str, str]:
-    """Role of every trainable parameter of ``model`` (see ``PARAMETER_ROLES``).
+def parameter_roles(model: nn.Module, *, input_projections: str = INPUT_PROJECTIONS_RULE) -> dict[str, str]:
+    """Role of every trainable parameter of ``model``, derived from ``ROLE_RULE`` by module type.
 
-    A model can define ``parameter_roles()`` itself (FlashANSRModel does: it knows which of its
-    Linear layers are input embeddings and which are the heads' final projections). The generic
-    rule for any other module: 2-D weights of ``nn.Linear`` are hidden matrices, ``nn.Embedding``
-    weights are embeddings, everything else is a vector.
+    ``nn.Linear`` weights are dense linear maps (``hidden_matrix``); ``nn.Embedding`` weights are lookup tables
+    (``embedding``); every other parameter is input-independent: biases and norm gains (one-dimensional, or
+    broadcast-shaped with one non-unit axis) are ``vector``, larger learned tensors such as inducing points, seed
+    vectors and a null memory are ``constant``. The rule's one exception is declared by the model:
+    ``output_projections()`` returns the output heads' final ``nn.Linear`` layers (``output_projection``).
+
+    A two-dimensional parameter outside ``nn.Linear`` and ``nn.Embedding`` is refused rather than guessed: custom
+    code could apply it as a dense map or read it as a table, and the rule needs to know which.
+
+    ``input_projections="adamw"`` reproduces the grouping of models trained before the rule: the layers the
+    model's ``input_projections()`` returns are then ``embedding`` (see ``INPUT_PROJECTIONS``).
     """
-    own = getattr(model, "parameter_roles", None)
-    if callable(own):
-        roles = dict(own())
-    else:
-        roles = {}
-        for module_name, module in model.named_modules():
-            if isinstance(module, nn.Linear):
-                roles[f"{module_name}.weight" if module_name else "weight"] = ROLE_HIDDEN_MATRIX
-            elif isinstance(module, nn.Embedding):
-                roles[f"{module_name}.weight" if module_name else "weight"] = ROLE_EMBEDDING
-        for name, _ in model.named_parameters():
-            roles.setdefault(name, ROLE_VECTOR)
-    names = [n for n, p in model.named_parameters() if p.requires_grad]
-    missing = sorted(set(names) - set(roles))
-    if missing:
-        raise ValueError(f"parameter_roles: no role for {missing}")
-    bad = sorted((n, r) for n, r in roles.items() if r not in PARAMETER_ROLES)
-    if bad:
-        raise ValueError(f"parameter_roles: unknown roles {bad}")
-    return {n: roles[n] for n in names}
+    if input_projections not in INPUT_PROJECTIONS:
+        raise ValueError(f"input_projections must be one of {INPUT_PROJECTIONS}, got {input_projections!r}")
+    outputs = _declared_linear_weights(model, "output_projections")
+    legacy = _declared_linear_weights(model, "input_projections") if input_projections == INPUT_PROJECTIONS_LEGACY else set()
+    linear = {id(m.weight) for m in model.modules() if isinstance(m, nn.Linear)}
+    lookup = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
+    roles: dict[str, str] = {}
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        key = id(p)
+        if key in outputs:
+            roles[name] = ROLE_OUTPUT_PROJECTION
+        elif key in legacy or key in lookup:
+            roles[name] = ROLE_EMBEDDING
+        elif key in linear:
+            roles[name] = ROLE_HIDDEN_MATRIX
+        elif p.ndim == 1 or p.numel() == p.shape[-1]:
+            roles[name] = ROLE_VECTOR
+        elif p.ndim >= 3:
+            roles[name] = ROLE_CONSTANT
+        else:
+            raise ValueError(
+                f"parameter_roles: {name} (shape {tuple(p.shape)}) is a 2-D parameter outside nn.Linear and "
+                f"nn.Embedding; make it one of those so its role follows from what it is")
+    return roles
 
 
-def adamuon_param_groups(model: nn.Module, *, weight_decay: float, adam_weight_decay: float) -> list[dict[str, Any]]:
+def _grouped_parameter_names(model: nn.Module, *, weight_decay: float, adam_weight_decay: float,
+                             input_projections: str) -> list[tuple[dict[str, Any], list[str]]]:
+    """The AdaMuon groups as ``(options, parameter names)``, in the order the optimizer holds them."""
+    roles = parameter_roles(model, input_projections=input_projections)
+    params = dict(model.named_parameters())
+    matrices = [n for n, r in roles.items() if r == ROLE_HIDDEN_MATRIX]
+    for n in matrices:
+        if params[n].ndim != 2:
+            raise ValueError(f"AdaMuon hidden matrices must be 2-D, got {n} with shape {tuple(params[n].shape)}")
+    decayed = [n for n, r in roles.items() if r in (ROLE_EMBEDDING, ROLE_CONSTANT, ROLE_OUTPUT_PROJECTION)]
+    vectors = [n for n, r in roles.items() if r == ROLE_VECTOR]
+    grouped: list[tuple[dict[str, Any], list[str]]] = []
+    if matrices:
+        grouped.append(({"use_muon": True, "weight_decay": weight_decay, "role": "hidden_matrix"}, matrices))
+    if decayed:
+        grouped.append(({"use_muon": False, "weight_decay": adam_weight_decay, "role": "embedding_and_output"}, decayed))
+    if vectors:
+        grouped.append(({"use_muon": False, "weight_decay": 0.0, "role": "vector"}, vectors))
+    return grouped
+
+
+def adamuon_param_groups(model: nn.Module, *, weight_decay: float, adam_weight_decay: float,
+                         input_projections: str = INPUT_PROJECTIONS_RULE) -> list[dict[str, Any]]:
     """The three AdaMuon parameter groups, every trainable parameter in exactly one of them.
 
-    hidden matrices -> AdaMuon with ``weight_decay``; embeddings and output projections -> AdamW
-    with ``adam_weight_decay``; vectors (biases, norm gains) -> AdamW without decay, the
-    reference implementation's split.
+    hidden matrices -> AdaMuon with ``weight_decay``; lookup tables, learned constants and output projections ->
+    AdamW with ``adam_weight_decay``; vectors (biases, norm gains) -> AdamW without decay, the reference
+    implementation's split.
     """
     params = dict(model.named_parameters())
-    roles = parameter_roles(model)
-    matrices = [params[n] for n, r in roles.items() if r == ROLE_HIDDEN_MATRIX]
-    decayed = [params[n] for n, r in roles.items() if r in (ROLE_EMBEDDING, ROLE_OUTPUT_PROJECTION)]
-    vectors = [params[n] for n, r in roles.items() if r == ROLE_VECTOR]
-    for p in matrices:
-        if p.ndim != 2:
-            raise ValueError(f"AdaMuon hidden matrices must be 2-D, got shape {tuple(p.shape)}")
-    groups: list[dict[str, Any]] = []
-    if matrices:
-        groups.append({"params": matrices, "use_muon": True, "weight_decay": weight_decay, "role": "hidden_matrix"})
-    if decayed:
-        groups.append({"params": decayed, "use_muon": False, "weight_decay": adam_weight_decay, "role": "embedding_and_output"})
-    if vectors:
-        groups.append({"params": vectors, "use_muon": False, "weight_decay": 0.0, "role": "vector"})
-    return groups
+    return [{**options, "params": [params[n] for n in names]}
+            for options, names in _grouped_parameter_names(model, weight_decay=weight_decay,
+                                                           adam_weight_decay=adam_weight_decay,
+                                                           input_projections=input_projections)]
+
+
+def regroup_adamuon_state(state_dict: dict[str, Any], model: nn.Module, *, saved_input_projections: str,
+                          input_projections: str, weight_decay: float, adam_weight_decay: float) -> dict[str, Any]:
+    """Carry an AdaMuon ``state_dict`` saved under one ``input_projections`` grouping over to another.
+
+    Every parameter that stays on the same update (AdaMuon or AdamW) keeps its moments; a parameter that changes
+    update starts from fresh state, since one update's moments mean nothing to the other. The groups' saved
+    options (learning rate, betas, ...) are kept, matched by group role. Returns a state dict for an optimizer
+    built with ``input_projections``.
+    """
+    saved = _grouped_parameter_names(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay,
+                                     input_projections=saved_input_projections)
+    target = _grouped_parameter_names(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay,
+                                      input_projections=input_projections)
+    saved_groups = state_dict["param_groups"]
+    if [len(names) for _, names in saved] != [len(g["params"]) for g in saved_groups]:
+        raise ValueError(
+            f"the saved optimizer state does not match input_projections={saved_input_projections!r} for this model "
+            f"(group sizes {[len(g['params']) for g in saved_groups]} vs {[len(names) for _, names in saved]})")
+    saved_by_name: dict[str, tuple[bool, Any]] = {}
+    for (options, names), group in zip(saved, saved_groups):
+        for name, index in zip(names, group["params"]):
+            saved_by_name[name] = (options["use_muon"], state_dict["state"].get(index))
+    options_by_role = {g["role"]: g for g in saved_groups}
+    new_state: dict[int, Any] = {}
+    new_groups: list[dict[str, Any]] = []
+    index = 0
+    for options, names in target:
+        base = options_by_role.get(options["role"])
+        if base is None:
+            raise ValueError(f"the saved optimizer state has no {options['role']!r} group")
+        indices = []
+        for name in names:
+            use_muon, state = saved_by_name[name]
+            if state is not None and use_muon == options["use_muon"]:
+                new_state[index] = state
+            indices.append(index)
+            index += 1
+        new_groups.append({**base, "params": indices})
+    return {"state": new_state, "param_groups": new_groups}
 
 
 class AdaMuon(torch.optim.Optimizer):
@@ -283,8 +373,11 @@ class AdaMuon(torch.optim.Optimizer):
 def build_optimizer(spec: dict[str, Any], model: nn.Module) -> torch.optim.Optimizer:
     """Build the optimizer a train.yaml ``optimizer`` block describes, for ``model``.
 
-    ``name: AdaMuon`` assigns the model's parameters by role (``adamuon_param_groups``); every
-    other name is looked up in ``torch.optim`` and ``torch_optimizer`` and gets
+    ``name: AdaMuon`` assigns the model's parameters by role (``adamuon_param_groups``); its
+    ``input_projections`` key selects the grouping (default ``"adamw"``, the grouping every model trained before
+    ``ROLE_RULE`` used, so their configs resume and reproduce unchanged; a fresh run must set ``"adamuon"``, see
+    ``flash_ansr.train.train.FRESH_RUN_TRAIN_SETTINGS``). The built optimizer records the value as
+    ``input_projections``. Every other name is looked up in ``torch.optim`` and ``torch_optimizer`` and gets
     ``model.parameters()``.
     """
     name = spec["name"]
@@ -292,8 +385,12 @@ def build_optimizer(spec: dict[str, Any], model: nn.Module) -> torch.optim.Optim
     if name == "AdaMuon":
         weight_decay = float(kwargs.pop("weight_decay", 0.1))
         adam_weight_decay = float(kwargs.pop("adam_weight_decay", 0.01))
-        groups = adamuon_param_groups(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay)
-        return AdaMuon(groups, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay, **kwargs)
+        input_projections = str(kwargs.pop("input_projections", INPUT_PROJECTIONS_LEGACY))
+        groups = adamuon_param_groups(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay,
+                                      input_projections=input_projections)
+        optimizer = AdaMuon(groups, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay, **kwargs)
+        optimizer.input_projections = input_projections
+        return optimizer
     return get_optimizer(name, params=model.parameters(), **kwargs)
 
 

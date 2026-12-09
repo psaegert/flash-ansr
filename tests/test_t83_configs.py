@@ -31,7 +31,10 @@ def test_the_model_gates_self_attention_only_and_carries_every_fix():
 def test_training_uses_the_margin_cross_entropy():
     train = _load("train.yaml")
     for key, value in FRESH_RUN_TRAIN_SETTINGS.items():
-        assert train[key] == value, key
+        if key == "optimizer_input_projections":
+            assert train["optimizer"]["kwargs"]["input_projections"] == value
+        else:
+            assert train[key] == value, key
     assert "legacy_train_settings" not in train and "legacy_model_settings" not in train
 
 

@@ -100,7 +100,13 @@ _enable_tf32_precision()
 FRESH_RUN_TRAIN_SETTINGS: dict[str, Any] = {
     # Exact target gradients at any margin (margin_cross_entropy; owner request 2026-11-03 for T8.3).
     "cross_entropy": "margin",
+    # AdaMuon groups by the role rule (optimizers.ROLE_RULE): the dense input projections are AdaMuon matrices, not
+    # AdamW "embeddings". Set as optimizer.kwargs.input_projections; None (not checked) for other optimizers.
+    "optimizer_input_projections": "adamuon",
 }
+
+#: Where in train.yaml a FRESH_RUN_TRAIN_SETTINGS key is set, for the keys that are not top-level.
+TRAIN_SETTING_LOCATIONS: dict[str, str] = {"optimizer_input_projections": "optimizer.kwargs.input_projections"}
 
 TASK_SEGMENT_NAMES = {0: "expression", 1: "complexity", 2: "predict_y", 3: "predict_constants",
                       4: "predict_residual", 5: "noise"}
@@ -431,6 +437,8 @@ class Trainer:
 
         self.model = model
         self.optimizer = optimizer
+        # The AdaMuon grouping (see FRESH_RUN_TRAIN_SETTINGS); None for an optimizer without roles.
+        self.optimizer_input_projections = getattr(optimizer, "input_projections", None)
         self.amp_dtype = amp_dtype
         self.scaler = scaler
         self.lr_scheduler = lr_scheduler
@@ -1401,9 +1409,11 @@ class Trainer:
         if unexplained:
             raise ValueError(f"legacy_train_settings needs a reason for every key; none given for {unexplained}")
         train_deviations = {key: (getattr(self, key), wanted) for key, wanted in FRESH_RUN_TRAIN_SETTINGS.items()
-                            if getattr(self, key) != wanted and key not in allowed_train}
+                            if getattr(self, key) is not None and getattr(self, key) != wanted
+                            and key not in allowed_train}
         if train_deviations:
-            listed = "\n".join(f"  {key}: {wanted!r}   (the trainer is set to {built!r})" for key, (built, wanted) in train_deviations.items())
+            listed = "\n".join(f"  {TRAIN_SETTING_LOCATIONS.get(key, key)}: {wanted!r}   (the trainer is set to {built!r})"
+                               for key, (built, wanted) in train_deviations.items())
             raise ValueError(
                 "A fresh training run must not inherit a legacy default. Set in train.yaml:\n" + listed + "\n"
                 "or, to reproduce the legacy behaviour on purpose, name the key under legacy_train_settings "
@@ -1438,7 +1448,16 @@ class Trainer:
         # Weights are safetensors; the optimiser/scaler/scheduler state below is not all
         # tensors and stays on torch.save.
         load_weights(self.model, checkpoint_directory, device=map_location)
-        self.optimizer.load_state_dict(torch.load(optimizer_state_path, map_location=map_location))
+        try:
+            self.optimizer.load_state_dict(torch.load(optimizer_state_path, map_location=map_location))
+        except ValueError as error:
+            if self.optimizer_input_projections is None:
+                raise
+            raise ValueError(
+                f"{error}\nThe checkpoint's optimizer state does not fit the optimizer's parameter groups. A checkpoint "
+                f"saved under the other AdaMuon grouping resumes with the optimizer.kwargs.input_projections it was "
+                f"trained with (this run: {self.optimizer_input_projections!r}), or is carried over with "
+                f"flash_ansr.train.optimizers.regroup_adamuon_state.") from error
 
         resume_step: int | None = None
         if os.path.isfile(training_state_path):

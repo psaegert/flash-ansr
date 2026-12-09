@@ -54,6 +54,10 @@ optimizer:
     nesterov: true
     ns_steps: 5
     eps: 1.0e-8
+    # The role rule (optimizers.ROLE_RULE): the dense input projections are AdaMuon matrices like every other dense
+    # map. AdamW's sign-like steps on them shift every instance's encoding alike (a training loss spike traced to
+    # this, 2026-12).
+    input_projections: adamuon
 
 lr_schedule:
   - [0, 0.0]

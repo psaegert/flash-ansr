@@ -103,7 +103,8 @@ optimizer:
   kwargs:
     lr: 1                  # multiplied by lr_schedule
     weight_decay: 0.1      # AdaMuon: the hidden weight matrices
-    adam_weight_decay: 0.01  # AdaMuon: embeddings and the heads' final projections
+    adam_weight_decay: 0.01  # AdamW side: lookup tables, learned constants, the heads' final projections
+    input_projections: adamuon  # the role rule (below); required for a fresh run
     betas: [0.9, 0.95]     # the AdamW side
     momentum: 0.95         # AdaMuon's coefficient for both of its moments
     nesterov: true
@@ -112,10 +113,27 @@ optimizer:
 
 `AdaMuon` (Si, Zhang, Shen 2025, arXiv:2507.11005) applies the sign-stabilized, orthogonalized,
 variance-normalized and RMS-aligned update to the hidden weight matrices and AdamW to
-everything else (embeddings, the heads' final projections, biases and norm gains), inside one
-optimizer, so checkpoints, resume and the schedule work as for AdamW. The model decides which
-parameter is which (`FlashANSRModel.parameter_roles`). Because the update is RMS-aligned to
-Adam's, an AdamW learning-rate schedule is reused unchanged.
+everything else, inside one optimizer, so checkpoints, resume and the schedule work as for AdamW.
+Because the update is RMS-aligned to Adam's, an AdamW learning-rate schedule is reused unchanged.
+
+Which parameter gets which update follows one rule (`flash_ansr.train.optimizers.ROLE_RULE`):
+**a parameter's optimizer follows how its input enters.** Every dense linear map (an `nn.Linear`
+weight) is a hidden matrix and uses AdaMuon, except the output heads' final projections; lookup
+tables (`nn.Embedding`, one-hot input), those output projections and the input-independent
+parameters (biases, norm gains, learned constant tensors such as inducing points and seed vectors)
+use AdamW. `parameter_roles` derives every role from the module type; the model only names its
+output heads (`FlashANSRModel.output_projections`). A layer added later gets its role from what it
+is.
+
+The rule covers the layers that read the raw numeric input too: the encoder's projection of the
+support rows and the decoder's projection of numeric tokens. Both are dense maps over an
+always-active bit vector, not lookup tables. On AdamW, a run of coherent sign-like steps there
+shifts every instance's encoding alike and can erase what the encoding says about the data.
+Models trained before the rule kept them on AdamW; `input_projections: adamw` in the optimizer
+block reproduces that (it is the default, so old configs and checkpoints resume unchanged), and
+a fresh run must set `input_projections: adamuon` (the trainer refuses otherwise, as for the
+other `FRESH_RUN_TRAIN_SETTINGS`). `regroup_adamuon_state` carries a checkpoint's optimizer state
+from one grouping to the other: unmoved tensors keep their moments, moved ones start fresh.
 
 Two auxiliary terms join the cross-entropy: `outlier_loss_weight` (the per-point outlier head)
 and `z_loss_weight` (PaLM's log² Z in fp32, the restoring force on the loss-flat shared logit

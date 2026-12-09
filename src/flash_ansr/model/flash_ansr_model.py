@@ -425,41 +425,20 @@ class FlashANSRModel(nn.Module):
         built = self.fresh_run_settings()
         return {key: (built[key], wanted) for key, wanted in FRESH_RUN_SETTINGS.items() if built[key] != wanted}
 
-    def parameter_roles(self) -> dict[str, str]:
-        """Role of every trainable parameter, for optimizers that treat weight matrices specially
-        (``flash_ansr.train.optimizers.AdaMuon``).
-
-        ``hidden_matrix``: the 2-D weights of the Linear layers in the encoder, the decoder and
-        the heads' MLPs. ``embedding``: the input embeddings (``numeric_embedding``, the
-        encoder's input projection, the token table) and the learned constant vectors (inducing
-        points, PMA seeds, the null memory). ``output_projection``: the last Linear of
-        ``next_token_head`` and of ``outlier_head``. ``vector``: biases and norm gains, whatever
-        their broadcast shape. A parameter this method cannot place is an error, not a guess.
-        """
-        embedding_modules: list[nn.Module] = [self.numeric_embedding, self.encoder.embedding, self.decoder.tok_embeddings]
-        output_modules: list[nn.Module] = [self.next_token_head[-1]]
+    def output_projections(self) -> list[nn.Linear]:
+        """The output heads' final projections: the one exception to the optimizer role rule
+        (``flash_ansr.train.optimizers.ROLE_RULE``), which puts every other dense linear map on AdaMuon."""
+        heads: list[nn.Linear] = [self.next_token_head[-1]]
         if self.outlier_head is not None:
-            output_modules.append(self.outlier_head[-1])
-        embedding_ids = {id(m.weight) for m in embedding_modules}
-        output_ids = {id(m.weight) for m in output_modules}
-        linear_weight_ids = {id(m.weight) for m in self.modules() if isinstance(m, nn.Linear)}
-        roles: dict[str, str] = {}
-        for name, p in self.named_parameters():
-            if not p.requires_grad:
-                continue
-            if id(p) in output_ids:
-                roles[name] = "output_projection"
-            elif id(p) in embedding_ids:
-                roles[name] = "embedding"
-            elif p.ndim == 1 or p.numel() == p.shape[-1]:
-                roles[name] = "vector"
-            elif p.ndim >= 3:
-                roles[name] = "embedding"
-            elif id(p) in linear_weight_ids:
-                roles[name] = "hidden_matrix"
-            else:
-                raise ValueError(f"parameter_roles: cannot place {name} with shape {tuple(p.shape)}")
-        return roles
+            heads.append(self.outlier_head[-1])
+        return heads
+
+    def input_projections(self) -> list[nn.Linear]:
+        """The dense layers that read the model's raw numeric input: the encoder's projection of the
+        support rows and the decoder's projection of numeric tokens. Under the role rule they are
+        hidden matrices like any dense map; models trained before the rule kept them on AdamW, which
+        ``input_projections: adamw`` in the optimizer config reproduces."""
+        return [self.encoder.embedding, self.numeric_embedding]
 
     @classmethod
     def from_config(cls, config: dict[str, Any] | str) -> "FlashANSRModel":
