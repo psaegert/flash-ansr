@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from flash_ansr.data.error_bars import assemble_data, bars_from_user, truncate_x_err
+from flash_ansr.data.error_bars import assemble_data, bars_from_user, mark_absent, truncate_x_err
 from flash_ansr.preprocessing.prompt_serialization import complexity_form
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from flash_ansr.utils.weights import load_weights
@@ -41,7 +41,7 @@ from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
 from flash_ansr.preprocessing import (
     CapabilityUnavailable, PromptPrefix, apply_emission_flag, prepare_prompt_prefix)
-from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope,
+from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
                                TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY,
                                typed_literal_sites, thaw_typed_literals, typed_thaw_subsets)
@@ -496,6 +496,7 @@ def _respell_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] |
     if numpy_errors is not None:
         np.seterr(all=numpy_errors)
     X, y = _resolve_refinement_arrays(payload)
+    X, y, payload = _candidate_rows(payload, X, y)
     seed = payload.get('seed')
     numpy_rng_state = None
     if seed is not None:
@@ -595,12 +596,27 @@ def _thawed_variants(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarra
     return variants
 
 
+def _candidate_rows(payload: dict[str, Any], X: np.ndarray,
+                    y: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """With missing input values (NaN in X, a model that reads absent inputs as zeros), a candidate is fitted,
+    scored and priced on the rows where its own variables and y are present, and its FVU uses the variance of y on
+    those same rows. Complete data passes through unchanged."""
+    if not np.isnan(np.asarray(X)).any():
+        return X, y, payload
+    X, y = candidate_view(payload['expression'], X, y)
+    finite = np.asarray(y).reshape(-1)
+    finite = finite[np.isfinite(finite)]
+    variance = float(np.var(finite)) if finite.size > 1 else float('nan')
+    return X, y, {**payload, 'y_variance': variance}
+
+
 def _refine_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     simplipy_engine = payload.get('simplipy_engine') or _GLOBAL_SIMPLIPY_ENGINE
     if simplipy_engine is None:
         raise RuntimeError("Refinement worker does not have access to a SimpliPyEngine instance.")
 
     X, y = _resolve_refinement_arrays(payload)
+    X, y, payload = _candidate_rows(payload, X, y)
     result, warning = _fit_one_candidate(payload, simplipy_engine, X, y)
     if result is not None and payload.get('typed_frozen'):
         # Only a candidate that actually FROZE something has a thaw to run; the rest are already
@@ -1520,6 +1536,12 @@ class FlashANSR(BaseEstimator):
         """Number of variables the model was trained on."""
         return self.flash_ansr_model.encoder_max_n_variables - 1
 
+    @property
+    def absent_inputs(self) -> str:
+        """How the model reads an input it is not given: "zero" (it then takes NaN in X as a missing value) or
+        "nan_bits" (the encoding before that option; X must be finite)."""
+        return str(getattr(self.flash_ansr_model, "encoder_absent_inputs", "nan_bits"))
+
     # Read-only views of the config objects (the names the pipeline reads).
     @property
     def n_restarts(self) -> int:
@@ -2347,7 +2369,16 @@ class FlashANSR(BaseEstimator):
         # column is nan unsimplified but x0 simplified). Fail loudly at the boundary instead.
         _X_arr = X.to_numpy() if isinstance(X, pd.DataFrame) else (
             X.detach().cpu().numpy() if isinstance(X, torch.Tensor) else np.asarray(X))
-        if not np.all(np.isfinite(_X_arr)):
+        # A model that reads absent inputs as zeros (encoder_absent_inputs: zero) takes NaN in X as a MISSING value:
+        # the encoder sees it as absent, and each candidate is fitted on the rows where its own variables are
+        # present, so NaN never reaches an expression. inf is never an input.
+        missing_values_ok = self.absent_inputs == "zero"
+        if missing_values_ok and np.any(np.isinf(_X_arr)):
+            n_bad = int(np.sum(np.any(np.isinf(_X_arr), axis=-1)))
+            raise ValueError(
+                f"X contains infinite values in {n_bad} row(s). Variables range over the reals (contract R1); "
+                f"NaN marks a missing value, inf is never an input.")
+        if not missing_values_ok and not np.all(np.isfinite(_X_arr)):
             n_bad = int(np.sum(~np.all(np.isfinite(_X_arr), axis=-1)))
             raise ValueError(
                 f"X contains non-finite values in {n_bad} row(s). Variables range over the reals "
@@ -2410,7 +2441,8 @@ class FlashANSR(BaseEstimator):
             # enters the encoder and the refiner as inf -- exactly what the gate exists to
             # prevent). v25 reads binary64, so this only bites a caller who arrives wider than
             # that, but the check is what makes the boundary honest either way.
-            if not bool(torch.isfinite(X).all()):
+            cast_bad = torch.isinf(X).any() if missing_values_ok else ~torch.isfinite(X).all()
+            if bool(cast_bad):
                 raise ValueError(
                     f"X contains values that are not finite in {NUMERIC_DTYPE}, the dtype the model "
                     f"reads. Rescale the inputs before calling fit().")
@@ -2449,7 +2481,14 @@ class FlashANSR(BaseEstimator):
                 padded[:, :n_input_columns] = bars[:, :n_input_columns]
                 padded[:, -1] = bars[:, -1]
                 err_tensor = torch.as_tensor(padded, dtype=X.dtype, device=X.device)
-            data_tensor = assemble_data(X, y, err_tensor,
+            X_encoder, y_encoder, err_encoder = X, y, err_tensor
+            if missing_values_ok:
+                # As in training: every input the model is not given is NaN (the unused columns past the problem's
+                # own, a missing value's bars), and a row without y is not shown at all.
+                X_encoder, err_encoder = mark_absent(X, err_tensor, n_input_columns)
+                X_encoder, y_encoder = X_encoder[y_finite_mask], y[y_finite_mask]
+                err_encoder = None if err_encoder is None else err_encoder[y_finite_mask]
+            data_tensor = assemble_data(X_encoder, y_encoder, err_encoder,
                                         error_bars=bool(getattr(self.flash_ansr_model, "encoder_error_bars", False)))
 
             with self._inference_autocast():   # encoder + sampler in the inference precision (bf16 where native)

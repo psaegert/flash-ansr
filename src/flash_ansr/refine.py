@@ -5,6 +5,7 @@ constants against ``(X, y)`` data using SciPy least-squares / minimize backends,
 :class:`ConvergenceError` when no restart converges.
 """
 import importlib
+import re
 import math
 from collections.abc import Iterable, Sequence
 from typing import Literal, Callable, Any
@@ -26,6 +27,30 @@ from flash_ansr.utils.tensor_ops import pad_input_set
 class ConvergenceError(Exception):
     """Raised when constant refinement fails to converge for an expression (all restarts failed)."""
     pass
+
+
+_VARIABLE_TOKEN = re.compile(r"x(\d+)$")
+
+
+def used_columns(expression: Sequence[Any]) -> set[int]:
+    """The input columns (0-based) an expression in the ``x1, x2, ...`` naming reads."""
+    return {int(match.group(1)) - 1 for token in expression if (match := _VARIABLE_TOKEN.match(str(token)))}
+
+
+def candidate_view(expression: Sequence[Any], X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The rows a candidate can be fitted on when some input values are missing (NaN): those where y and every
+    variable the candidate reads are present. A NaN left in a column it does not read becomes 0.0, so it never
+    reaches an expression. Returns ``(X, y)`` unchanged when X has no NaN."""
+    X = np.asarray(X)
+    if not np.isnan(X).any():
+        return X, y
+    used = sorted(k for k in used_columns(expression) if k < X.shape[1])
+    rows = np.all(np.isfinite(np.asarray(y).reshape(len(X), -1)), axis=-1)
+    if used:
+        rows &= np.all(np.isfinite(X[:, used]), axis=-1)
+    X = X[rows].copy()
+    X[np.isnan(X)] = 0.0
+    return X, np.asarray(y)[rows]
 
 
 def fit_sort_key(fit: tuple) -> tuple[bool, float]:

@@ -37,6 +37,33 @@ padding: 'zero'
 
 `sampling:` keys: `n_support` (`prior` for generative recipes, or an integer), `n_validation`, `noise`, and `problems_per_expression`.
 
+### Absent inputs and missing values
+
+Every input number reaches the encoder as its IEEE-754 bits. A model built with `encoder_absent_inputs: zero`
+(model.yaml) reads a number it is *not* given as all of its bits at 0 and a known number as all of its bits at +-1,
+so "not given" has one spelling: an unused column, an absent error bar and a missing value alike. The default,
+`nan_bits`, is the encoding of the models trained before this option (unused columns as 0.0, absent bars through
+NaN's bit pattern).
+
+The dataset writes absent inputs to match, and the trainer refuses a model and data that disagree:
+
+```yaml
+# dataset_train.yaml
+padding: 'zero'
+absent_inputs: 'zero'       # every input the encoder is not given is NaN (default: nan_bits)
+missing_values:             # optional; needs absent_inputs: zero. Every key is required.
+  p_instance: 0.25          # probability that an instance has missing values
+  rate_min: 0.01            # its rate r is log-uniform on [rate_min, rate_max]
+  rate_max: 0.4             # each shown column loses each value with probability ~ U(0, 2 r)
+```
+
+Missing values are drawn completely at random over the columns the encoder is shown (the law's own and any
+distractors), a whole number at a time together with its error bars. y is never missing. The training noise on the
+pre-encodings (`pre_encoder_noise_scale`) leaves absent inputs at exactly zero.
+
+At inference, such a model takes NaN in `X` as a missing value: each candidate is fitted and scored on the rows where
+y and the variables it reads are present (see `flash_ansr.refine.candidate_view`).
+
 The `catalog_*.yaml` itself is a generative recipe; its `type: lample_charton` recipe carries the operator weights, the expression-length distribution, and the literal/support priors. This `catalog_train.yaml` *is* the training recipe (there is no shortcut "name" for it; it ships in the bundle).
 
 ## Minimal runnable example

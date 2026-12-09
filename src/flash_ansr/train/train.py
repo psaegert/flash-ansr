@@ -445,6 +445,14 @@ class Trainer:
         self.batch_size = batch_size
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset
+        # The data must write absent inputs the way the model reads them: NaN for an encoder_absent_inputs: zero
+        # model, 0.0 columns and NaN-pattern bars for the old encoding.
+        model_absent = getattr(model, "encoder_absent_inputs", "nan_bits")
+        for name, dataset in (("train", train_dataset), ("val", val_dataset)):
+            data_absent = getattr(dataset, "absent_inputs", "nan_bits")
+            if data_absent != model_absent:
+                raise ValueError(f"the {name} dataset writes absent inputs as absent_inputs={data_absent!r}, but the "
+                                 f"model reads them as encoder_absent_inputs={model_absent!r}; set both alike")
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.config = config or {}
         self.num_workers = num_workers

@@ -36,6 +36,7 @@ from flash_ansr.data.serialization import (
 from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
+from flash_ansr.data.missing_values import ABSENT_INPUTS, MISSING_COUNTER_KEYS, validate_missing_values
 from flash_ansr.data.noise_block import NOISE_TOKENS
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
@@ -156,6 +157,8 @@ class FlashANSRDataset:
         distractor_block: "dict[str, Any] | None" = None,
         error_bars: bool = False,
         noise_block: "dict[str, Any] | None" = None,
+        absent_inputs: str = "nan_bits",
+        missing_values: "dict[str, Any] | None" = None,
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
@@ -334,6 +337,16 @@ class FlashANSRDataset:
                 raise ValueError(f"noise_block needs these tokens in the tokenizer: {missing}")
         if self.distractor_block is not None and padding != "zero":
             raise ValueError("distractor_block requires padding='zero': with any other padding no column is zeroed.")
+        # Absent inputs (flash_ansr.data.missing_values): "zero" writes every input the encoder does not know -- an
+        # unused column, an absent bar, a missing value -- as NaN, for a model built with encoder_absent_inputs: zero.
+        if absent_inputs not in ABSENT_INPUTS:
+            raise ValueError(f"absent_inputs must be one of {ABSENT_INPUTS}, got {absent_inputs!r}")
+        if absent_inputs == "zero" and padding != "zero":
+            raise ValueError("absent_inputs='zero' requires padding='zero': only then is an unused column absent.")
+        self.absent_inputs = absent_inputs
+        self.missing_values = validate_missing_values(missing_values)
+        if self.missing_values is not None and absent_inputs != "zero":
+            raise ValueError("missing_values requires absent_inputs='zero': a missing value is shown as absent.")
         if (self.complexity_block is not None or self.predict_y_block is not None
                 or self.mask_block is not None or self.residual_block is not None):
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
@@ -369,6 +382,8 @@ class FlashANSRDataset:
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
             noise_block=self.noise_block,
+            absent_inputs=self.absent_inputs,
+            missing_values=self.missing_values,
         )
         self._preprocessor_prompt_config = (
             copy.deepcopy(preprocessor.prompt_config) if preprocessor is not None else None
@@ -504,6 +519,8 @@ class FlashANSRDataset:
             distractor_block=config_.get("distractor_block"),
             error_bars=bool(config_.get("error_bars", False)),
             noise_block=config_.get("noise_block"),
+            absent_inputs=config_.get("absent_inputs", "nan_bits"),
+            missing_values=config_.get("missing_values"),
         )
 
     def save(
@@ -925,7 +942,8 @@ class FlashANSRDataset:
                 # over the run, logged by the trainer.
                 for counter_key in ("n_skipped_task_blocks",
                                     "n_dropped_nonfinite", "n_dropped_truncation",
-                                    *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS):
+                                    *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
+                                    *MISSING_COUNTER_KEYS):
                     value = metadata_and_constants.get(counter_key)
                     if value is not None:
                         self.stream_counters[counter_key] = (

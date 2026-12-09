@@ -65,6 +65,20 @@ def assemble_data(x: torch.Tensor, y: torch.Tensor, err: torch.Tensor | None = N
     return torch.cat([data, err[..., 0], err[..., 1]], dim=-1)
 
 
+def mark_absent(x: torch.Tensor, err: torch.Tensor | None, n_columns: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The encoder's view for a model that reads absent inputs as zeros: every input column past the problem's own
+    ``n_columns`` is NaN, and so are a missing value's error bars. ``x`` (n, d), ``err`` (n, d + 1, 2) or None.
+    Copies; a NaN already in ``x`` (a missing value) stays."""
+    x = x.clone()
+    x[:, n_columns:] = float("nan")
+    if err is None:
+        return x, None
+    err = err.clone()
+    missing = torch.isnan(x)
+    err[:, : x.shape[1]][missing] = float("nan")
+    return x, err
+
+
 def _per_point(value: Any, n: int, d: int, name: str) -> np.ndarray:
     """A scalar, a per-column (d,) vector or a per-point (n, d) array -> (n, d)."""
     a = np.asarray(value, dtype=np.float64)

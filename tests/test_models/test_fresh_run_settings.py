@@ -27,6 +27,8 @@ PLAIN_DEFAULTS = {
     "decoder_attn_qk_norm", "encoder_attn_gate", "encoder_attn_qk_norm",
     # error bars on x and y (owner 2026-12-05): a feature of the data, not a fix
     "encoder_error_bars",
+    # how the encoder reads an input it is not given: a choice of encoding, not an enforced fix
+    "encoder_absent_inputs",
 }
 T8_1_SIZES = ("3M", "20M", "120M")
 

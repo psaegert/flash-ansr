@@ -63,19 +63,25 @@ def float64_to_ieee754_bits(x: torch.Tensor) -> torch.Tensor:
 class IEEE754PreEncoder(nn.Module):
     """Expand each of ``input_size`` features into its ``bits`` IEEE-754 bits, mapped to ``{-1, +1}``.
 
+    With ``absent_as_zero``, a NaN feature means "not known" (an unused column, an absent error bar, a missing
+    value) and becomes ``bits`` zeros: the whole number is absent, never part of it, and its weights in the next
+    layer neither contribute nor receive a gradient. Without it, NaN keeps its IEEE-754 bit pattern (the encoding
+    every model before this option was trained with).
+
     One class for all three widths (owner ruling 2026-08-27): they differed only in a bit count,
     and three near-identical copies is how a migration ends up half-applied. ``encoding_size``
     and therefore ``output_size`` follow ``bits``, so the encoder's input dimension tracks the
     numeric format automatically -- there is no literal to keep in sync.
     """
 
-    def __init__(self, input_size: int, bits: int = 32) -> None:
+    def __init__(self, input_size: int, bits: int = 32, absent_as_zero: bool = False) -> None:
         super().__init__()
         if bits not in _FORMATS:
             raise ValueError(f"Unsupported IEEE-754 width {bits}; expected one of {sorted(_FORMATS)}.")
         self.input_size = input_size
         self.bits = bits
         self.encoding_size = bits
+        self.absent_as_zero = bool(absent_as_zero)
 
     @property
     def output_size(self) -> int:
@@ -83,8 +89,12 @@ class IEEE754PreEncoder(nn.Module):
         return self.encoding_size * self.input_size
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Expand ``x`` into its IEEE-754 bits, mapped from ``{0, 1}`` to ``{-1, +1}``."""
-        return (float_to_ieee754_bits(x, self.bits) - 0.5) * 2
+        """Expand ``x`` into its IEEE-754 bits, mapped from ``{0, 1}`` to ``{-1, +1}`` (NaN to zeros with
+        ``absent_as_zero``)."""
+        encoded = (float_to_ieee754_bits(x, self.bits) - 0.5) * 2
+        if self.absent_as_zero:
+            encoded = encoded.masked_fill(torch.isnan(x).unsqueeze(-1), 0)
+        return encoded
 
 
 class IEEE75416PreEncoder(IEEE754PreEncoder):

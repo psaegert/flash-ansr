@@ -72,6 +72,10 @@ _DEPLOYED_STATIC_ENABLED = True
 # transient of ~18.6 free) with margin and trips on a gross over-budget chunk.
 _VRAM_GUARD_FRACTION = 0.9
 
+#: How the encoder reads an absent input (see ``FlashANSRModel.__init__``): "nan_bits" (the encoding of every model
+#: before the option) or "zero".
+ENCODER_ABSENT_INPUTS = ("nan_bits", "zero")
+
 # Fixes that shipped behind a legacy default, so that checkpoints trained before them load and run
 # bit-identically: the model-config key and the value a model trained FROM NOW ON must carry. Loading
 # (from_config, load) keeps the legacy default; a fresh training run refuses a model that does not carry
@@ -167,6 +171,7 @@ class FlashANSRModel(nn.Module):
         encoder_mask_query_norms: bool = False,
         sanitize_input_num: bool = False,
         encoder_error_bars: bool = False,
+        encoder_absent_inputs: str = "nan_bits",
 
         decoder_data_mode: str = "cross_attention",
         decoder_data_norm: str = "rms",
@@ -202,8 +207,17 @@ class FlashANSRModel(nn.Module):
         # three columns per coordinate, NaN where no bar is given. Off by default: older checkpoints load unchanged.
         self.encoder_error_bars = bool(encoder_error_bars)
         self.encoder_data_columns = encoder_max_n_variables * (3 if self.encoder_error_bars else 1)
+
+        # Absent inputs (an unused column, an absent error bar, a missing value). "zero": every input number is
+        # ±1 bits when its value is known and all zeros when it is not, NaN being the one spelling of "not known"
+        # upstream. "nan_bits": unused columns arrive as 0.0 and absent bars as NaN, both read through their bit
+        # patterns -- the encoding of every model before the option, and the default, so they load unchanged.
+        if encoder_absent_inputs not in ENCODER_ABSENT_INPUTS:
+            raise ValueError(f"encoder_absent_inputs must be one of {ENCODER_ABSENT_INPUTS}, got {encoder_absent_inputs!r}")
+        self.encoder_absent_inputs = encoder_absent_inputs
         self.pre_encoder = IEEE754PreEncoder(
-            input_size=self.encoder_data_columns, bits=pre_encoder_bits)
+            input_size=self.encoder_data_columns, bits=pre_encoder_bits,
+            absent_as_zero=encoder_absent_inputs == "zero")
 
         self.pre_encoder_numeric_tokens = IEEE754PreEncoder(input_size=1, bits=pre_encoder_bits)
         self.pre_encoder_noise_scale = pre_encoder_noise_scale
@@ -558,6 +572,7 @@ class FlashANSRModel(nn.Module):
             encoder_mask_query_norms=config_.get("encoder_mask_query_norms", False),
             sanitize_input_num=config_.get("sanitize_input_num", False),
             encoder_error_bars=config_.get("encoder_error_bars", False),
+            encoder_absent_inputs=config_.get("encoder_absent_inputs", "nan_bits"),
 
             decoder_data_mode=data_mode,
             decoder_data_norm=config_.get("decoder_data_norm", "rms"),
@@ -595,9 +610,12 @@ class FlashANSRModel(nn.Module):
                 f"pre_encoder.encoding_size={self.pre_encoder.encoding_size}). A dtype/width "
                 f"mismatch upstream reshapes rather than converts; refusing to encode.")
 
-        # If in training, add a small amount of noise to the pre-encodings for regularization
+        # If in training, add a small amount of noise to the pre-encodings for regularization. Absent inputs stay
+        # exactly zero, as inference sees them.
         if self.training:
             noise = torch.randn_like(data_pre_encodings) * self.pre_encoder_noise_scale
+            if self.pre_encoder.absent_as_zero:
+                noise = noise * (data_pre_encodings != 0)
             data_pre_encodings = data_pre_encodings + noise
 
         # Encoder forward pass; with the outlier head enabled, the per-point (pre-pooling)

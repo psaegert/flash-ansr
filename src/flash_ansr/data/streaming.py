@@ -53,6 +53,7 @@ from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, fittable_slots, mask_literals_positional)
 from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
 from flash_ansr.data.error_bars import problem_bars, rescale_bars
+from flash_ansr.data.missing_values import draw_missing, encoder_view
 from flash_ansr.data.noise_block import NOISE_END_TOKEN, NOISE_START_TOKEN, noise_items
 from flash_ansr.data.distractors import ObservedColumns, draw_distractors, scale_distractors
 from flash_ansr.data.units import UNITS_STATUSES, apply_units
@@ -114,6 +115,8 @@ class WorkerConfig:
     distractor_block: dict[str, Any] | None = None
     error_bars: bool = False
     noise_block: dict[str, Any] | None = None
+    absent_inputs: str = "nan_bits"
+    missing_values: dict[str, float] | None = None
 
 
 #: Workers are SPAWNed, not forked. A trainer has CUDA initialised in the parent by the
@@ -143,6 +146,8 @@ class SharedMemoryWorkerPool:
         distractor_block: dict[str, Any] | None = None,
         error_bars: bool = False,
         noise_block: dict[str, Any] | None = None,
+        absent_inputs: str = "nan_bits",
+        missing_values: dict[str, float] | None = None,
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
@@ -157,6 +162,10 @@ class SharedMemoryWorkerPool:
         # Error bars (owner 2026-12-05): per point, the lower and upper bar of every input column and of y, NaN where a
         # coordinate carries none (flash_ansr.data.error_bars). Emitted only when on: the buffer doubles the data's.
         self.error_bars = bool(error_bars)
+        # Absent inputs and the missing-value prior (flash_ansr.data.missing_values): applied to the encoder's copy
+        # of the inputs only, when the buffer is written; every target is computed from the complete data.
+        self.absent_inputs = absent_inputs
+        self.missing_values = missing_values
         # The noise block (owner 2026-12-05; flash_ansr.data.noise_block): prompted or hypothesized like complexity.
         self.noise_block = noise_block
 
@@ -313,6 +322,8 @@ class SharedMemoryWorkerPool:
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
             noise_block=self.noise_block,
+            absent_inputs=self.absent_inputs,
+            missing_values=self.missing_values,
         )
 
         self._workers = []
@@ -479,6 +490,9 @@ def _producer_worker(
     # Distractors (owner rulings 2026-11-13; flash_ansr.data.distractors): some unused columns keep their drawn
     # values instead of being zeroed; on a unit-changed instance each borrows a used variable's power of two.
     distractor_cfg = worker_config.distractor_block if worker_config.padding == "zero" else None
+    # Absent inputs and missing values (flash_ansr.data.missing_values): only the encoder's copy changes.
+    absent_as_nan = worker_config.absent_inputs == "zero"
+    missing_cfg = worker_config.missing_values if absent_as_nan else None
     variable_set = set(variables)
     held_out_fn: Callable[[list[str]], bool] | None = None
     if units_cfg is not None and hasattr(catalog, "is_held_out"):
@@ -558,6 +572,7 @@ def _producer_worker(
             units_redraws = 0
             distractor_counts = {"n_distractor_instances": 0, "n_distractor_columns": 0,
                                  "n_distractor_scale_fallbacks": 0}
+            missing_counts = {"n_missing_instances": 0, "n_missing_values": 0}
 
             i = 0
             while i < batch_size:
@@ -676,6 +691,18 @@ def _producer_worker(
                     for k, name in enumerate(variables):
                         if name not in visible:
                             bars[:, k] = np.nan
+
+                # The columns the encoder sees (the law's own and its distractors) and, with the missing-value
+                # prior, which of their values it does not see. Drawn here, on the complete rows; rows the task
+                # blocks remove below are removed from the mask too.
+                visible_columns: list[int] = []
+                missing: np.ndarray | None = None
+                if absent_as_nan:
+                    shown = {token for token in skeleton if token in variable_set} | set(kept)
+                    visible_columns = [k for k, name in enumerate(variables[:x_support.shape[1]]) if name in shown]
+                    if missing_cfg is not None:
+                        missing = draw_missing(x_support.shape[0], x_support.shape[1], visible_columns, worker_rng,
+                                               missing_cfg)
 
                 # Drawn BEFORE the task blocks: an unconditioned (condition-dropout) instance
                 # still gets a predict_y block, but pinned to the SUFFIX so the expression is in
@@ -964,6 +991,8 @@ def _producer_worker(
                                 x_noisy = np.delete(x_noisy, j, axis=0)
                             if bars is not None:
                                 bars = np.delete(bars, j, axis=0)
+                            if missing is not None:
+                                missing = np.delete(missing, j, axis=0)
                             block_tokens = [PREDICT_Y_START_TOKEN, POINT_START_TOKEN]
                             block_numeric = [float("nan"), float("nan")]
                             block_masked = [True, True]
@@ -1058,8 +1087,11 @@ def _producer_worker(
                             and x_support.shape[0] >= int(residual_cfg["min_n_support"])
                             and worker_rng.random() < float(residual_cfg["p_present"])):
                         n_dims = x_support.shape[1]
-                        if 4 + n_dims + IEEE754_SPAN_LENGTH <= budget:
-                            j = int(worker_rng.integers(x_support.shape[0]))
+                        # The point is shown in full, so it is one whose inputs the encoder sees in full too.
+                        complete_rows = (np.arange(x_support.shape[0]) if missing is None
+                                         else np.flatnonzero(~missing.any(axis=1)))
+                        if 4 + n_dims + IEEE754_SPAN_LENGTH <= budget and len(complete_rows):
+                            j = int(complete_rows[worker_rng.integers(len(complete_rows))])
                             # the point as the model SEES it (observed inputs under errors in x)
                             point = (x_support if x_noisy is None else x_noisy)[j].astype(NUMERIC_DTYPE_NP)
                             # Differenced in the ENCODER's dtype, so the target is exactly
@@ -1229,6 +1261,14 @@ def _producer_worker(
                     metadata["input_num"] = input_num
 
                 x_encoder = x_support if x_noisy is None else x_noisy
+                if absent_as_nan:
+                    # Every input the encoder does not know is NaN: unused columns (also past the catalog's
+                    # variables), absent bars, missing values with their bars.
+                    x_encoder, bars = encoder_view(x_encoder, bars, visible_columns, missing)
+                    x_tensors_batch[i, : x_encoder.shape[0], :] = np.nan
+                    if missing is not None:
+                        missing_counts["n_missing_instances"] += 1
+                        missing_counts["n_missing_values"] += int(missing.sum())
                 x_tensors_batch[i, : x_encoder.shape[0], : x_encoder.shape[1]] = x_encoder
                 x_tensors_batch[i, x_encoder.shape[0]:, :] = 0
                 if err_tensors_batch is not None:
@@ -1283,6 +1323,8 @@ def _producer_worker(
                 payload["n_units_redraws"] = units_redraws
             if distractor_cfg is not None:
                 payload.update(distractor_counts)
+            if missing_cfg is not None:
+                payload.update(missing_counts)
             if tagged_targets:
                 # Instances whose tagged canonicalization folded a degenerate sub-expression
                 # to a non-finite spelling while filling THIS batch (tagged targets only).

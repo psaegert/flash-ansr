@@ -102,6 +102,13 @@ again = FitResult.load("result.pkl", engine=model.simplipy_engine)
 
 A `Candidate` carries `expression` (the candidate as the model stated it, refined sites as `<constant>`), `slots` (the positions the refiner fitted), `expression_prefix`, `expression_infix`, `skeleton_prefix`, `constants` (refined), `constants_emitted` (as predicted by the model), `score`, `log_prob`, `fvu`, `n_nodes`, `mu` (simplipy complexity of the skeleton), `mdl` (description length of the refined expression, in milli-bits), `constant_count`, `pruned_variant`, `pareto_rank`, `rank`, and the provenance of a constant-ladder or typed-span variant (`spelling`, `typed_frozen`, `typed_thaw`). The `FIT_OK` / `FIT_FAILED` / `INVALID` codes live in `flash_ansr.inference`.
 
+## Missing values
+
+A model built with `encoder_absent_inputs: zero` accepts NaN in `X` as a missing value. The encoder is shown the
+value as absent; each candidate's constants are fitted, and its FVU taken, on the rows where y and the variables it
+reads are present; `predict` returns NaN for a row that misses a variable the expression reads. Rows without y are
+dropped. For any other model, `X` must be finite.
+
 ## The generation alone
 `model.generate(X, y, draws=..., seed=...)` runs only the first phase and returns a `Generation`: the raw draws as token ids with their log-likelihoods, the encoder memory and the prompt they continued. It writes nothing to the estimator.
 
