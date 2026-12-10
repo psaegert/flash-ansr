@@ -31,6 +31,9 @@ pre_encoder_bits: 64
 # refuses a fresh run without them). T8 left the first two at their legacy defaults.
 encoder_mask_query_norms: true
 sanitize_input_num: true
+# An input the encoder is not given (an unused column) reaches it as all-zero bits. The data configs write it as
+# NaN (absent_inputs: zero); they carry no missing_values prior, so this model takes no NaN in X at fit().
+encoder_absent_inputs: zero
 
 encoder_max_n_variables: 18
 encoder_dim: 640

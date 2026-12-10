@@ -94,6 +94,9 @@ FRESH_RUN_SETTINGS: dict[str, Any] = {
     "head_fp32": True,
     # Binary64 support rows: 32 bits overflow or flush a fraction of the training support to zero.
     "pre_encoder_bits": 64,
+    # An input the encoder is not given (an unused column, an absent error bar, a missing value) reaches it as
+    # all-zero bits, the one spelling of "not known", instead of the bit pattern of 0.0 or of NaN.
+    "encoder_absent_inputs": "zero",
 }
 
 # Per-row pad the spill-guard uses, DELIBERATELY LARGER than suggest_batch_size_dims's cap overhead (1.6)
@@ -172,6 +175,7 @@ class FlashANSRModel(nn.Module):
         sanitize_input_num: bool = False,
         encoder_error_bars: bool = False,
         encoder_absent_inputs: str = "nan_bits",
+        trained_with_missing_values: bool = False,
 
         decoder_data_mode: str = "cross_attention",
         decoder_data_norm: str = "rms",
@@ -215,6 +219,13 @@ class FlashANSRModel(nn.Module):
         if encoder_absent_inputs not in ENCODER_ABSENT_INPUTS:
             raise ValueError(f"encoder_absent_inputs must be one of {ENCODER_ABSENT_INPUTS}, got {encoder_absent_inputs!r}")
         self.encoder_absent_inputs = encoder_absent_inputs
+        # A record of the training data, not a setting: whether the encoder was trained on instances with missing
+        # values (the dataset's missing_values prior). The trainer writes it into each checkpoint's model.yaml
+        # (record_trained_with_missing_values); fit() takes NaN in X only from a model that has it.
+        if trained_with_missing_values and encoder_absent_inputs != "zero":
+            raise ValueError("trained_with_missing_values needs encoder_absent_inputs: zero, the only encoding that "
+                             "shows a missing value to the encoder")
+        self.trained_with_missing_values = bool(trained_with_missing_values)
         self.pre_encoder = IEEE754PreEncoder(
             input_size=self.encoder_data_columns, bits=pre_encoder_bits,
             absent_as_zero=encoder_absent_inputs == "zero")
@@ -432,6 +443,7 @@ class FlashANSRModel(nn.Module):
             "sanitize_input_num": bool(self.sanitize_input_num),
             "head_fp32": bool(self.head_fp32),
             "pre_encoder_bits": int(self.pre_encoder.bits),
+            "encoder_absent_inputs": "zero" if self.pre_encoder.absent_as_zero else "nan_bits",
         }
 
     def fresh_run_deviations(self) -> dict[str, tuple[Any, Any]]:
@@ -573,6 +585,7 @@ class FlashANSRModel(nn.Module):
             sanitize_input_num=config_.get("sanitize_input_num", False),
             encoder_error_bars=config_.get("encoder_error_bars", False),
             encoder_absent_inputs=config_.get("encoder_absent_inputs", "nan_bits"),
+            trained_with_missing_values=config_.get("trained_with_missing_values", False),
 
             decoder_data_mode=data_mode,
             decoder_data_norm=config_.get("decoder_data_norm", "rms"),

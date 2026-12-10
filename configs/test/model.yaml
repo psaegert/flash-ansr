@@ -13,6 +13,7 @@ pre_encoder_bits: 64
 encoder_mask_query_norms: true
 sanitize_input_num: true
 head_fp32: true
+encoder_absent_inputs: zero
 
 encoder_max_n_variables: 11
 encoder_dim: 128

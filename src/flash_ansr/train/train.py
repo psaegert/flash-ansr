@@ -23,6 +23,7 @@ from flash_ansr.model import FlashANSRModel
 from flash_ansr.data import FlashANSRDataset
 from flash_ansr.data.collate import mask_float_targets
 from flash_ansr.data.error_bars import assemble_data
+from flash_ansr.data.missing_values import record_trained_with_missing_values, shows_missing_values
 from flash_ansr.utils.config_io import load_config, save_config, unfold_config
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.train.optimizers import build_optimizer
@@ -1428,6 +1429,11 @@ class Trainer:
             reference='relative',
             recursive=True,
             resolve_paths=True)
+        # The model.yaml written beside the weights records whether this run's training data showed the encoder
+        # missing values; fit() takes NaN in X only from a model that was (flash_ansr.data.missing_values).
+        if os.path.isfile(os.path.join(save_directory, "model.yaml")):
+            record_trained_with_missing_values(
+                save_directory, shows_missing_values(getattr(self.train_dataset, "missing_values", None)))
         # Written last: a job killed mid-save (wall time, a full quota) leaves a directory without it, and a chained
         # job resumes from the newest directory that has it, never from a half-written one.
         with open(os.path.join(save_directory, CHECKPOINT_COMPLETE_MARKER), "w") as handle:

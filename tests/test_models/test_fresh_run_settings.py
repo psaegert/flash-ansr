@@ -27,10 +27,13 @@ PLAIN_DEFAULTS = {
     "decoder_attn_qk_norm", "encoder_attn_gate", "encoder_attn_qk_norm",
     # error bars on x and y (owner 2026-12-05): a feature of the data, not a fix
     "encoder_error_bars",
-    # how the encoder reads an input it is not given: a choice of encoding, not an enforced fix
-    "encoder_absent_inputs",
+    # a record of the training data written by the trainer, not a setting
+    "trained_with_missing_values",
 }
 T8_1_SIZES = ("3M", "20M", "120M")
+# The fixes T8.1 was defined to carry. A fix registered later is checked on the newest new-run config below.
+T8_1_FIXES = ("encoder_mask_query_norms", "sanitize_input_num", "head_fp32", "pre_encoder_bits")
+NEW_RUN_CONFIGS = ("v25.0-T8.3-120M",)
 
 
 def _defaulted_keys() -> set[str]:
@@ -78,7 +81,8 @@ def _padding_change(model: FlashANSRModel, n: int = 16, rows: int = 1024) -> flo
 
 def test_t8_is_refused_and_depends_on_padding():
     model = _model("v25.0-T8-3M")
-    assert set(model.fresh_run_deviations()) == {"encoder_mask_query_norms", "sanitize_input_num"}
+    assert set(model.fresh_run_deviations()) == {"encoder_mask_query_norms", "sanitize_input_num",
+                                                 "encoder_absent_inputs"}
     assert _padding_change(model) > 1e-2
 
 
@@ -86,16 +90,26 @@ def test_t8_is_refused_and_depends_on_padding():
 def test_t8_1_configs_state_every_fix(size):
     config = yaml.safe_load(open(get_path("configs", f"v25.0-T8.1-{size}", "model.yaml")))
     # Stated in the file, not inherited from a default that happens to agree today.
-    assert {key: config.get(key) for key in FRESH_RUN_SETTINGS} == FRESH_RUN_SETTINGS
+    assert {key: config.get(key) for key in T8_1_FIXES} == {key: FRESH_RUN_SETTINGS[key] for key in T8_1_FIXES}
 
 
 def test_t8_1_carries_every_fix_and_ignores_padding():
     model = _model("v25.0-T8.1-3M")
-    assert model.fresh_run_deviations() == {}
+    assert not set(model.fresh_run_deviations()) & set(T8_1_FIXES)
     assert _padding_change(model) < 1e-6
 
 
-def _trainer(tmp_path, pop=(), legacy=None):
+@pytest.mark.parametrize("config_dir", NEW_RUN_CONFIGS)
+def test_new_run_configs_state_every_fix(config_dir):
+    config = yaml.safe_load(open(get_path("configs", config_dir, "model.yaml")))
+    assert {key: config.get(key) for key in FRESH_RUN_SETTINGS} == FRESH_RUN_SETTINGS
+    for split in ("train", "val"):
+        data = yaml.safe_load(open(get_path("configs", config_dir, f"dataset_{split}.yaml")))
+        assert data.get("absent_inputs") == config["encoder_absent_inputs"], "the data writes what the model reads"
+        assert data.get("missing_values") is None, "the missing-value prior stays off in new-run configs"
+
+
+def _trainer(tmp_path, pop=(), legacy=None, data=None):
     import shutil
     from flash_ansr.train import Trainer
 
@@ -106,6 +120,12 @@ def _trainer(tmp_path, pop=(), legacy=None):
     for key in pop:
         model_cfg.pop(key)
     model_yaml.write_text(yaml.safe_dump(model_cfg))
+    for split in ("train", "val"):
+        if data is not None:
+            data_yaml = cfg_dir / f"dataset_{split}.yaml"
+            data_cfg = yaml.safe_load(data_yaml.read_text())
+            data_cfg.update(data)
+            data_yaml.write_text(yaml.safe_dump(data_cfg))
     if legacy is not None:
         train_yaml = cfg_dir / "train.yaml"
         train_cfg = yaml.safe_load(train_yaml.read_text())
@@ -136,6 +156,16 @@ def test_a_legacy_setting_needs_a_reason(tmp_path):
 
 def test_the_fixed_test_config_passes_the_check(tmp_path):
     _trainer(tmp_path)._check_fresh_run_settings()
+
+
+def test_a_fresh_run_reads_absent_inputs_as_zeros(tmp_path):
+    # The old encoding (unused columns as 0.0, absent bars as NaN bit patterns) is refused for a new model ...
+    old = {"absent_inputs": "nan_bits"}
+    with pytest.raises(ValueError, match="encoder_absent_inputs: 'zero'"):
+        _trainer(tmp_path, pop=("encoder_absent_inputs",), data=old)._check_fresh_run_settings()
+    # ... unless a run reproduces it on purpose, with the reason.
+    _trainer(tmp_path / "b", pop=("encoder_absent_inputs",), data=old,
+             legacy={"encoder_absent_inputs": "control arm with the old encoding"})._check_fresh_run_settings()
 
 
 def test_a_resumed_run_keeps_the_settings_it_started_with(tmp_path):

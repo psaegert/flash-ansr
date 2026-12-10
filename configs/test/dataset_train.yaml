@@ -6,6 +6,8 @@ source:
     noise: 0.0
 tokenizer: './tokenizer.yaml'
 padding: 'zero'
+# Every input the encoder is not given is NaN (the model reads it as all-zero bits: encoder_absent_inputs: zero).
+absent_inputs: 'zero'
 preprocessor:
   prompt:
     prompt_feature:

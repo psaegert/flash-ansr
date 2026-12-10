@@ -61,9 +61,11 @@ def _batches(tokenizer, steps=2, batch_size=8, **kw):  # type: ignore[no-untyped
             yield dataset.collate(batch, device=torch.device("cpu")), dict(dataset.stream_counters)
 
 
-def _model(absent: str) -> FlashANSRModel:
+def _model(absent: str, missing_values: bool = False) -> FlashANSRModel:
+    """The suite's test model with the given encoding; ``missing_values`` marks it trained with missing values."""
     config = load_config(get_path("configs", "test", "model.yaml"))
     config["encoder_absent_inputs"] = absent
+    config["trained_with_missing_values"] = missing_values
     torch.manual_seed(0)
     return FlashANSRModel.from_config(config)
 
@@ -85,8 +87,10 @@ def test_the_old_encoding_is_unchanged():
     assert bool((old.abs() == 1).all())
     model = _model("nan_bits")
     assert model.encoder_absent_inputs == "nan_bits" and not model.pre_encoder.absent_as_zero
-    default = FlashANSRModel.from_config(load_config(get_path("configs", "test", "model.yaml")))
-    assert default.encoder_absent_inputs == "nan_bits", "a config without the key builds the old encoding"
+    config = load_config(get_path("configs", "test", "model.yaml"))
+    config.pop("encoder_absent_inputs")
+    assert FlashANSRModel.from_config(config).encoder_absent_inputs == "nan_bits", \
+        "a config without the key (every checkpoint before it) builds the old encoding"
     with pytest.raises(ValueError, match="encoder_absent_inputs"):
         _model("zeros")
 
@@ -204,10 +208,11 @@ def test_missing_values_reach_the_encoder_as_whole_absent_numbers(tokenizer):
 
 # --- inference ----------------------------------------------------------------------------------------------------
 
-def _estimator(absent: str) -> FlashANSR:
+def _estimator(absent: str, missing_values: bool = False) -> FlashANSR:
     from simplipy import SimpliPyEngine
     tokenizer = Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
-    return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True), flash_ansr_model=_model(absent).eval(),
+    return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True),
+                     flash_ansr_model=_model(absent, missing_values).eval(),
                      tokenizer=tokenizer, generation_config=SoftmaxSamplingConfig(draws=4, emission='constants'),
                      refine={'n_restarts': 1}, compute={'workers': 0}, model_directory=None)
 
@@ -225,7 +230,7 @@ def _spy_encoder_input(nsr: FlashANSR) -> list[torch.Tensor]:
 
 
 def test_fit_shows_the_encoder_what_training_shows_it():
-    nsr = _estimator("zero")
+    nsr = _estimator("zero", missing_values=True)
     seen = _spy_encoder_input(nsr)
     rng = np.random.default_rng(0)
     X = rng.uniform(1, 5, size=(20, 2))
@@ -252,16 +257,46 @@ def _same(got: torch.Tensor, expected: torch.Tensor) -> None:
     assert torch.equal(got[~torch.isnan(got)], expected[~torch.isnan(expected)]), "and the rest is equal"
 
 
-def test_fit_refuses_inf_always_and_nan_for_the_old_encoding():
+def _with(value: float):  # type: ignore[no-untyped-def]
     X = np.random.default_rng(0).uniform(1, 5, size=(12, 2))
     y = X[:, 0] + X[:, 1]
-    with_nan, with_inf = X.copy(), X.copy()
-    with_nan[2, 0] = np.nan
-    with_inf[2, 0] = np.inf
-    with pytest.raises(ValueError, match="non-finite"):
-        _estimator("nan_bits").generate(with_nan, y)
-    with pytest.raises(ValueError, match="infinite"):
-        _estimator("zero").generate(with_inf, y)
+    X[2, 0] = value
+    return X, y
+
+
+@pytest.mark.parametrize("absent, missing_values", [("nan_bits", False), ("zero", False), ("zero", True)])
+def test_fit_refuses_inf_from_every_model(absent, missing_values):
+    with pytest.raises(ValueError, match="infinite values in 1 row"):
+        _estimator(absent, missing_values).generate(*_with(np.inf))
+
+
+@pytest.mark.parametrize("absent", ["nan_bits", "zero"])
+def test_fit_refuses_nan_from_a_model_not_trained_with_missing_values(absent):
+    # The old encoding (A) and the zero encoding trained on complete data only (B): neither encoder has been shown a
+    # missing value. The message names the cause and both remedies.
+    nsr = _estimator(absent)
+    with pytest.raises(ValueError, match="not trained with missing values") as error:
+        nsr.generate(*_with(np.nan))
+    assert "Drop the incomplete rows or impute the missing values" in str(error.value)
+    assert not nsr.accepts_missing_values
+
+
+def test_fit_takes_nan_from_a_model_trained_with_missing_values():
+    nsr = _estimator("zero", missing_values=True)
+    assert nsr.accepts_missing_values
+    nsr.generate(*_with(np.nan))
+
+
+def test_a_zero_model_without_missing_values_still_shows_unused_columns_as_absent():
+    # The refusal is about NaN in X; on complete data a zero-encoding model reads the columns past the problem's own
+    # as absent (all-zero bits), as in its training, whether or not it was trained with missing values.
+    for missing_values in (False, True):
+        nsr = _estimator("zero", missing_values)
+        seen = _spy_encoder_input(nsr)
+        X, y = _with(3.0)
+        nsr.generate(X, y)
+        x_seen = seen[0].reshape(len(y), -1)[:, :nsr.n_variables + 1]
+        assert torch.isfinite(x_seen[:, :2]).all() and torch.isnan(x_seen[:, 2:-1]).all()
 
 
 def test_a_candidate_is_fitted_on_the_rows_its_own_variables_have():
@@ -288,7 +323,7 @@ def test_a_candidate_is_fitted_on_the_rows_its_own_variables_have():
 def _oracle(law: list[str]) -> FlashANSR:
     from simplipy import SimpliPyEngine
     from flash_ansr import OracleConfig
-    return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True), flash_ansr_model=_model("zero").eval(),
+    return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True), flash_ansr_model=_model("zero", missing_values=True).eval(),
                      tokenizer=Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml")),
                      generation_config=OracleConfig(expression=law), refine={"n_restarts": 4},
                      compute={"workers": 0}, model_directory=None)

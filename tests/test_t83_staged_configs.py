@@ -49,6 +49,8 @@ def test_stage_1_is_t81_plus_its_two_changes(name: str):
 def test_stage_1_is_a_valid_fresh_run_on_simplipy_014():
     model, train = _load("v25.0-T8.3-S1-120M", "model.yaml"), _load("v25.0-T8.3-S1-120M", "train.yaml")
     for key, value in FRESH_RUN_SETTINGS.items():
+        if key == "encoder_absent_inputs":
+            continue  # the zero encoding became the fresh-run rule after stage 1, which trained with the old one
         assert model[key] == value, key
     for key, value in FRESH_RUN_TRAIN_SETTINGS.items():
         if key == "optimizer_input_projections":

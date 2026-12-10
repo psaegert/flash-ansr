@@ -1585,6 +1585,12 @@ class FlashANSR(BaseEstimator):
         "nan_bits" (the encoding before that option; X must be finite)."""
         return str(getattr(self.flash_ansr_model, "encoder_absent_inputs", "nan_bits"))
 
+    @property
+    def accepts_missing_values(self) -> bool:
+        """Whether fit() takes NaN in X as a missing value: only from a model whose encoder was trained on instances
+        with missing values (``trained_with_missing_values`` in its model.yaml, written by the trainer)."""
+        return self.absent_inputs == "zero" and bool(getattr(self.flash_ansr_model, "trained_with_missing_values", False))
+
     # Read-only views of the config objects (the names the pipeline reads).
     @property
     def n_restarts(self) -> int:
@@ -2424,20 +2430,22 @@ class FlashANSR(BaseEstimator):
         # column is nan unsimplified but x0 simplified). Fail loudly at the boundary instead.
         _X_arr = X.to_numpy() if isinstance(X, pd.DataFrame) else (
             X.detach().cpu().numpy() if isinstance(X, torch.Tensor) else np.asarray(X))
-        # A model that reads absent inputs as zeros (encoder_absent_inputs: zero) takes NaN in X as a MISSING value:
-        # the encoder sees it as absent, and each candidate is fitted on the rows where its own variables are
-        # present, so NaN never reaches an expression. inf is never an input.
-        missing_values_ok = self.absent_inputs == "zero"
-        if missing_values_ok and np.any(np.isinf(_X_arr)):
+        # A model trained with missing values (accepts_missing_values) takes NaN in X as a MISSING value: the encoder
+        # sees it as absent, and each candidate is fitted on the rows where its own variables are present, so NaN
+        # never reaches an expression. Any other model refuses NaN: its encoder has never been shown a missing value.
+        # inf is never an input.
+        missing_values_ok = self.accepts_missing_values
+        if np.any(np.isinf(_X_arr)):
             n_bad = int(np.sum(np.any(np.isinf(_X_arr), axis=-1)))
             raise ValueError(
                 f"X contains infinite values in {n_bad} row(s). Variables range over the reals (contract R1); "
-                f"NaN marks a missing value, inf is never an input.")
-        if not missing_values_ok and not np.all(np.isfinite(_X_arr)):
-            n_bad = int(np.sum(~np.all(np.isfinite(_X_arr), axis=-1)))
+                f"inf is never an input: drop or impute those rows before calling fit().")
+        if not missing_values_ok and np.any(np.isnan(_X_arr)):
+            n_bad = int(np.sum(np.any(np.isnan(_X_arr), axis=-1)))
             raise ValueError(
-                f"X contains non-finite values in {n_bad} row(s). Variables range over the reals "
-                f"(contract R1): drop or impute non-finite rows before calling fit().")
+                f"X contains missing values (NaN) in {n_bad} row(s), but this model was not trained with missing "
+                f"values, so its encoder has never been shown one. Drop the incomplete rows or impute the missing "
+                f"values before calling fit().")
 
         width = int(X.shape[-1])
         X = self._truncate_input(X)
@@ -2537,9 +2545,10 @@ class FlashANSR(BaseEstimator):
                 padded[:, -1] = bars[:, -1]
                 err_tensor = torch.as_tensor(padded, dtype=X.dtype, device=X.device)
             X_encoder, y_encoder, err_encoder = X, y, err_tensor
-            if missing_values_ok:
+            if self.absent_inputs == "zero":
                 # As in training: every input the model is not given is NaN (the unused columns past the problem's
-                # own, a missing value's bars), and a row without y is not shown at all.
+                # own, a missing value's bars), and a row without y is not shown at all. This holds for every model
+                # built with the zero encoding, whether or not it was trained with missing values.
                 X_encoder, err_encoder = mark_absent(X, err_tensor, n_input_columns)
                 X_encoder, y_encoder = X_encoder[y_finite_mask], y[y_finite_mask]
                 err_encoder = None if err_encoder is None else err_encoder[y_finite_mask]
