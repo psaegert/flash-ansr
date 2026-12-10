@@ -17,7 +17,7 @@ SEARCH = {"n_restarts": 8, "p0_noise": "normal", "p0_noise_kwargs": {"loc": 0.0,
 
 @pytest.fixture(scope="module")
 def engine():
-    return SimpliPyEngine.load("acj-4-llm_0.15", install=True)
+    return SimpliPyEngine.load("acj-4-llm_0.16", install=True)
 
 
 @pytest.fixture(scope="module")

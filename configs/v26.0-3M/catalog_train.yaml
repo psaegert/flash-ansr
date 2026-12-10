@@ -20,7 +20,7 @@ simplipy_engine: 'acj-5-4-llm'
 # the holdout family key (HOLDOUT_SIMPLIFY_MODE). The real tier is never touched on this
 # arm's data path, and would lazily load on first use if it ever were -- the profile moves
 # worker memory (~100 MB each) and startup, never an output.
-simplipy_engine_modes: ['f64', 'permissive']
+simplipy_engine_modes: ['strict', 'permissive']
 # Validation is a fresh stream from THIS catalog (see dataset_val.yaml), not a frozen
 # artifact, so nothing beyond the benchmark pools below needs excluding.
 # The holdout family key (symbolic-data catalog key `holdout_family`). This catalog predates 2026-11-28, when

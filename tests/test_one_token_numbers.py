@@ -26,7 +26,7 @@ from flash_ansr.utils.skeleton import fittable_slots, fraction_float, mask_liter
 
 @pytest.fixture(scope="module")
 def engine() -> SimpliPyEngine:
-    return SimpliPyEngine.load("acj-4-llm_0.15", install=True)
+    return SimpliPyEngine.load("acj-4-llm_0.16", install=True)
 
 
 #: 1/1.001 is a fraction whose two-step reading ``float(1) / float(1.001)`` is one ulp off the nearest float.

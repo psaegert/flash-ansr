@@ -10,7 +10,7 @@ from flash_ansr.refine import Refiner
 
 @pytest.fixture(scope="module")
 def engine():
-    return SimpliPyEngine.load("acj-4-llm_0.15", install=True)
+    return SimpliPyEngine.load("acj-4-llm_0.16", install=True)
 
 
 def _fit(engine, expression, X, y, p0):

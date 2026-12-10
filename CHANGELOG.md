@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`/ * 4 x1 9`), so it held two literals for one degree of freedom.
   - The fraction numeral `p/q` has a numerator that is an integer and a denominator that is an integer or a
     terminating decimal. It is one exact number: `1/1.01` is 100/101.
+- **The default engine is `acj-4-llm_0.16`, and the mode formerly named `f64` is written `Mode.strict`.** simplipy
+  0.16 refuses the 0.15 engine and the old mode names `f64` and `default`.
+  - The description length is now `complexity(e, certified=True, mode=Mode.strict)`.
+  - The training configs list `simplipy_engine_modes: ['strict', 'permissive']`.
+  - The rename alone changes no output: `f64` was the old name of the same mode.
 
 ### Fixed
 - **A fitted ratio of constants is refitted as one constant again.** Owner, 2026-12-06: "If a candidate turns out
