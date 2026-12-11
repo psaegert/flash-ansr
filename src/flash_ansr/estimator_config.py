@@ -131,12 +131,21 @@ class ComputeConfig:
     else fp32; ``'bf16'`` demands it (an error where it is not native); ``'fp32'`` keeps full
     precision, e.g. to reproduce results drawn before 0.20. The model is trained under bf16 autocast,
     so bf16 is its training numerics (owner 2026-11-19: "Inference should run in bf16"). Pools drawn
-    in different precisions are different protocols and must not be mixed in one comparison."""
+    in different precisions are different protocols and must not be mixed in one comparison.
+
+    ``fused_qk_norm`` (default ``False``) runs the model's QK-norms in their fused inference form
+    (:func:`flash_ansr.model.common.components.set_fused_qk_norm`): one float32 ``rms_norm`` call per norm
+    in place of the elementwise chain, fewer kernel launches per decoding step. It equals the elementwise
+    chain to rounding in fp32 but is a different bf16 evaluation under bf16 autocast, so seeded draws differ
+    across the switch. Like ``precision``, pools drawn with and without it are different protocols: set it
+    explicitly, record it with every result (:attr:`FlashANSR.fused_qk_norm`) and never mix the two in one
+    comparison. A model without QK-norm refuses ``True``."""
 
     device: str = 'cpu'
     workers: int | None = None
     persistent_pool: bool = False
     precision: str = 'auto'
+    fused_qk_norm: bool = False
 
     def __post_init__(self) -> None:
         workers: Any = self.workers   # typed Any: mypy does not know int is a numbers.Integral
@@ -147,6 +156,9 @@ class ComputeConfig:
         object.__setattr__(self, 'persistent_pool', bool(self.persistent_pool))
         if self.precision not in PRECISIONS:
             raise ValueError(f"ComputeConfig.precision must be one of {PRECISIONS}; got {self.precision!r}")
+        # Strict: a YAML string such as 'false' is truthy, and a silently wrong protocol is the failure this guards.
+        if not isinstance(self.fused_qk_norm, bool):
+            raise TypeError(f"ComputeConfig.fused_qk_norm must be True or False; got {self.fused_qk_norm!r}")
 
     @property
     def resolved_workers(self) -> int:

@@ -79,3 +79,71 @@ def test_models_without_qk_norm_report_zero():
     dec = TransformerDecoder(vocab_size=VOCAB, input_dim=INPUT_DIM, model_dim=DIM, n_layers=LAYERS, n_heads=HEADS,
                              max_seq_len=MAX_LEN, ffn_hidden_dim=FFN, dropout=0.0)
     assert set_fused_qk_norm(dec) == 0
+
+
+# --- the explicit inference option: compute.fused_qk_norm on the estimator ---------------------------------------
+
+def _estimator(qk_norm: bool, compute: dict, model=None):  # type: ignore[no-untyped-def]
+    from simplipy import SimpliPyEngine
+
+    from flash_ansr import FlashANSR, SoftmaxSamplingConfig, get_path
+    from flash_ansr.model.flash_ansr_model import FlashANSRModel
+    from flash_ansr.model.tokenizer import Tokenizer
+    from flash_ansr.utils.config_io import load_config
+
+    engine = SimpliPyEngine.load("base", install=True)   # not the test config's engine: any SimpliPy version serves it
+    tokenizer = Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
+    if model is None:
+        cfg = load_config(get_path("configs", "test", "model.yaml"))
+        kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
+        kwargs["decoder_attn_qk_norm"] = qk_norm
+        kwargs["encoder_attn_qk_norm"] = qk_norm
+        torch.manual_seed(0)
+        model = FlashANSRModel(simplipy_engine=engine, tokenizer=tokenizer, **kwargs).eval()
+    return FlashANSR(simplipy_engine=engine, flash_ansr_model=model, tokenizer=tokenizer,
+                     generation_config=SoftmaxSamplingConfig(draws=4, emission='constants'),
+                     refine={'n_restarts': 1}, compute=compute, model_directory=None)
+
+
+def _flags(est):  # type: ignore[no-untyped-def]
+    return [m.fused for m in est.flash_ansr_model.modules() if isinstance(m, QKNorm)]
+
+
+def test_the_option_is_off_by_default_and_strictly_boolean():
+    from flash_ansr.estimator_config import ComputeConfig
+
+    assert ComputeConfig().fused_qk_norm is False
+    assert ComputeConfig.from_mapping({'fused_qk_norm': True}).as_dict()['fused_qk_norm'] is True
+    with pytest.raises(TypeError, match="fused_qk_norm"):
+        ComputeConfig(fused_qk_norm='false')   # a truthy string must not switch it on
+
+
+def test_the_estimator_applies_the_declared_setting_and_reports_it():
+    est = _estimator(qk_norm=True, compute={'workers': 0})
+    assert _flags(est) and not any(_flags(est)) and est.fused_qk_norm is False
+
+    est = _estimator(qk_norm=True, compute={'workers': 0, 'fused_qk_norm': True})
+    assert all(_flags(est)) and est.fused_qk_norm is True
+    est.to('cpu')   # moving the model keeps the switch: a plain attribute on the same modules
+    assert est.fused_qk_norm is True
+
+
+def test_a_model_switched_by_hand_is_reset_to_the_declared_setting():
+    est = _estimator(qk_norm=True, compute={'workers': 0})
+    set_fused_qk_norm(est.flash_ansr_model)
+    assert est.fused_qk_norm is True   # the property reads the modules as they stand
+    again = _estimator(qk_norm=True, compute={'workers': 0}, model=est.flash_ansr_model)
+    assert again.fused_qk_norm is False and not any(_flags(again))
+
+
+def test_a_partly_fused_model_is_refused_when_read():
+    est = _estimator(qk_norm=True, compute={'workers': 0})
+    next(m for m in est.flash_ansr_model.modules() if isinstance(m, QKNorm)).fused = True
+    with pytest.raises(RuntimeError, match="partly fused"):
+        _ = est.fused_qk_norm
+
+
+def test_a_model_without_qk_norm_reports_none_and_refuses_the_request():
+    assert _estimator(qk_norm=False, compute={'workers': 0}).fused_qk_norm is None
+    with pytest.raises(ValueError, match="no QK-norm layers"):
+        _estimator(qk_norm=False, compute={'workers': 0, 'fused_qk_norm': True})

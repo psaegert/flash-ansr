@@ -63,6 +63,7 @@ from flash_ansr.scoring import (
     score_row,
 )
 from flash_ansr.model.flash_ansr_model import _VRAM_GUARD_FRACTION
+from flash_ansr.model.common.components import QKNorm, set_fused_qk_norm
 from flash_ansr.utils.generation import GenerationConfig, SoftmaxSamplingConfig, suggest_batch_size, suggest_batch_size_dims, _FULL_CAP_MIN_VRAM_GB, _spill_over_budget
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import NonFiniteExpressionError, record_non_finite_drop, simplify_and_mask, simplify_realized
@@ -1358,6 +1359,11 @@ class FlashANSR(BaseEstimator):
         # someone flips the mode. Read-only from here on; `FitResult.rerank` is call-scoped.
         self.ranking: RankingConfig = ranking_from(ranking)
         self.compute: ComputeConfig = ComputeConfig.from_mapping(compute)
+        # The declared setting is applied to the whole model here, in both directions, so the estimator never runs a
+        # protocol its config does not state. A request this model cannot honour is refused, not ignored.
+        if set_fused_qk_norm(self.flash_ansr_model, self.compute.fused_qk_norm) == 0 and self.compute.fused_qk_norm:
+            raise ValueError("compute.fused_qk_norm=True, but this model has no QK-norm layers to fuse. "
+                             "Leave it False for this model.")
         if getattr(generation_config, 'method', None) == 'prior_sampling':
             # Build the prior's catalog now (its holdout registration takes a minute): setup,
             # not the per-problem generation time a benchmark records.
@@ -1637,6 +1643,19 @@ class FlashANSR(BaseEstimator):
         """``'bf16'`` or ``'fp32'``: the arithmetic inference runs in on the model's device (``compute.precision``
         resolved; see :class:`ComputeConfig`)."""
         return ComputeConfig(device=str(self.flash_ansr_model.device), precision=self.compute.precision).resolved_precision
+
+    @property
+    def fused_qk_norm(self) -> bool | None:
+        """Whether the model's QK-norms run in their fused inference form, read from the modules as they stand
+        (``compute.fused_qk_norm`` sets it; see :class:`ComputeConfig`). ``None`` for a model without QK-norm.
+        Record it with every result, like :attr:`precision`: draws under bf16 differ across the switch."""
+        flags = [module.fused for module in self.flash_ansr_model.modules() if isinstance(module, QKNorm)]
+        if not flags:
+            return None
+        if all(flags) or not any(flags):
+            return flags[0]
+        raise RuntimeError(f"{sum(flags)} of {len(flags)} QK-norm layers are fused. A partly fused model is not a "
+                           f"stated protocol: switch the whole model with set_fused_qk_norm.")
 
     def _inference_autocast(self) -> Any:
         """The context every inference forward runs in: bf16 autocast on the model's CUDA device when
