@@ -34,11 +34,32 @@ class QKNorm(nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(head_dim))
+        # Inference-only switch (see set_fused_qk_norm): one fused rms_norm call in place of the elementwise chain.
+        # A plain attribute, not a buffer: checkpoints are unchanged, and a loaded model starts unfused.
+        self.fused = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused and not torch.is_grad_enabled():
+            # Same float32 semantics (cast in, normalize and scale in float32, cast out) in one rms_norm call: the
+            # elementwise chain below launches ~8 kernels per call, and a decode step makes 30 such calls on tensors
+            # too small to hide the launches. Only with gradients off, so training never takes this branch.
+            return F.rms_norm(x.float(), self.weight.shape, self.weight.float(), self.eps).type_as(x)
         x32 = x.float()
         normed = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + self.eps)
         return (normed * self.weight.float()).type_as(x)
+
+
+def set_fused_qk_norm(module: nn.Module, enabled: bool = True) -> int:
+    """Switch every :class:`QKNorm` inside ``module`` to the fused float32 ``rms_norm`` (or back); returns how many.
+
+    For inference: the fused branch runs only with gradients disabled, so a model in training keeps the elementwise
+    float32 chain whatever the switch says. Models without QK-norm are unaffected (the count is 0)."""
+    count = 0
+    for sub in module.modules():
+        if isinstance(sub, QKNorm):
+            sub.fused = bool(enabled)
+            count += 1
+    return count
 
 
 class SetNormBase(nn.Module):

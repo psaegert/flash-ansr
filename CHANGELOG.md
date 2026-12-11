@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`FRESH_RUN_TRAIN_SETTINGS`), unless `legacy_train_settings` names the key with a reason. The T8.3 config sets it.
 
 ### Added
+- **QK-norm has an inference-time fused form.** `set_fused_qk_norm(model)` (in
+  `flash_ansr.model.common.components`) switches every `QKNorm` to one float32 `F.rms_norm` call in place of the
+  elementwise float32 chain; `set_fused_qk_norm(model, False)` switches back. The fused form runs only with gradients
+  off, so training is unchanged, and it is a plain attribute, so checkpoints are unchanged and a loaded model starts
+  unfused. Models without QK-norm are unaffected.
 - **Absent inputs can be read as zeros, and training data can carry missing values.** `encoder_absent_inputs: zero`
   in model.yaml builds an encoder that reads every input number it is not given (an unused column, an absent error
   bar, a missing value) as all of its bits at 0, and every known number as all of its bits at +-1. The dataset's
