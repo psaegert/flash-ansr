@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **Saved `FitResult`s move to format 5**, which adds each candidate's `n_rows`, `coverage` and `fvu_all`; the
-  ranking reads them. A result saved in an earlier format is refused at `FitResult.load` with a message saying so;
-  re-run the fit.
+- **Saved `FitResult`s move to format 6**, which adds each candidate's `n_rows`, `coverage` and `fvu_all` and its
+  error-bar fit (`wfvu`, `wfvu_all`, `chi2`, `ndf`, `chi2_ndf`); the ranking reads them. A result saved in an earlier
+  format is refused at `FitResult.load` with a message saying so; re-run the fit.
 - **AdaMuon's parameter groups follow one rule, derived from the module types.** A parameter's optimizer follows
   how its input enters: every dense linear map (an `nn.Linear` weight) uses AdaMuon, except the output heads' final
   projections; lookup tables (`nn.Embedding`), those projections and the input-independent parameters (biases, norm
@@ -26,6 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`FRESH_RUN_TRAIN_SETTINGS`), unless `legacy_train_settings` names the key with a reason. The T8.3 config sets it.
 
 ### Added
+- **`fit(y_err=)` weights the constant fit and the ranking.** With error bars of y (and the new
+  `RefineConfig.error_weights='auto'`, the default) each residual is divided by the bar on its side: the upper bar
+  where the candidate lies above the point, the lower bar where it lies below, the other side where that one is zero
+  or missing (an empty bin of a histogram of counts). The constants minimize chi2 on every refinement path (restarts,
+  the refit of a merged canonical form, the constant ladder, pruning variants, the missing-values rows, serial and
+  pooled workers). The ranking's fit term becomes the weighted FVU, chi2 over the weighted variance of y, with the
+  description length on top unchanged. Each candidate reports `chi2`, `ndf`, `chi2_ndf` and `wfvu`; `fvu` stays the
+  unweighted FVU. One bar for every point (a scalar) gives exactly the constants and order of a fit without bars. A
+  row with a finite y and no usable bar on either side raises a ValueError. `error_weights='off'`
+  fits and ranks as before, and the bars reach the encoder only; without `y_err` nothing changes. `x_err` is not
+  used in the fit.
 - **Absent inputs can be read as zeros, and training data can carry missing values.** `encoder_absent_inputs: zero`
   in model.yaml builds an encoder that reads every input number it is not given (an unused column, an absent error
   bar, a missing value) as all of its bits at 0, and every known number as all of its bits at +-1. The dataset's

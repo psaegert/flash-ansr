@@ -178,6 +178,10 @@ def ladder_floor(entry: Mapping[str, Any], weights: Mapping[str, float], config:
     if entry.get('coverage') is not None:   # fitted on part of the rows: the same improvement of its coded fit
         fvu_all = entry.get('fvu_all')
         row.update({'coverage': entry['coverage'], 'fvu_all': None if fvu_all is None else float(fvu_all) / scale})
+    if entry.get('wfvu') is not None:       # fitted under error bars of y: the ranking reads the weighted fit
+        wfvu_all = entry.get('wfvu_all')
+        row.update({'wfvu': float(entry['wfvu']) / scale,
+                    'wfvu_all': None if wfvu_all is None else float(wfvu_all) / scale})
     return float(score_fn(row, weights))
 
 
@@ -512,6 +516,7 @@ def respell_fitted_candidate(
         full_fit: Mapping[str, Any],
         config: ConstantLadderConfig,
         pricer: SpellingPricer | None = None,
+        y_bars: np.ndarray | None = None,
 ) -> dict[str, Any] | None:
     """Try to re-spell the fitted constants of one candidate. Returns the variant's fields
     (``expression`` with the surviving constants as ``<constant>``, ``refiner`` fitted under
@@ -523,8 +528,14 @@ def respell_fitted_candidate(
     expression)`` the harness's MDL price of a realized expression, ``full_fit`` the kwargs of a
     cold fit (``n_restarts``, ``p0_noise``, ``p0_noise_kwargs``) for the rare case where the
     canonical form of a variant changes its constant slots.
+
+    ``y_bars`` (error bars of y per row of ``X``, see :meth:`flash_ansr.refine.Refiner.fit`) makes the
+    pass a weighted one: the refiner's loss is then chi2 per row, every refit is weighted, the
+    curvature is that of the normalized residual, and ``y_variance`` must be the weighted variance
+    (:func:`flash_ansr.refine.weighted_variance`), so ``fvu`` -- predicted, verified and returned --
+    is the weighted FVU and ``score_fn`` receives it.
     """
-    from flash_ansr.refine import Refiner   # local: refine imports nothing from here
+    from flash_ansr.refine import Refiner, y_sigma   # local: refine imports nothing from here
 
     if parent_mdl is None or not np.isfinite(parent_mdl) or not np.isfinite(parent_score):
         return None
@@ -542,7 +553,21 @@ def respell_fitted_candidate(
         return None
     pricer = pricer or SpellingPricer(simplipy_engine)
 
-    curvature = FitCurvature.build(lambda cc: _predict_with(refiner, X, cc), constants)
+    # The Jacobian of the residual the fit minimized. Weighted: each row scaled by 1/sigma of the side the fit sits
+    # on at its optimum; a row the fit did not use (no finite y) carries no weight.
+    row_scale: np.ndarray | float = 1.0
+    if y_bars is not None:
+        sigma = y_sigma(y_bars, y)
+        with np.errstate(all='ignore'):
+            above = (_predict_with(refiner, X, constants) - y) > 0
+            side = np.where(above, sigma[:, 1], sigma[:, 0])
+            row_scale = np.where(np.isfinite(side) & (side > 0), 1.0 / side, 0.0)
+
+    def predict(cc: np.ndarray) -> np.ndarray:
+        prediction = _predict_with(refiner, X, cc)
+        return prediction if y_bars is None else prediction * row_scale
+
+    curvature = FitCurvature.build(predict, constants)
     if curvature is None:
         return None
     positions = slot_positions(list(expression), getattr(simplipy_engine, 'operator_arity', {}) or {})
@@ -581,7 +606,8 @@ def respell_fitted_candidate(
         chosen = {c.index: c.spelling for c in subset}
         tokens, free = splice_spellings(expression, slots, chosen)
         p0 = np.asarray([constants[k] for k in free], dtype=float)
-        verified = _fit_variant(Refiner, simplipy_engine, n_variables, tokens, X, y, p0, method, config, full_fit)
+        verified = _fit_variant(Refiner, simplipy_engine, n_variables, tokens, X, y, p0, method, config, full_fit,
+                                y_bars=y_bars)
         if verified is None:
             continue
         fitted, loss = verified
@@ -606,7 +632,7 @@ def respell_fitted_candidate(
     mdl = float(best['mdl'])   # stored only when priced (the unpriceable rungs `continue` above)
     # canonicalize for the record (the ranking saw the canonical price already)
     final_tokens, final_refiner, final_loss = _canonical_form(
-        Refiner, simplipy_engine, n_variables, tokens, fitted, X, y, p0, method, config, full_fit)
+        Refiner, simplipy_engine, n_variables, tokens, fitted, X, y, p0, method, config, full_fit, y_bars=y_bars)
     if final_refiner is not fitted:
         fvu_c = float(compute_fvu(final_loss, n, float(y_variance)))
         mdl_c = price_realized(final_refiner, final_tokens)
@@ -665,21 +691,22 @@ def _well_defined(fitted: Any, tokens: Sequence[str], parent_tokens: Sequence[st
 
 def _fit_variant(Refiner: Any, engine: Any, n_variables: int, tokens: list[str], X: np.ndarray, y: np.ndarray,
                  p0: np.ndarray, method: str, config: ConstantLadderConfig,
-                 full_fit: Mapping[str, Any]) -> tuple[Any, float] | None:
+                 full_fit: Mapping[str, Any], y_bars: np.ndarray | None = None) -> tuple[Any, float] | None:
     """Warm-started re-fit of the free ``<constant>`` slots (the spelled literals are frozen under
-    ``refine_scope='placeholders'``); a cold fit when the warm start does not converge."""
+    ``refine_scope='placeholders'``); a cold fit when the warm start does not converge. ``y_bars``
+    weights both fits (:meth:`flash_ansr.refine.Refiner.fit`)."""
     n_free = sum(t == '<constant>' for t in tokens)
     try:
         fitted = Refiner(simplipy_engine=engine, n_variables=n_variables)
         if n_free == p0.size:
             fitted.fit(tokens, X, y, p0=p0 if p0.size else None, p0_noise=None, p0_noise_kwargs=None,
                        n_restarts=max(1, int(config.n_restarts)), method=method, converge_error='ignore',
-                       refine_scope='placeholders')
+                       refine_scope='placeholders', y_bars=y_bars)
         if n_free != p0.size or not fitted.valid_fit:
             fitted = Refiner(simplipy_engine=engine, n_variables=n_variables)
             fitted.fit(tokens, X, y, p0=None, p0_noise=full_fit.get('p0_noise', 'normal'),
                        p0_noise_kwargs=full_fit.get('p0_noise_kwargs'), n_restarts=int(full_fit.get('n_restarts', 8)),
-                       method=method, converge_error='ignore', refine_scope='placeholders')
+                       method=method, converge_error='ignore', refine_scope='placeholders', y_bars=y_bars)
     except Exception:
         return None
     if not fitted.valid_fit or not fitted._all_constants_values:
@@ -690,9 +717,10 @@ def _fit_variant(Refiner: Any, engine: Any, n_variables: int, tokens: list[str],
 
 def _canonical_form(Refiner: Any, engine: Any, n_variables: int, tokens: list[str], fitted: Any, X: np.ndarray,
                     y: np.ndarray, p0: np.ndarray, method: str, config: ConstantLadderConfig,
-                    full_fit: Mapping[str, Any]) -> tuple[list[str], Any, float]:
+                    full_fit: Mapping[str, Any], y_bars: np.ndarray | None = None) -> tuple[list[str], Any, float]:
     """simplipy's canonical form of the variant (``* 1 x`` -> ``x``, ``pow x 0.5`` -> ``rootn x 2``),
-    re-fitted so its constants match its own slots. Falls back to the un-simplified variant."""
+    re-fitted (weighted by ``y_bars`` when given) so its constants match its own slots. Falls back to the
+    un-simplified variant."""
     try:
         simplified = list(engine.simplify(list(tokens)))
     except Exception:
@@ -713,7 +741,8 @@ def _canonical_form(Refiner: Any, engine: Any, n_variables: int, tokens: list[st
                     return simplified, carried, float(fitted._all_constants_values[0][2])
         except Exception:
             pass
-    verified = _fit_variant(Refiner, engine, n_variables, simplified, X, y, free_values, method, config, full_fit)
+    verified = _fit_variant(Refiner, engine, n_variables, simplified, X, y, free_values, method, config, full_fit,
+                            y_bars=y_bars)
     if verified is None:
         return tokens, fitted, float(fitted._all_constants_values[0][2])
     return simplified, verified[0], verified[1]

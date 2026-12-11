@@ -29,7 +29,9 @@ FIT_OK = 0        # refined successfully (finite fvu); carries fitted constants
 FIT_FAILED = 1    # a VALID expression whose constant refinement did not converge
 INVALID = 2       # not a valid expression (rejected before refinement)
 
-RESULT_FORMAT_VERSION = 5   # 4: n_points (the two-part code's support size); 5: per-candidate n_rows, coverage, fvu_all
+#: 4: n_points (the two-part code's support size); 5: per-candidate n_rows, coverage, fvu_all; 6: the weighted fit
+#: under error bars of y (per-candidate wfvu, wfvu_all, chi2, ndf, chi2_ndf)
+RESULT_FORMAT_VERSION = 6
 
 
 @dataclass
@@ -46,7 +48,7 @@ class Candidate:
     constants_emitted: list[float] | None    # what the MODEL predicted, before refinement
     log_prob: float
     score: float                        # the scalar ranking score ('mdl' / 'weighted'); nan under 'pareto'
-    fvu: float
+    fvu: float                          # UNWEIGHTED FVU on the candidate's rows; under error bars the ranking reads `wfvu`
     n_nodes: int                        # TOKEN COUNT of the emitted expression (the `n_nodes` ranking metric)
     mu: float | None                    # simplipy complexity of the masked SKELETON -- the unit fit(complexity=) consumes
     mdl: float | None                   # simplipy mu of the REALIZED expression (constants substituted), milli-bits -- the RANKING currency; None if unpriceable
@@ -62,6 +64,14 @@ class Candidate:
     n_rows: int | None = None           # rows the candidate was fitted and scored on
     coverage: float = 1.0               # n_rows over the fit's rows with a finite y; 1 on complete data
     fvu_all: float | None = None        # residual mean square on those rows over var(y) on ALL rows (== fvu at coverage 1)
+    # Error bars of y (fit(y_err=), RefineConfig.error_weights='auto'): the constants minimize chi2, each residual
+    # divided by the bar on its side. The ranking's fit term is then the weighted FVU (`wfvu`, coded over all rows as
+    # `wfvu_all` with missing input values, scoring.ranking_fvu) instead of `fvu`. All None without bars.
+    wfvu: float | None = None           # chi2 over the weighted variance of y on the candidate's rows (what the ranking read)
+    wfvu_all: float | None = None       # chi2 per row over the weighted variance of y on ALL rows (== wfvu at coverage 1)
+    chi2: float | None = None           # sum of squared normalized residuals over the rows the candidate was fitted on
+    ndf: int | None = None              # those rows minus the fitted constants
+    chi2_ndf: float | None = None       # chi2 / ndf; nan when ndf <= 0
 
     def render(self, *, return_prefix: bool = False, precision: int | None = None,
                variable_mapping: dict[str, str] | None = None, engine: Any = None) -> list[str] | str:
@@ -165,6 +175,12 @@ class CandidateLedger:
     n_rows: list[int] = field(default_factory=list)          # rows a fitted candidate was fitted on; -1 for non-fitted rows
     coverage: list[float] = field(default_factory=list)      # n_rows over the fit's finite-y rows; nan for non-fitted rows
     fvu_all: list[float] = field(default_factory=list)       # the coded fit (Candidate.fvu_all); nan for non-fitted rows
+    # the weighted fit under error bars of y (Candidate.wfvu, .wfvu_all, .chi2, .ndf); nan / -1 without bars and for
+    # non-fitted rows
+    wfvu: list[float] = field(default_factory=list)
+    wfvu_all: list[float] = field(default_factory=list)
+    chi2: list[float] = field(default_factory=list)
+    ndf: list[int] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.token_lists)
@@ -231,7 +247,8 @@ class FitResult:
         else:
             mode = self.ranking.mode if ranking is None else str(ranking)
             cfg = resolve_ranking(mode, **knobs)
-        rows = [{'index': i, 'fvu': c.fvu, 'coverage': c.coverage, 'fvu_all': c.fvu_all, 'mdl': c.mdl,
+        rows = [{'index': i, 'fvu': c.fvu, 'coverage': c.coverage, 'fvu_all': c.fvu_all, 'wfvu': c.wfvu,
+                 'wfvu_all': c.wfvu_all, 'mdl': c.mdl,
                  'expression': list(c.expression), 'constant_count': c.constant_count, 'log_prob': c.log_prob,
                  'score': 0.0, 'pareto_rank': PARETO_RANK_NOT_COMPUTED} for i, c in enumerate(self.candidates)]
         ordered = order_rows(rows, cfg, n_points=self.n_points)
@@ -262,6 +279,11 @@ class FitResult:
                 "coverage": c.coverage,
                 "n_rows": c.n_rows,
                 "fvu_all": c.fvu_all,
+                "wfvu": c.wfvu,
+                "wfvu_all": c.wfvu_all,
+                "chi2": c.chi2,
+                "ndf": c.ndf,
+                "chi2_ndf": c.chi2_ndf,
                 "n_nodes": c.n_nodes,
                 "mu": c.mu,
                 "mdl": c.mdl,
@@ -303,8 +325,8 @@ class FitResult:
         if version != RESULT_FORMAT_VERSION:
             raise ValueError(
                 f"FitResult payload format {version} is not the supported format {RESULT_FORMAT_VERSION}: it was saved by "
-                f"another version of flash-ansr (format 5 adds each candidate's coverage, which the ranking reads). "
-                f"Re-run the fit with this version.")
+                f"another version of flash-ansr (format 5 adds each candidate's coverage, format 6 its weighted fit "
+                f"under error bars; the ranking reads both). Re-run the fit with this version.")
         return cls(
             candidates=[Candidate(**c) for c in payload['candidates']],
             ledger=CandidateLedger(**payload['ledger']),
@@ -388,7 +410,14 @@ def build_candidate_ledger(
     n_rows: list[int] = []
     coverage: list[float] = []
     fvu_all: list[float] = []
+    wfvu: list[float] = []
+    wfvu_all: list[float] = []
+    chi2: list[float] = []
+    ndf: list[int] = []
     seen: set[tuple] = set()
+
+    def _float_or_nan(value: Any) -> float:
+        return float("nan") if value is None else float(value)
 
     def _fitted_row(i: int, r: dict) -> None:
         fvu.append(float(r["fvu"]))
@@ -410,6 +439,10 @@ def build_candidate_ledger(
         n_rows.append(-1 if r.get("n_rows") is None else int(r["n_rows"]))
         coverage.append(float(r.get("coverage", 1.0)))
         fvu_all.append(float(r.get("fvu_all", r["fvu"])))
+        wfvu.append(_float_or_nan(r.get("wfvu")))
+        wfvu_all.append(_float_or_nan(r.get("wfvu_all")))
+        chi2.append(_float_or_nan(r.get("chi2")))
+        ndf.append(-1 if r.get("ndf") is None else int(r["ndf"]))
 
     def _unfitted_row(v: bool) -> None:
         fvu.append(float("nan"))
@@ -428,6 +461,10 @@ def build_candidate_ledger(
         n_rows.append(-1)
         coverage.append(float("nan"))
         fvu_all.append(float("nan"))
+        wfvu.append(float("nan"))
+        wfvu_all.append(float("nan"))
+        chi2.append(float("nan"))
+        ndf.append(-1)
 
     for rb, lp in zip(raw_beams, log_probs):
         rb_list = [int(t) for t in rb]
@@ -474,4 +511,5 @@ def build_candidate_ledger(
         n_nodes=n_nodes, n_constants=n_constants, mdl=mdl, score=score,
         pareto_rank=pareto_rank, rank=rank, result_index=result_index,
         spelling=spelling, parent=parent, n_rows=n_rows, coverage=coverage, fvu_all=fvu_all,
+        wfvu=wfvu, wfvu_all=wfvu_all, chi2=chi2, ndf=ndf,
     )
