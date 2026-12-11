@@ -41,10 +41,11 @@ from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
 from flash_ansr.preprocessing import (
     CapabilityUnavailable, PromptPrefix, apply_emission_flag, prepare_prompt_prefix)
-from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_view,
+from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_rows, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
-                               TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY,
-                               typed_literal_sites, thaw_typed_literals, typed_thaw_subsets)
+                               TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY, ErrorWeights,
+                               typed_literal_sites, thaw_typed_literals, typed_thaw_subsets,
+                               uniform_sigma, weighted_variance, y_sigma)
 from flash_ansr.tasks import (
     DEFAULT_SAMPLES, ComplexityDistribution, ValueDistribution, predict_complexity,
     predict_constants, predict_y, score_outliers)
@@ -114,6 +115,14 @@ class Result(TypedDict):
     #: The residual mean square on those rows over var(y) on ALL of them; equals `fvu` at coverage 1.
     #: The ranking reads `fvu_all ** coverage` (scoring.ranking_fvu); `fvu` is what is shown.
     fvu_all: float
+    #: With error bars of y (`fit(y_err=)`, `RefineConfig.error_weights='auto'`; None otherwise): the weighted FVU on
+    #: the candidate's rows and its coded form over all rows, which the ranking reads in place of `fvu` / `fvu_all`;
+    #: chi2 over the fitted rows, ndf (those rows minus the fitted constants) and chi2 / ndf (nan when ndf <= 0).
+    wfvu: float | None
+    wfvu_all: float | None
+    chi2: float | None
+    ndf: int | None
+    chi2_ndf: float | None
 
 
 _GLOBAL_SIMPLIPY_ENGINE: SimpliPyEngine | None = None
@@ -226,6 +235,11 @@ def _score_or_inf(result: Mapping[str, Any]) -> float:
     return value if np.isfinite(value) else float('inf')
 
 
+def _optional_float(value: Any) -> float | None:
+    """``float(value)``, or None for None (a field a row without error bars does not have)."""
+    return None if value is None else float(value)
+
+
 def price_realized(simplipy_engine: Any, refiner: Refiner, expression_tokens: Sequence[str]) -> float | None:
     """The MDL price (milli-bits) of the REALIZED expression: the fitted constants substituted into
     the skeleton, priced certified / f64 / canon default -- the ranking currency (see
@@ -251,8 +265,8 @@ _price_realized = price_realized   # the private spelling, kept for the refine w
 def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequence[str], X: np.ndarray, *,
                         n_variables: int, refine_scope: RefineScope = DEFAULT_REFINE_SCOPE,
                         y: np.ndarray | None = None, method: str = 'curve_fit_lm', p0_noise: Any = 'normal',
-                        p0_noise_kwargs: Any = None, n_restarts: int = 1, seed: int | None = None
-                        ) -> tuple[Refiner, list[str], bool, bool]:
+                        p0_noise_kwargs: Any = None, n_restarts: int = 1, seed: int | None = None,
+                        y_bars: np.ndarray | None = None) -> tuple[Refiner, list[str], bool, bool]:
     """The fitted candidate in simplipy's canonical form: the expression the certified price describes.
 
     Generation simplifies the SKELETON, where ``tanh(x)^c1 / tanh(x)^c2`` cannot cancel; the refiner then
@@ -267,8 +281,9 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     that folded to ``2`` becomes the literal ``2``), carries the values over as the one fit (the loss is
     the fitted one; no covariance) and verifies the prediction on ``X`` is unchanged. When the collapse merged
     constants and the targets ``y`` are given, the canonical form is also fitted as itself, with ``method``,
-    ``p0_noise``, ``p0_noise_kwargs``, ``n_restarts`` and ``seed`` as the candidate's own refine used them, and the
-    lowest loss is kept (:func:`_refit_merged`); without ``y`` the carried values stand. Returns
+    ``p0_noise``, ``p0_noise_kwargs``, ``n_restarts``, ``seed`` and ``y_bars`` (the weighted fit's error bars of y, see
+    :meth:`Refiner.fit`) as the candidate's own refine used them, and the lowest loss is kept (:func:`_refit_merged`);
+    without ``y`` the carried values stand. Returns
     ``(refiner, expression, changed, same_slot_count)``: the input pair unchanged when the canonical form
     is not strictly shorter than the realized one (a re-spelling, not a collapse), when a slot value is
     not a plain number, when the carried refiner is not valid or when the prediction differs on a
@@ -312,13 +327,13 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     if y is not None and 0 < values.size < old_values.size:   # no slot left: nothing to fit, the carried loss is exact
         carried = _refit_merged(simplipy_engine, carried, canonical, values, loss, X, y, n_variables=int(n_variables),
                                 method=method, p0_noise=p0_noise, p0_noise_kwargs=p0_noise_kwargs,
-                                n_restarts=n_restarts, seed=seed)
+                                n_restarts=n_restarts, seed=seed, y_bars=y_bars)
     return carried, canonical, True, values.size == old_values.size
 
 
 def _refit_merged(simplipy_engine: Any, carried: Refiner, canonical: Sequence[str], values: np.ndarray, loss: float,
                   X: np.ndarray, y: np.ndarray, *, n_variables: int, method: str, p0_noise: Any, p0_noise_kwargs: Any,
-                  n_restarts: int, seed: int | None) -> Refiner:
+                  n_restarts: int, seed: int | None, y_bars: np.ndarray | None = None) -> Refiner:
     """The merged canonical form fitted as itself; the best of that and the carried fit.
 
     A collapse that merges constants (``x1 / (c1 * c2 * c3 * x2)`` -> ``c * x1 / x2``) leaves a smaller fitting
@@ -334,7 +349,8 @@ def _refit_merged(simplipy_engine: Any, carried: Refiner, canonical: Sequence[st
     With a ``seed``, the restart search draws from a stream seeded by it and the canonical tokens
     (:func:`_candidate_refine_seed`), and the caller's numpy stream is restored afterwards, so a seeded refine is
     reproducible and what runs after it (the constant ladder) sees the stream it saw before. Without a seed the
-    fits draw from numpy's global stream, as an unseeded refine does.
+    fits draw from numpy's global stream, as an unseeded refine does. ``y_bars`` weights the refits as it weighted
+    the carried fit, so the losses compared are the same quantity.
     """
     best, best_loss = carried, float(loss)
     state = None
@@ -348,7 +364,8 @@ def _refit_merged(simplipy_engine: Any, carried: Refiner, canonical: Sequence[st
             refit = Refiner(simplipy_engine=simplipy_engine, n_variables=int(n_variables))
             try:
                 refit.fit(list(canonical), X, y, p0=start, p0_noise=noise, p0_noise_kwargs=noise_kwargs,
-                          n_restarts=restarts, method=method, converge_error='ignore', refine_scope='placeholders')
+                          n_restarts=restarts, method=method, converge_error='ignore', refine_scope='placeholders',
+                          y_bars=y_bars)
             except Exception:  # noqa: BLE001 - a refit that cannot run leaves the carried fit
                 continue
             if not refit.valid_fit or not refit.all_constants_values:
@@ -386,7 +403,13 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
     ``ranking_weights``, ``expression`` (the abstracted tokens), ``log_prob``, ``y_variance``,
     ``n_variables``, ``method``, ``n_restarts``, ``p0_noise``, ``p0_noise_kwargs`` (and, from
     :func:`_candidate_rows`, the parent's ``coverage`` and ``variance_ratio``); ``result`` carries the
-    parent's ``fvu``, ``mdl``, ``score``."""
+    parent's ``fvu``, ``mdl``, ``score``.
+
+    With error bars of y (``payload['y_sigma']`` and ``payload['y_weighted_variance']``, see :func:`_fit_stats`) the
+    ladder works on the weighted fit: its refits are weighted, its curvature is that of the normalized residual and
+    the FVU it predicts and scores is the weighted one; the variant then reports its unweighted ``fvu`` and its
+    ``chi2`` like any fitted row. Under one bar for every point (``payload['y_uniform_sigma']``) the ladder runs
+    unweighted, as without bars, and the variant gets its ``chi2`` and a ``wfvu`` equal to its ``fvu``."""
     ladder = payload.get('constant_ladder')
     if ladder is None or result.get('mdl') is None:
         return None
@@ -396,17 +419,21 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
     weights = payload['ranking_weights']
     expression_tokens = list(payload['expression'])
     log_prob = payload.get('log_prob')
+    sigma = payload.get('y_sigma')
 
     def score_fn(fvu: float, mdl: float, constant_count: int) -> float:
-        # a variant is refitted on its parent's rows: the same coverage and variance ratio
-        return score_row({'fvu': fvu, **_coded_fit(payload, fvu), 'expression': expression_tokens,
+        # a variant is refitted on its parent's rows: the same coverage and variance ratio. Under error bars the
+        # ladder's FVU is the weighted one, which is what the ranking reads.
+        coded = _coded_fit(payload, fvu) if sigma is None else _coded_weighted_fit(payload, fvu)
+        return score_row({'fvu': fvu, **coded, 'expression': expression_tokens,
                           'constant_count': constant_count, 'log_prob': log_prob, 'mdl': mdl}, weights)
 
     # Rounds: a re-spelled variant is itself a fitted candidate (a redundant pair of constants
     # collapses into one float in the first round, which then deserves its own spelling). Each
     # round must beat the previous one; at most one round per constant.
     current_refiner, current_expression = refiner, expression_tokens
-    current = {'fvu': float(result['fvu']), 'mdl': result['mdl'], 'score': float(result['score'])}
+    parent_fit = float(result['fvu']) if sigma is None else float(result['wfvu'])
+    current = {'fvu': parent_fit, 'mdl': result['mdl'], 'score': float(result['score'])}
     variant: dict[str, Any] | None = None
     records: list[str] = []
     replaces_parent = True
@@ -415,14 +442,14 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
         try:
             step = respell_fitted_candidate(
                 refiner=current_refiner, expression=current_expression, X=X, y=y,
-                y_variance=float(payload['y_variance']),
+                y_variance=float(payload['y_variance'] if sigma is None else payload['y_weighted_variance']),
                 parent_fvu=current['fvu'], parent_mdl=current['mdl'], parent_score=current['score'],
                 score_fn=score_fn, compute_fvu=FlashANSR._compute_fvu,
                 price_realized=lambda r, toks: _price_realized(simplipy_engine, r, toks),
                 simplipy_engine=simplipy_engine, n_variables=int(payload['n_variables']), method=payload['method'],
                 full_fit={'n_restarts': payload['n_restarts'], 'p0_noise': payload['p0_noise'],
                           'p0_noise_kwargs': payload['p0_noise_kwargs']},
-                config=config)
+                config=config, y_bars=sigma)
         except Exception:
             step = None
         if step is None:
@@ -464,14 +491,27 @@ def respell_result(payload: dict[str, Any], simplipy_engine: Any, refiner: Refin
         # taken on the realized form -- but the LENGTH metrics moved, so the score is re-taken.
         variant_score = score_fn(float(variant['fvu']), variant['mdl'], variant_constant_count)
 
+    if sigma is None:
+        fit_fields = {'fvu': variant['fvu'], **_coded_fit(payload, float(variant['fvu'])), **_NO_WEIGHTED_FIT}
+        if payload.get('y_uniform_sigma') is not None:
+            # one bar for every point: the ladder ran unweighted, its FVU is the weighted FVU too; chi2 from the fit
+            stats = _fit_stats(payload, variant_refiner, X, y)
+            fit_fields.update({**_coded_weighted_fit(payload, float(variant['fvu'])),
+                               'chi2': stats['chi2'], 'ndf': stats['ndf'], 'chi2_ndf': stats['chi2_ndf']})
+    else:
+        # the ladder scored the weighted FVU; the row shows the unweighted one beside it, and its chi2
+        stats = _fit_stats(payload, variant_refiner, X, y)
+        fit_fields = {'fvu': stats['fvu'], **_coded_fit(payload, stats['fvu']),
+                      **_coded_weighted_fit(payload, float(variant['fvu'])),
+                      'chi2': stats['chi2'], 'ndf': stats['ndf'], 'chi2_ndf': stats['chi2_ndf']}
+
     child = dict(result)
     child.update({
         'expression': variant_expression,
         'constant_count': variant_constant_count,
         'complexity': variant_complexity,
         'mdl': variant['mdl'],
-        'fvu': variant['fvu'],
-        **_coded_fit(payload, float(variant['fvu'])),
+        **fit_fields,
         'score': variant_score,
         'fits': _serialize_fits(variant_refiner),
         'valid_fit': True,
@@ -493,7 +533,7 @@ _respell_result = respell_result   # the private spelling, kept for the refine w
 
 _RESPELL_PARENT_KEYS = ('log_prob', 'fvu', 'n_rows', 'coverage', 'fvu_all', 'score', 'expression', 'constant_count', 'mdl', 'complexity',
                         'requested_complexity', 'raw_beam', 'beam', 'raw_beam_decoded', 'constants_emitted',
-                        'pruned_variant', 'typed_frozen', 'typed_thaw')
+                        'pruned_variant', 'typed_frozen', 'typed_thaw', 'wfvu', 'wfvu_all', 'chi2', 'ndf', 'chi2_ndf')
 
 
 def _respell_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -616,21 +656,36 @@ def _candidate_rows(payload: dict[str, Any], X: np.ndarray,
     same rows. The payload gains ``n_rows`` (those rows), ``coverage`` (``n_rows`` over the rows with a finite y)
     and ``variance_ratio`` (var(y) on its rows over var(y) on all of them), from which :func:`_coded_fit` gives
     the ranking its fit term. Complete data passes through unchanged at coverage 1, and so does a candidate whose
-    inputs are present on every row (with the fit-wide variance, so its ``fvu`` is the complete-data one)."""
+    inputs are present on every row (with the fit-wide variance, so its ``fvu`` is the complete-data one).
+
+    With error bars of y the payload's ``y_sigma`` (one row per row of ``X``) follows the same rows, and
+    ``y_weighted_variance`` and ``weighted_variance_ratio`` do for the weighted FVU what ``y_variance`` and
+    ``variance_ratio`` do for the FVU (:func:`flash_ansr.refine.weighted_variance`)."""
     y_arr = np.asarray(y)
     n_points = int(np.isfinite(y_arr.reshape(y_arr.shape[0], -1)).all(axis=1).sum())
     if not np.isnan(np.asarray(X)).any():
         return X, y, {**payload, 'n_rows': n_points, 'coverage': 1.0, 'variance_ratio': 1.0}
+    rows = candidate_rows(payload['expression'], X, y)
     X, y = candidate_view(payload['expression'], X, y)
+    sigma = payload.get('y_sigma')
+    if sigma is not None:
+        sigma = np.asarray(sigma)[rows]
     n_rows = int(np.asarray(y).shape[0])
     if n_rows >= n_points:
-        return X, y, {**payload, 'n_rows': n_rows, 'coverage': 1.0, 'variance_ratio': 1.0}
+        return X, y, {**payload, 'y_sigma': sigma, 'n_rows': n_rows, 'coverage': 1.0, 'variance_ratio': 1.0,
+                      'weighted_variance_ratio': 1.0}
     variance = float(np.var(np.asarray(y).reshape(-1))) if n_rows > 1 else float('nan')
     all_variance = float(payload['y_variance'])
     # a constant target is constant on every subset of its rows: both variances are 0, the FVUs agree
     ratio = variance / all_variance if all_variance > 0.0 else 1.0
-    return X, y, {**payload, 'y_variance': variance, 'n_rows': n_rows, 'coverage': n_rows / n_points,
-                  'variance_ratio': ratio}
+    out = {**payload, 'y_sigma': sigma, 'y_variance': variance, 'n_rows': n_rows, 'coverage': n_rows / n_points,
+           'variance_ratio': ratio}
+    if sigma is not None:
+        weighted = weighted_variance(y, sigma)
+        all_weighted = float(payload['y_weighted_variance'])
+        out.update({'y_weighted_variance': weighted,
+                    'weighted_variance_ratio': weighted / all_weighted if all_weighted > 0.0 else 1.0})
+    return X, y, out
 
 
 def _coded_fit(payload: dict[str, Any], fvu: float) -> dict[str, Any]:
@@ -647,6 +702,68 @@ def _coded_fit(payload: dict[str, Any], fvu: float) -> dict[str, Any]:
         # y constant on the candidate's own rows: its fvu is 0 (exact) or inf, and the coded fit says the same
         fvu_all = float(fvu) * ratio if ratio > 0.0 else float(fvu)
     return {'n_rows': payload.get('n_rows'), 'coverage': coverage, 'fvu_all': fvu_all}
+
+
+#: The weighted-fit fields of a row fitted without error bars of y.
+_NO_WEIGHTED_FIT: dict[str, Any] = {'wfvu': None, 'wfvu_all': None, 'chi2': None, 'ndf': None, 'chi2_ndf': None}
+
+
+def _coded_weighted_fit(payload: dict[str, Any], wfvu: float) -> dict[str, Any]:
+    """``wfvu`` and ``wfvu_all`` of a row fitted under error bars of y: :func:`_coded_fit` for the weighted FVU.
+
+    A row the candidate cannot predict (missing input values) is coded at the weighted variance of all rows, as the
+    unweighted rule codes it at var(y): ``wfvu_all`` is the candidate's chi2 per row over the weighted variance of all
+    rows, ``wfvu`` times ``weighted_variance_ratio``. At coverage 1 it is ``wfvu`` itself. Under one bar for every point
+    (``payload['y_uniform_sigma']``, the fit ran unweighted) the weighted FVU is the FVU and is coded as the FVU is."""
+    if payload.get('y_sigma') is None:
+        return {'wfvu': float(wfvu), 'wfvu_all': _coded_fit(payload, wfvu)['fvu_all']}
+    coverage = float(payload.get('coverage', 1.0))
+    if coverage >= 1.0:
+        wfvu_all = float(wfvu)
+    else:
+        ratio = float(payload['weighted_variance_ratio'])
+        wfvu_all = float(wfvu) * ratio if ratio > 0.0 else float(wfvu)
+    return {'wfvu': float(wfvu), 'wfvu_all': wfvu_all}
+
+
+def _fit_stats(payload: dict[str, Any], refiner: Refiner, X: np.ndarray, y: np.ndarray) -> dict[str, Any]:
+    """The fit numbers of a fitted candidate's best constants on its rows ``X``, ``y``.
+
+    ``fvu`` is the unweighted FVU, what a row shows. Without error bars of y (``payload['y_sigma']`` None) it is the
+    refiner's loss over ``payload['y_variance']``, exactly as before, and the weighted fields are None. With them the
+    refiner minimized chi2 and its loss is chi2 per fitted row, so ``fvu`` is taken from the plain residuals of those
+    constants, and the row also gets ``wfvu`` (that loss over ``payload['y_weighted_variance']``: the weighted FVU the
+    ranking reads), ``chi2`` (over the rows the candidate was fitted on: finite y and inputs), ``ndf`` (those rows
+    minus the fitted constants) and ``chi2_ndf`` (nan when ``ndf <= 0``).
+
+    Under one bar for every point (``payload['y_uniform_sigma']``, see :meth:`FlashANSR._fit_weights`) the fit ran
+    unweighted: ``fvu`` is computed as without bars, ``wfvu`` equals it and ``chi2`` is the residual sum of squares
+    over the bar squared."""
+    loss = float(refiner._all_constants_values[0][-1])
+    sample_count = int(y.shape[0])
+    sigma = payload.get('y_sigma')
+    one_sigma = payload.get('y_uniform_sigma')
+    if sigma is None and one_sigma is None:
+        return {'fvu': FlashANSR._compute_fvu(loss, sample_count, payload['y_variance']), **_NO_WEIGHTED_FIT}
+    X_arr = np.asarray(X)
+    y_arr = np.asarray(y, dtype=float).reshape(sample_count, -1)
+    rows = np.all(np.isfinite(y_arr), axis=-1) & np.all(np.isfinite(X_arr), axis=-1)
+    n_fit = int(rows.sum())
+    ndf = n_fit - int(np.asarray(refiner._all_constants_values[0][0]).size)
+    if sigma is None:
+        fvu = FlashANSR._compute_fvu(loss, sample_count, payload['y_variance'])
+        chi2 = loss * n_fit / float(payload['y_uniform_sigma']) ** 2
+        return {'fvu': fvu, 'wfvu': fvu, 'chi2': chi2, 'ndf': ndf, 'chi2_ndf': chi2 / ndf if ndf > 0 else float('nan')}
+    try:
+        with np.errstate(all='ignore'):
+            diff = np.asarray(refiner.predict(X_arr[rows]), dtype=float).reshape(-1) - y_arr[rows, 0]
+        mse = float(np.mean(diff ** 2)) if n_fit and not np.isnan(diff).any() else float('nan')
+    except (OverflowError, TypeError, ValueError):
+        mse = float('nan')
+    chi2 = loss * n_fit
+    return {'fvu': FlashANSR._compute_fvu(mse, sample_count, payload['y_variance']),
+            'wfvu': FlashANSR._compute_fvu(loss, sample_count, payload['y_weighted_variance']),
+            'chi2': chi2, 'ndf': ndf, 'chi2_ndf': chi2 / ndf if ndf > 0 else float('nan')}
 
 
 def _refine_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -671,11 +788,19 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
     """One candidate all the way through: verbatim init, restart search, canonicalization, price,
     score and the constant ladder. Split out of :func:`_refine_candidate_worker` so a duplicate of
     the same candidate (the typed-span thaw) travels the identical path -- same handshake, same
-    canonicalization, same pricer, same ladder -- rather than a parallel copy of it."""
+    canonicalization, same pricer, same ladder -- rather than a parallel copy of it.
+
+    With error bars of y (``payload['y_sigma']``, one row per row of ``X``) every fit of the candidate is weighted --
+    the verbatim init, the restart search, the refit of a merged canonical form and the ladder -- and the row carries
+    the weighted fit's numbers beside its unweighted ``fvu`` (:func:`_fit_stats`)."""
     numpy_errors = payload.get('numpy_errors')
     numpy_state = np.geterr()
     if numpy_errors is not None:
         np.seterr(all=numpy_errors)
+    sigma = payload.get('y_sigma')
+    # The variance on the scale of the refiner's loss: var(y) for the plain residual, the weighted variance for chi2
+    # per row. The verbatim init's acceptance below compares that ratio, the FVU of the objective the fit minimized.
+    loss_variance = payload['y_variance'] if sigma is None else payload['y_weighted_variance']
 
     warning = None
     seed = payload.get('seed')
@@ -704,11 +829,12 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
                 p0_noise_kwargs=None,
                 converge_error='ignore',
                 refine_scope=payload.get('refine_scope', DEFAULT_REFINE_SCOPE),
+                y_bars=sigma,
             )
             if refiner.valid_fit:
                 verbatim_fits = list(refiner._all_constants_values)
                 verbatim_fvu = FlashANSR._compute_fvu(
-                    float(refiner.loss), int(y.shape[0]), payload['y_variance'])
+                    float(refiner.loss), int(y.shape[0]), loss_variance)
 
         # T11 is an INIT, not a replacement for the search. The gate used to be finiteness alone,
         # so any converged-but-catastrophic local optimum cancelled the 8-restart refinement:
@@ -733,6 +859,7 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
                 p0_noise_kwargs=payload['p0_noise_kwargs'],
                 converge_error=payload['converge_error'],
                 refine_scope=payload.get('refine_scope', DEFAULT_REFINE_SCOPE),
+                y_bars=sigma,
             )
             if verbatim_fits:
                 # Keep the BETTER of the two, never the last one: `fit` resets the fit list, so
@@ -773,10 +900,9 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
         simplipy_engine, refiner, expression_as_fitted, X,
         n_variables=int(payload['n_variables']), refine_scope=payload.get('refine_scope', DEFAULT_REFINE_SCOPE),
         y=y, method=payload['method'], p0_noise=payload['p0_noise'], p0_noise_kwargs=payload['p0_noise_kwargs'],
-        n_restarts=payload['n_restarts'], seed=payload.get('seed'))
-    loss = float(refiner._all_constants_values[0][-1])
-    sample_count = int(y.shape[0])
-    fvu = FlashANSR._compute_fvu(loss, sample_count, payload['y_variance'])
+        n_restarts=payload['n_restarts'], seed=payload.get('seed'), y_bars=sigma)
+    stats = _fit_stats(payload, refiner, X, y)
+    fvu = stats['fvu']
     if canonicalized:
         payload['expression'] = canonical_expression
         payload['constant_count'] = 0
@@ -802,6 +928,12 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
     # at simplify_mode: permissive.
     mdl: float | None = _price_realized(simplipy_engine, refiner, expression_tokens)
     coded = _coded_fit(payload, fvu)
+    if stats['wfvu'] is not None:
+        # the ranking reads the weighted FVU (scoring.ranking_fvu); `fvu` stays the unweighted one, for display
+        coded.update(_coded_weighted_fit(payload, stats['wfvu']))
+        coded.update({'chi2': stats['chi2'], 'ndf': stats['ndf'], 'chi2_ndf': stats['chi2_ndf']})
+    else:
+        coded.update(_NO_WEIGHTED_FIT)
     score = score_row(
         {'fvu': fvu, **coded, 'expression': expression_tokens, 'constant_count': constant_count,
          'log_prob': payload.get('log_prob'), 'mdl': mdl},
@@ -923,7 +1055,9 @@ class Generation:
     ``raw_beams`` are the deduplicated draws as token ids (prompt prefix included), ``log_probs``
     their summed token log-likelihoods; ``X`` / ``y`` the support set the model read (numpy, padded
     to the model's width); ``memory`` the encoder memory the decoder attended to (the learned null
-    memory under ``guidance_weight=0``); ``prompt_prefix`` the prompt the draws continued.
+    memory under ``guidance_weight=0``); ``prompt_prefix`` the prompt the draws continued; ``y_err`` the error bars
+    of y as given to ``fit(y_err=)``, ``(n_points, 2)`` lower and upper per row of ``y`` (None without), which the
+    refinement phase weights the fit with under ``RefineConfig.error_weights='auto'``.
     """
     raw_beams: list
     log_probs: list
@@ -939,6 +1073,7 @@ class Generation:
     generation_time: float
     draws: int
     seed: int | None = None
+    y_err: np.ndarray | None = None
 
 
 @dataclass
@@ -1625,6 +1760,10 @@ class FlashANSR(BaseEstimator):
         return self.refine.numpy_errors
 
     @property
+    def error_weights(self) -> ErrorWeights:
+        return self.refine.error_weights
+
+    @property
     def prune_constant_budget(self) -> float:
         return self.refine.prune_constant_budget
 
@@ -2169,6 +2308,12 @@ class FlashANSR(BaseEstimator):
             'n_rows': payload.get('n_rows'),
             'coverage': float(payload.get('coverage', 1.0)),
             'fvu_all': float(payload.get('fvu_all', payload['fvu'])),
+            # the weighted fit under error bars of y: the ranking reads `wfvu` / `wfvu_all` in place of the two above
+            'wfvu': payload.get('wfvu'),
+            'wfvu_all': payload.get('wfvu_all'),
+            'chi2': payload.get('chi2'),
+            'ndf': payload.get('ndf'),
+            'chi2_ndf': payload.get('chi2_ndf'),
             'score': payload['score'],
             'expression': payload['expression'],
             'constant_count': int(payload.get('constant_count', self._count_constants(payload['expression']))),
@@ -2287,11 +2432,30 @@ class FlashANSR(BaseEstimator):
             it is a ``FIT_FAILED`` row of the ledger.
         verbose : bool, optional
             Progress bars and the refiner's convergence warnings.
+        x_err, y_err : optional
+            Error bars of the inputs and of the target. Each is None, a symmetric bar (a scalar, per column or per
+            point) or a ``(lower, upper)`` tuple of those (:func:`flash_ansr.data.error_bars.bars_from_user`); a bar
+            is the distance from the observed value to the edge of its 68 % interval. A model built with
+            ``encoder_error_bars`` reads both; a model without it refuses them.
+
+            ``y_err`` also weights the constant fit and the ranking when ``RefineConfig.error_weights`` is
+            ``'auto'`` (the default). Each residual is divided by the bar on its side: the upper bar where the
+            candidate lies above the point, the lower bar where it lies below, and the other side where that one is
+            zero or missing (an empty bin of a counting histogram has a lower bar of 0). The constants minimize chi2,
+            the ranking's fit term is the weighted FVU (``Candidate.wfvu``: chi2 over the weighted variance of y)
+            with the description length on top unchanged, and each candidate reports ``chi2``, ``ndf`` and
+            ``chi2_ndf``. ``Candidate.fvu`` stays the unweighted FVU. A scalar bar weights every point alike and
+            changes neither the constants nor the order. ``error_weights='off'`` fits and ranks unweighted, and the
+            bars reach the encoder only.
+
+            ``x_err`` is not propagated into the fit: it reaches the encoder only. For binned data an x bar is a bin
+            width, which an effective-variance term would treat as a measurement error of x.
 
         Raises
         ------
         ValueError
-            If ``y`` has more than one output dimension or ``X`` carries non-finite values.
+            If ``y`` has more than one output dimension, ``X`` carries non-finite values, or, under weighting,
+            a row with a finite y has no usable bar of y on either side (both zero, NaN or missing).
         ConvergenceError
             Under ``on_empty='raise'``, when no candidate fitted.
         """
@@ -2369,6 +2533,11 @@ class FlashANSR(BaseEstimator):
                 n_rows=None if r.get('n_rows') is None else int(r['n_rows']),
                 coverage=float(r.get('coverage', 1.0)),
                 fvu_all=float(r.get('fvu_all', r.get('fvu', float('nan')))),
+                wfvu=_optional_float(r.get('wfvu')),
+                wfvu_all=_optional_float(r.get('wfvu_all')),
+                chi2=_optional_float(r.get('chi2')),
+                ndf=None if r.get('ndf') is None else int(r['ndf']),
+                chi2_ndf=_optional_float(r.get('chi2_ndf')),
             ))
         return FitResult(
             candidates=candidates,
@@ -2416,6 +2585,10 @@ class FlashANSR(BaseEstimator):
             sampling (best-effort on a GPU, whose kernels are not bitwise reproducible).
         verbose : bool, optional
             Progress bars.
+        x_err, y_err : optional
+            Error bars, as in :meth:`fit`. The y bars travel in the :class:`Generation` for the refinement phase;
+            under ``RefineConfig.error_weights='auto'`` a y bar the weighted fit cannot use is refused here, before
+            the encoder runs.
         """
         if len(X.shape) == 1:
             X = X.reshape(-1, 1)
@@ -2538,6 +2711,11 @@ class FlashANSR(BaseEstimator):
             # Concatenate x and y along the feature dimension; a model built with encoder_error_bars also reads each
             # coordinate's lower and upper bar (NaN = none given). Bars without such a model are refused, not dropped.
             bars = bars_from_user(x_err, y_err, int(X.shape[0]), n_input_columns)
+            y_bars = None if (bars is None or y_err is None) else bars[:, -1].copy()
+            if y_bars is not None and self.error_weights == 'auto':
+                # The weighted fit divides every residual by its bar: an unusable bar is refused before the encoder
+                # pass, with the count of such rows (the refinement phase resolves the same bars again).
+                y_sigma(y_bars, y.detach().cpu().numpy())
             err_tensor = None
             if bars is not None:
                 padded = np.full((bars.shape[0], int(X.shape[1]) + 1, 2), np.nan)
@@ -2613,7 +2791,28 @@ class FlashANSR(BaseEstimator):
             generation_time=generation_time,
             draws=resolved_draws,
             seed=seed,
+            y_err=y_bars,
         )
+
+    def _fit_weights(self, gs: "Generation") -> dict[str, Any]:
+        """The job-payload entries of the weighted fit for one problem: ``y_sigma``, the ``(n, 2)`` per-row sigma
+        of each residual sign (:func:`flash_ansr.refine.y_sigma`, one row per row of ``gs.y``), and
+        ``y_weighted_variance``, the weighted FVU's normaliser over every row with a finite y
+        (:func:`flash_ansr.refine.weighted_variance`). Both None when the fit is unweighted: no y bars, or
+        ``RefineConfig.error_weights='off'``. Every refinement path reads them from its job payload.
+
+        One bar for every point (:func:`flash_ansr.refine.uniform_sigma`: a scalar, or equal bars) weights every
+        residual alike, so the weighted fit and ranking are the unweighted ones: the jobs then run unweighted, bit for
+        bit as without bars, and carry that bar as ``y_uniform_sigma``, from which each row gets its chi2 (the
+        residual sum of squares over the bar squared) and a weighted FVU equal to its FVU (:func:`_fit_stats`)."""
+        y_err = getattr(gs, 'y_err', None)
+        if y_err is None or self.error_weights == 'off':
+            return {'y_sigma': None, 'y_weighted_variance': None, 'y_uniform_sigma': None}
+        sigma = y_sigma(y_err, gs.y)
+        one_sigma = uniform_sigma(sigma)
+        if one_sigma is not None:
+            return {'y_sigma': None, 'y_weighted_variance': None, 'y_uniform_sigma': one_sigma}
+        return {'y_sigma': sigma, 'y_weighted_variance': weighted_variance(gs.y, sigma), 'y_uniform_sigma': None}
 
     @property
     def _ladder_bounded(self) -> bool:
@@ -2666,6 +2865,7 @@ class FlashANSR(BaseEstimator):
         if ladder is None:
             return
         weights = self.ranking.weights_for(gs.n_points)
+        fit_weights = self._fit_weights(gs)
         entries = sorted((r for r in results if np.isfinite(float(r.get('score', np.nan)))), key=lambda r: float(r['score']))
         if not entries:
             return
@@ -2691,6 +2891,7 @@ class FlashANSR(BaseEstimator):
                     'converge_error': converge_error,
                     'numpy_errors': self.numpy_errors,
                     'y_variance': gs.y_variance,
+                    **fit_weights,
                     'ranking_weights': weights,
                     'seed': _candidate_refine_seed(refine_seed, entry.get('raw_beam') or entry.get('expression', [])),
                 })
@@ -2721,6 +2922,10 @@ class FlashANSR(BaseEstimator):
             allow_empty: bool = False) -> "_RefineOutcome":
         """CPU refinement phase of :meth:`fit`: build jobs, fit constants, prune, compile.
 
+        Under error bars of y (``gen_state.y_err``, ``RefineConfig.error_weights='auto'``) every job carries the
+        weighted fit's sigma (:meth:`_fit_weights`), whichever executor runs it (serial, the per-call fork pool, the
+        persistent pool) and whatever it is (a draw, a pruning variant, a pool-bound ladder pass).
+
         Operates on LOCAL state and returns a FitResult; writes NOTHING to ``self``. With
         ``prune_constant_budget == 0`` it touches no GPU at all. NOTE: not yet overlap-SAFE on its
         own -- ``_RefinementContext`` sets a module global for fork-COW that two concurrent calls
@@ -2730,6 +2935,8 @@ class FlashANSR(BaseEstimator):
         results: list[Result] = []
         refinement_time = 0.0
         input_dim = gs.X.shape[1]
+        # Error bars of y weight every fit below and the ranking: one entry set, shared by every job.
+        fit_weights = self._fit_weights(gs)
 
         beams = [self.flash_ansr_model.tokenizer.extract_expression_from_beam(raw_beam)[0] for raw_beam in gs.raw_beams]
 
@@ -2800,6 +3007,7 @@ class FlashANSR(BaseEstimator):
                 'converge_error': converge_error,
                 'numpy_errors': self.numpy_errors,
                 'y_variance': gs.y_variance,
+                **fit_weights,
                 'ranking_weights': self.ranking.weights_for(gs.n_points),
                 'complexity': gs.complexity,
             }
@@ -2975,6 +3183,7 @@ class FlashANSR(BaseEstimator):
                                 'converge_error': converge_error,
                                 'numpy_errors': self.numpy_errors,
                                 'y_variance': gs.y_variance,
+                                **fit_weights,
                                 'ranking_weights': self.ranking.weights_for(gs.n_points),
                                 'complexity': gs.complexity,
                             }

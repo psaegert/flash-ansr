@@ -188,11 +188,18 @@ def ranking_fvu(result: Mapping[str, Any]) -> Any:
     and this returns ``fvu_all ** coverage``, whose ``log10`` is that term, so the scalar score and a ``pareto``
     front read the same quantity. ``fvu`` stays the FVU on the candidate's own rows, which is what is shown.
     A row without ``coverage``, or at coverage 1, is read exactly as before: its ``fvu``.
+
+    A row fitted under error bars of y carries ``wfvu`` (not None): the weighted FVU, chi2 over the weighted
+    variance of y (:func:`flash_ansr.refine.weighted_variance`), on the candidate's own rows, and ``wfvu_all``, its
+    chi2 per row over the weighted variance of all rows. The ranking then reads those two in place of ``fvu`` and
+    ``fvu_all``, under the same coverage rule: a row the candidate cannot predict is coded at the weighted variance.
+    ``fvu`` stays the unweighted FVU, for display.
     """
+    fvu_key, fvu_all_key = ('fvu', 'fvu_all') if result.get('wfvu') is None else ('wfvu', 'wfvu_all')
     coverage = result.get('coverage')
     if coverage is None or float(coverage) >= 1.0:
-        return result.get('fvu', np.nan)
-    fvu_all = result.get('fvu_all')
+        return result.get(fvu_key, np.nan)
+    fvu_all = result.get(fvu_all_key)
     if fvu_all is None:
         return float('nan')
     value = float(fvu_all)
@@ -205,7 +212,8 @@ def ranking_fvu(result: Mapping[str, Any]) -> Any:
 #: `n_typed_literals` are counted on the EMITTED one. That is deliberate (RANKING_SPEC.md section 3):
 #: the two spellings answer different questions, and mixing them silently would be the bug.
 RANKING_METRICS: dict[str, Any] = {
-    'fvu': ranking_fvu,   # the FVU on the candidate's rows, or the two-part code over all rows (missing inputs)
+    # the FVU on the candidate's rows, or the two-part code over all rows (missing inputs); weighted under error bars
+    'fvu': ranking_fvu,
     # BITS, converted from the milli-bit price the row stores, so every weight in `weighted` mode
     # is per natural unit (a node, a constant, a bit, a nat).
     'mdl': lambda r: (None if r.get('mdl') is None else float(r['mdl']) / MILLIBITS_PER_BIT),
@@ -421,7 +429,7 @@ def resolve_ranking(
 def score_row(result: Mapping[str, Any], weights: Mapping[str, float]) -> float:
     """The scalar score of one result row under `weights` (the `effective_weights` of a resolved
     `mdl` or `weighted` ranking): ``log10(fvu) + sum_k w_k * m_k``, where ``fvu`` is :func:`ranking_fvu` (the row's
-    ``fvu`` unless it was fitted on part of the rows).
+    ``fvu`` unless it was fitted on part of the rows or under error bars of y).
 
     Routed through :func:`score_from_fvu` for the four terms it knows (nodes, constants,
     likelihood, mdl) so the frozen 0.13 behaviour -- the eps floor, +inf for a non-finite or

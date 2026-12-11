@@ -2,7 +2,8 @@
 
 The :class:`Refiner` takes an expression skeleton with constant placeholders and optimizes those
 constants against ``(X, y)`` data using SciPy least-squares / minimize backends, raising
-:class:`ConvergenceError` when no restart converges.
+:class:`ConvergenceError` when no restart converges. Given error bars of y it fits by weighted least
+squares instead (:func:`y_sigma`, :func:`weighted_residual`).
 """
 import importlib
 import re
@@ -13,7 +14,7 @@ import warnings
 
 import numpy as np
 import torch
-from scipy.optimize import curve_fit, minimize, OptimizeWarning, least_squares
+from scipy.optimize import curve_fit, minimize, OptimizeWarning, least_squares, leastsq
 
 from simplipy import SimpliPyEngine
 
@@ -37,20 +38,139 @@ def used_columns(expression: Sequence[Any]) -> set[int]:
     return {int(match.group(1)) - 1 for token in expression if (match := _VARIABLE_TOKEN.match(str(token)))}
 
 
-def candidate_view(expression: Sequence[Any], X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The rows a candidate can be fitted on when some input values are missing (NaN): those where y and every
-    variable the candidate reads are present. A NaN left in a column it does not read becomes 0.0, so it never
-    reaches an expression. Returns ``(X, y)`` unchanged when X has no NaN."""
+def candidate_rows(expression: Sequence[Any], X: np.ndarray, y: np.ndarray) -> np.ndarray | None:
+    """The row mask of :func:`candidate_view`: the rows where y and every variable the candidate reads are present.
+    ``None`` when X has no NaN (every row)."""
     X = np.asarray(X)
     if not np.isnan(X).any():
-        return X, y
+        return None
     used = sorted(k for k in used_columns(expression) if k < X.shape[1])
     rows = np.all(np.isfinite(np.asarray(y).reshape(len(X), -1)), axis=-1)
     if used:
         rows &= np.all(np.isfinite(X[:, used]), axis=-1)
+    return rows
+
+
+def candidate_view(expression: Sequence[Any], X: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The rows a candidate can be fitted on when some input values are missing (NaN): those where y and every
+    variable the candidate reads are present (:func:`candidate_rows`). A NaN left in a column it does not read
+    becomes 0.0, so it never reaches an expression. Returns ``(X, y)`` unchanged when X has no NaN."""
+    X = np.asarray(X)
+    rows = candidate_rows(expression, X, y)
+    if rows is None:
+        return X, y
     X = X[rows].copy()
     X[np.isnan(X)] = 0.0
     return X, np.asarray(y)[rows]
+
+
+#: Whether the error bars of y weight the constant fit and the ranking (``RefineConfig.error_weights``): ``'auto'``
+#: weights whenever ``fit(y_err=)`` gives bars, ``'off'`` never (the bars then reach the encoder only).
+ErrorWeights = Literal['auto', 'off']
+ERROR_WEIGHTS: tuple[str, ...] = ('auto', 'off')
+
+
+def as_y_bars(y_bars: Any, n: int) -> np.ndarray:
+    """``(n, 2)`` lower and upper bars of y from a scalar (one bar for every point), a per-point ``(n,)`` symmetric
+    bar or an ``(n, 2)`` array of ``[lower, upper]`` per point (the y part of
+    :func:`flash_ansr.data.error_bars.bars_from_user`). Copies."""
+    bars = np.asarray(y_bars, dtype=np.float64)
+    if bars.ndim == 0:
+        return np.full((n, 2), float(bars))
+    if bars.shape == (n,):
+        return np.stack([bars, bars], axis=1)
+    if bars.shape == (n, 2):
+        return bars.copy()
+    raise ValueError(f"y_bars: expected a scalar, ({n},) or ({n}, 2) [lower, upper], got shape {bars.shape}")
+
+
+def y_sigma(y_bars: Any, y: np.ndarray) -> np.ndarray:
+    """The sigma a weighted fit divides each residual by: ``(n, 2)``, per row the sigma for a model at or below the
+    point (column 0) and for a model above it (column 1).
+
+    A model below the point faces the point's lower bar, a model above it the upper bar. Where that bar is not usable
+    (zero, NaN or missing: an empty bin of a Poisson histogram has a lower bar of 0), the other side's bar is used.
+    The normalized residual ``(f - y) / sigma`` is then continuous at ``f = y``, where it is 0 on either side, so it
+    works inside a least-squares residual function (:func:`weighted_residual`).
+
+    Every row with a finite y needs at least one usable side (finite and > 0); a ValueError names the count of rows
+    without one. A row with a non-finite y is not fitted and gets NaN. ``y_bars`` is anything :func:`as_y_bars`
+    reads; a negative bar is refused.
+    """
+    y_flat = np.asarray(y, dtype=np.float64)
+    n = int(y_flat.shape[0])
+    finite_y = np.all(np.isfinite(y_flat.reshape(n, -1)), axis=-1)
+    bars = as_y_bars(y_bars, n)
+    if np.any(bars < 0.0):
+        raise ValueError("error bars must be non-negative (NaN marks a point without a bar)")
+    lower, upper = bars[:, 0], bars[:, 1]
+    lower_ok = np.isfinite(lower) & (lower > 0.0)
+    upper_ok = np.isfinite(upper) & (upper > 0.0)
+    unusable = finite_y & ~lower_ok & ~upper_ok
+    if unusable.any():
+        raise ValueError(
+            f"y_err: {int(unusable.sum())} row(s) with a finite y have no usable error bar (both sides zero, NaN or "
+            f"missing), and the weighted fit divides each residual by its bar. Give those rows a positive bar on at "
+            f"least one side, or set RefineConfig(error_weights='off') to fit without weights (the bars then reach "
+            f"the encoder only).")
+    sigma = np.stack([np.where(lower_ok, lower, upper), np.where(upper_ok, upper, lower)], axis=1)
+    sigma[~finite_y] = np.nan
+    return sigma
+
+
+def uniform_sigma(sigma: np.ndarray | None) -> float | None:
+    """The one sigma of every row when :func:`y_sigma` gives each row with a finite y the same sigma on both sides (a
+    scalar error bar, or equal per-point bars), else None. Weighting by it divides every squared residual by the same
+    ``sigma ** 2``: the weighted fit is the unweighted one, and chi2 is the residual sum of squares over ``sigma ** 2``."""
+    if sigma is None:
+        return None
+    rows = np.asarray(sigma, dtype=np.float64)
+    rows = rows[np.all(np.isfinite(rows), axis=-1)]
+    if rows.size == 0 or not np.all(rows == rows.flat[0]):
+        return None
+    return float(rows.flat[0])
+
+
+def weighted_residual(diff: np.ndarray, sigma: np.ndarray) -> np.ndarray:
+    """The normalized residual ``(f - y) / sigma`` for ``diff = f - y`` and :func:`y_sigma`'s ``(n, 2)`` sigma: the
+    upper side's sigma where the model lies above the point (``diff > 0``), the lower side's elsewhere."""
+    return diff / np.where(diff > 0, sigma[:, 1], sigma[:, 0])
+
+
+def weighted_variance(y: np.ndarray, sigma: np.ndarray) -> float:
+    """The weighted FVU's normaliser per row: the mean over the rows with a finite y of
+    ``((y_i - ybar_w) / sigma_bar_i) ** 2``, where ``sigma_bar_i`` is the mean of the row's two sides of
+    :func:`y_sigma` (the mean of the usable bars) and ``ybar_w`` the mean of y weighted by ``1 / sigma_bar ** 2``.
+
+    The weighted analogue of ``var(y)``: a candidate's weighted FVU is its chi2 per row over this, and with one bar
+    for every point this is ``var(y) / bar ** 2``, so the weighted FVU equals the unweighted one. NaN with fewer
+    than two such rows."""
+    y_flat = np.asarray(y, dtype=np.float64).reshape(-1)
+    sigma = np.asarray(sigma, dtype=np.float64)
+    sigma_bar = 0.5 * (sigma[:, 0] + sigma[:, 1])
+    rows = np.isfinite(y_flat) & np.isfinite(sigma_bar)
+    if int(rows.sum()) <= 1:
+        return float('nan')
+    y_rows, s_rows = y_flat[rows], sigma_bar[rows]
+    w = 1.0 / s_rows ** 2
+    y_mean = float(np.sum(w * y_rows) / np.sum(w))
+    return float(np.mean(((y_rows - y_mean) / s_rows) ** 2))
+
+
+def _levenberg_marquardt(residuals: Callable[[np.ndarray], np.ndarray], p0: np.ndarray,
+                         optimizer_kwargs: dict) -> tuple[np.ndarray, np.ndarray]:
+    """``curve_fit_lm`` for a weighted fit: MINPACK's Levenberg-Marquardt (``scipy.optimize.leastsq``, the routine
+    ``curve_fit`` runs for ``method='lm'``) on the given residual function, the normalized residual (or, under one
+    sigma for every row, the plain one). ``curve_fit`` takes one fixed ``sigma`` per point and cannot follow a sigma
+    that depends on the residual's sign, so it is called on the residual function instead. Fails as ``curve_fit``
+    does (RuntimeError) when MINPACK finds no solution. The covariance is ``(J^T J)^-1`` of that residual (for the
+    normalized one ``curve_fit``'s with ``absolute_sigma=True``), inf where singular."""
+    popt, cov_x, _info, message, status = leastsq(residuals, p0, full_output=True, **optimizer_kwargs)
+    if status not in (1, 2, 3, 4):
+        raise RuntimeError(f"Optimal parameters not found: {message}")
+    popt = np.atleast_1d(np.asarray(popt, dtype=float))
+    pcov = np.full((popt.size, popt.size), np.inf) if cov_x is None else np.asarray(cov_x)
+    return popt, pcov
 
 
 def fit_sort_key(fit: tuple) -> tuple[bool, float]:
@@ -391,7 +511,8 @@ class Refiner:
             no_constants_error: Literal['raise', 'ignore'] = 'ignore',
             optimizer_kwargs: dict | None = None,
             converge_error: Literal['raise', 'ignore'] = 'ignore',
-            refine_scope: RefineScope = DEFAULT_REFINE_SCOPE) -> 'Refiner':
+            refine_scope: RefineScope = DEFAULT_REFINE_SCOPE,
+            y_bars: Any = None) -> 'Refiner':
         '''
         Fit the constants of the expression to the data
 
@@ -439,6 +560,18 @@ class Refiner:
             every placeholder plus every spelled literal a constant optimizer can move; typed
             literals (pow exponents, rootn indices) stay verbatim. ``'placeholders'``: only the
             placeholder slots. ``'all'``: every literal, typed ones included.
+        y_bars : float or np.ndarray, optional
+            Error bars of y for a weighted fit: a scalar, a per-point ``(n,)`` bar or an ``(n, 2)`` array of
+            ``[lower, upper]`` per point (:func:`as_y_bars`). Each residual is divided by the bar on its side
+            (:func:`y_sigma`: the upper bar where the model lies above the point, the lower bar elsewhere, the other
+            side where that one is zero or missing), so the constants minimize chi2, and every fit's loss is chi2
+            over the fitted rows divided by their count. Per method: ``curve_fit_lm`` runs MINPACK's
+            Levenberg-Marquardt (``scipy.optimize.leastsq``, the routine ``curve_fit`` runs) on the normalized
+            residual, ``least_squares_*`` take the normalized residual as their residual and ``minimize_*`` minimize
+            its mean square. One bar for every row (a scalar) only scales chi2: the optimizer then runs on the plain
+            residual, so the constants are exactly those of a fit without bars, and the loss is still chi2 per row.
+            Raises ValueError when a row with a finite y has no usable bar on either side.
+            ``None`` (default): unweighted least squares, the loss is the mean squared residual.
 
         Returns
         -------
@@ -450,6 +583,15 @@ class Refiner:
         y = np.asarray(y)
         if y.ndim == 1:
             y = y.reshape(-1, 1)
+        # Weighted least squares: the per-row sigma of each residual sign, (n, 2); None fits unweighted.
+        sigma = None if y_bars is None else y_sigma(y_bars, y)
+        # One sigma for every fitted row (uniform_sigma): the losses below are the plain ones, so the restarts are
+        # compared and ranked exactly as in an unweighted fit, and they are put on the chi2 scale (over sigma**2)
+        # only once ranked. Dividing first could round two nearly equal losses into a tie and pick another restart.
+        one_sigma = None
+        if sigma is not None:
+            one_sigma = uniform_sigma(sigma[np.all(np.isfinite(y), axis=-1) & np.all(np.isfinite(np.asarray(X)), axis=-1)])
+        loss_sigma = None if one_sigma is not None else sigma
         self._initialize_expression(expression, X.shape[1], refine_scope)
 
         def pred_function(X: np.ndarray, *constants: np.ndarray | None) -> np.ndarray:
@@ -494,12 +636,16 @@ class Refiner:
             _r1 = np.all(np.isfinite(y), axis=-1) & np.all(np.isfinite(X), axis=-1)
             try:
                 diff = pred_function(X[_r1]) - y[_r1, 0]
+                if loss_sigma is not None:
+                    diff = weighted_residual(diff, loss_sigma[_r1])
                 if np.isnan(diff).any():
                     self.loss = np.nan
                 else:
                     self.loss = np.mean(diff ** 2)  # type: ignore
             except OverflowError:
                 self.loss = np.nan
+            if one_sigma is not None:
+                self.loss = self.loss / one_sigma ** 2
 
             self._all_constants_values.append((constants_values, constants_cov, self.loss))  # type: ignore
             # A constant-free candidate IS a completed fit: judge it by its loss. This
@@ -517,13 +663,16 @@ class Refiner:
 
         for _ in range(n_restarts):
             try:
-                constants, constants_cov = self._fit(pred_function, X, y, p0, p0_noise, p0_noise_kwargs, method, no_constants_error, optimizer_kwargs)
+                constants, constants_cov = self._fit(pred_function, X, y, p0, p0_noise, p0_noise_kwargs, method, no_constants_error, optimizer_kwargs,
+                                                     sigma=sigma)
             except (ConvergenceError, OverflowError):
                 self._all_constants_values.append((np.array([]), np.array([]), np.nan))
                 continue
 
             try:
                 diff = pred_function(X[_r1], *constants) - y[_r1, 0]
+                if loss_sigma is not None:
+                    diff = weighted_residual(diff, loss_sigma[_r1])
                 if np.isnan(diff).any():
                     loss = np.nan
                 else:
@@ -540,6 +689,11 @@ class Refiner:
                 filtered_constants.append((constants, constants_cov, loss))
 
         self._assign_fits(filtered_constants)
+        if one_sigma is not None:
+            # ranked on the plain losses above; now chi2 per row, in the same order (division keeps it)
+            self._all_constants_values = [(constants, constants_cov, loss / one_sigma ** 2)
+                                          for constants, constants_cov, loss in self._all_constants_values]
+            self.loss = self.loss / one_sigma ** 2
 
         if not self.valid_fit and converge_error == 'raise':
             raise ConvergenceError(f"The optimization did not converge after {n_restarts} restarts")
@@ -564,7 +718,8 @@ class Refiner:
                 'least_squares_dogbox',
             ] = 'curve_fit_lm',
             no_constants_error: Literal['raise', 'ignore'] = 'ignore',
-            optimizer_kwargs: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
+            optimizer_kwargs: dict | None = None,
+            sigma: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         '''
         Fit the constants of the expression to the data
 
@@ -601,6 +756,11 @@ class Refiner:
             - 'ignore': Ignore the error
         optimizer_kwargs : dict, optional
             Keyword arguments for the optimizer
+        sigma : np.ndarray, optional
+            :func:`y_sigma`'s ``(n, 2)`` per-row sigma: fit the normalized residual (:func:`weighted_residual`)
+            instead of the plain one. One sigma for every fitted row only scales the objective, so the fit then
+            runs the unweighted optimizer path and only the covariance is put on the weighted scale. ``None``:
+            unweighted.
         '''
 
         if len(self.constants_symbols) == 0:
@@ -675,15 +835,33 @@ class Refiner:
             valid_mask = np.all(np.isfinite(y), axis=-1) & np.all(np.isfinite(X), axis=-1)
             X_valid = X[valid_mask]
             y_valid = y[valid_mask]
+            sigma_valid = None if sigma is None else sigma[valid_mask]
+            # One sigma for every row (a scalar error bar) scales the objective by 1 / sigma**2 and moves no optimum.
+            # The fit then takes the unweighted optimizer path, so its constants are bit for bit those of a fit
+            # without bars (the ranking prices the realized constants down to their last bits), and only the
+            # covariance is put on the weighted scale after the fit.
+            one_sigma = uniform_sigma(sigma_valid)
+            if one_sigma is not None:
+                sigma_valid = None
 
             # Ignore OptimizeWarning warnings
             warnings.filterwarnings("ignore", category=OptimizeWarning)
 
-            def objective(p: np.ndarray) -> float:
-                return np.mean((pred_function(X_valid, *p) - y_valid.flatten()) ** 2)
+            if sigma_valid is None:
+                def objective(p: np.ndarray) -> float:
+                    return np.mean((pred_function(X_valid, *p) - y_valid.flatten()) ** 2)
 
-            def residuals(p: np.ndarray) -> np.ndarray:
-                return pred_function(X_valid, *p) - y_valid.flatten()
+                def residuals(p: np.ndarray) -> np.ndarray:
+                    return pred_function(X_valid, *p) - y_valid.flatten()
+            else:
+                # Weighted: the residual normalized by the bar on its side, the same quantity for every method.
+                y_flat = y_valid.flatten()
+
+                def residuals(p: np.ndarray) -> np.ndarray:
+                    return weighted_residual(pred_function(X_valid, *p) - y_flat, sigma_valid)
+
+                def objective(p: np.ndarray) -> float:
+                    return np.mean(residuals(p) ** 2)
 
             def _safe_matrix(mat: Any) -> np.ndarray:
                 if mat is None:
@@ -696,6 +874,10 @@ class Refiner:
                     return np.asarray([])
 
             match method:
+                case 'curve_fit_lm' if sigma_valid is not None or one_sigma is not None:
+                    # MINPACK on the residual itself: the routine and iterates curve_fit runs, with the covariance
+                    # unscaled by the residual variance (rescaled to absolute below under one sigma)
+                    popt, pcov = _levenberg_marquardt(residuals, p0, optimizer_kwargs)
                 case 'curve_fit_lm':
                     popt, pcov = curve_fit(pred_function, X_valid, y_valid.flatten(), p0, **optimizer_kwargs)
                 case 'minimize_bfgs':
@@ -724,6 +906,11 @@ class Refiner:
                     pcov = _safe_matrix(getattr(res, 'jac', None))
                 case _:
                     raise ValueError(f"Unknown optimization method: {method}")
+
+            if one_sigma is not None:
+                # what the normalized residual would have given: its Jacobian is the plain one over sigma (the
+                # matrix least_squares_* keep), its inverse curvature (curve_fit_lm, minimize_*) times sigma**2
+                pcov = np.asarray(pcov) / one_sigma if method.startswith('least_squares') else np.asarray(pcov) * one_sigma ** 2
 
         except (RuntimeError, TypeError, ValueError) as exc:
             raise ConvergenceError("The optimization did not converge") from exc

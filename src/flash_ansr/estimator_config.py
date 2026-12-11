@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Literal, Mapping
 
 from flash_ansr.refine import (RefineScope, TypedSpanPolicy, DEFAULT_REFINE_SCOPE, DEFAULT_TYPED_SPAN_POLICY,
-                               TYPED_SPAN_POLICIES)
+                               TYPED_SPAN_POLICIES, ERROR_WEIGHTS, ErrorWeights)
 from flash_ansr.scoring import RankingConfig, resolve_ranking
 from flash_ansr.spelling import ConstantLadderConfig
 from flash_ansr.utils.cpus import available_cores
@@ -39,7 +39,10 @@ class RefineConfig:
     the post-fit re-spelling (``True`` = defaults, ``False``/``None`` = off, a mapping overrides);
     ``prune_constant_budget`` how many top candidates (count, or a fraction in (0, 1]) get
     constant-pruning variants; ``numpy_errors`` the floating-point error policy in force during
-    refinement.
+    refinement; ``error_weights`` whether error bars of y (``fit(y_err=)``) weight the constant fit and
+    the ranking: ``'auto'`` (default) weights whenever bars are given (chi2 fit, weighted FVU in the
+    ranking, ``chi2`` / ``ndf`` on every candidate; see :meth:`FlashANSR.fit`), ``'off'`` fits and ranks
+    unweighted, so the bars reach the encoder only.
     """
 
     method: RefinerMethod = 'curve_fit_lm'
@@ -51,6 +54,7 @@ class RefineConfig:
     constant_ladder: Mapping[str, Any] | bool | None = True
     prune_constant_budget: float = 0.0
     numpy_errors: Literal['ignore', 'warn', 'raise', 'call', 'print', 'log'] | None = 'ignore'
+    error_weights: ErrorWeights = 'auto'
 
     def __post_init__(self) -> None:
         if self.method not in REFINER_METHODS:
@@ -65,6 +69,8 @@ class RefineConfig:
             raise ValueError(f"RefineConfig.typed_spans must be one of {TYPED_SPAN_POLICIES}; got {self.typed_spans!r}")
         if self.numpy_errors is not None and self.numpy_errors not in NUMPY_ERROR_POLICIES:
             raise ValueError(f"RefineConfig.numpy_errors must be one of {NUMPY_ERROR_POLICIES} or None; got {self.numpy_errors!r}")
+        if self.error_weights not in ERROR_WEIGHTS:
+            raise ValueError(f"RefineConfig.error_weights must be one of {ERROR_WEIGHTS}; got {self.error_weights!r}")
         budget = float(self.prune_constant_budget)
         if budget < 0.0:
             raise ValueError(f"RefineConfig.prune_constant_budget must be >= 0; got {self.prune_constant_budget!r}")
