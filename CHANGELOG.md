@@ -119,8 +119,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 - **Attention options that no model uses.** Exclusive self-attention (`decoder_use_xsa_self_attn`) and the decoder's
   attention output gates (`decoder_self_attn_gate`, `decoder_cross_attn_gate`) are removed. A model config that sets
-  one of them to true is refused with a message that names it; flash-ansr 0.20.2 is the last release that builds them. Set
-  to false, as older configs write them, the keys are ignored.
+  one of them to true is refused with a message that names it; flash-ansr 0.20.2 is the last release that builds
+  them. Set to false, as older configs write them, the keys are ignored.
 - **The value-prediction verbs** `predict_constants`, `predict_y` and `predict_complexity`, and the value
   distributions they returned (`ValueDistribution`, `ComplexityDistribution`).
 - **The `emission` option** of the sampling configs and `HybridConfig`, and **the mask modes** it selected
@@ -128,9 +128,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`constrain_ieee754`**, the decode-time grammar over `<ieee754>` spans (`flash_ansr.decoding.constrained`).
 - **Hypothesized complexity**: `complexity_block.p_hypothesize`, the `<hypothesize>` boundary and
   `complexity_prefix(hypothesize=...)`. The stated complexity stays.
-- **The training stream's `predict_y`, residual, mask and noise blocks** (`predict_y_block`, `residual_block`,
-  `mask_block`, `noise_block`), and the per-point `residual` batch key, which no trainer read.
-- **`compute.fused_qk_norm`**: no model has QK-norm layers, so there is nothing to fuse.
+- **The training stream's `predict_y`, residual and mask blocks** (`predict_y_block`, `residual_block`,
+  `mask_block`), and the per-point `residual` batch key, which no trainer read.
 - A config key or keyword argument for one of these is refused with a message that names it when it is set; written
   false, null or 0, as older configs write them, it is ignored. T8-era models run on flash-ansr 0.19.1 with
   simplipy 0.14.8.
