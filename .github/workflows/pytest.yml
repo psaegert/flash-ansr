@@ -25,6 +25,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .[dev]
 
+      # Interim: the T8.3 recipe's noise spec (structure x shape, errors in x, error bars) is on symbolic-data's
+      # feat/error-bar-noise branch until it is released. This step goes when symbolic-data 0.21.0 is released and
+      # requirements.txt requires symbolic-data>=0.21,<0.22. --force-reinstall: the branch still carries version
+      # 0.20.0, which pip would otherwise treat as already installed from PyPI.
+      - name: Install symbolic-data with the error-bar noise spec (interim)
+        run: |
+          pip install --force-reinstall --no-deps "symbolic-data @ git+https://github.com/psaegert/symbolic-data@e71bb3a5eec6433394a13a8e0397502a78afa39b"
+
       # Download FastSRB benchmark assets required by evaluation tests
       - name: Fetch FastSRB benchmark
         run: |
