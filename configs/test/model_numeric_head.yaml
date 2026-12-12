@@ -1,4 +1,4 @@
-simplipy_engine: 'acj-4-llm_0.15'
+simplipy_engine: 'acj-4-llm_0.16'
 tokenizer: './tokenizer.yaml'
 
 pre_encoder_noise_scale: 0.1
