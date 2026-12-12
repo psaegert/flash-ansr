@@ -14,8 +14,12 @@ Three records, each built from ``configs/v25.0-T8.3-120M`` as it stands:
   eval mode on three of those sequences: logits, encoder memory, outlier-head scores, and a greedy decode with and
   without the key/value cache. The inputs are stored with the outputs, so the record does not move with the stream.
 - **train:** one optimizer step of a ``Trainer`` built from the T8.3 train config around that small model, in fp32,
-  on the stream's first sequences: the loss terms, the gradient norm, and per parameter the sum and absolute sum of
-  its change.
+  on the stream's first ``TRAIN_BATCH`` sequences: the loss terms, the gradient norm, and per parameter the sum and
+  absolute sum of its change. Those sequences are stored with the record (``train_batch``), as the model inputs are.
+  The stream record compares floating data by its moments, and another CPU's math library may round a drawn value
+  differently in the last bit; with 64-bit input encoding that is a different input, which can move the gradient
+  norm past the record's tolerance while the loss stays within it. Stored, the train record checks the training
+  code alone, and the test ties the stored batch to the stream value by value, at the stream record's tolerance.
 
 ``tests/test_golden_t83.py`` compares the current code against the file. A change that is MEANT to move one of
 these numbers regenerates the file in the same commit and says which record moved and why; a cut that renames or
@@ -68,6 +72,18 @@ DROPPED: dict[str, str] = {
     "encoder.sabs.0.mab.norm_kv.gamma": "a SAB is self-attention: its w_qkv reads only the query stream, so this norm was "
                                         "computed and discarded (unchanged by the golden training step)",
 }
+#: Parameters whose gradient is zero in exact arithmetic, so one optimizer step moves them by normalized rounding
+#: noise: the cross-attention key biases (the encoder memory carries no positions, so a key bias adds the same
+#: q . b to every logit of a query, which softmax ignores). Measured at the golden step: their gradient is 3e-10 to
+#: 7e-10 of the step's total gradient norm (the smallest other one is 1.5e-4), and their change moves by 3 % to 28 %
+#: between two CPU kernel paths of one machine. The test compares their change only in EXACT mode and checks instead
+#: that exactly these parameters have a gradient below ZERO_GRADIENT_BOUND of the total.
+ZERO_GRADIENT: tuple[str, ...] = (
+    "decoder.layers.0.cross_attention.w_k.bias",
+    "decoder.layers.1.cross_attention.w_k.bias",
+)
+ZERO_GRADIENT_BOUND = 1e-6
+
 #: Golden batch keys a cut removed, each with the reason (a buffer no trainer reads).
 DROPPED_BATCH_KEYS: dict[str, str] = {
     "residual": "per-point observed-minus-clean residual buffer; no trainer read it",
@@ -235,6 +251,23 @@ def small_trainer(config_dir: str) -> Any:
     return trainer
 
 
+def _plain(value: Any) -> Any:
+    """``value`` with numpy scalars as Python numbers (the file loads with ``weights_only=True``)."""
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_plain(item) for item in value)
+    item = getattr(value, "item", None)
+    return item() if callable(item) and type(value).__module__ == "numpy" else copy.deepcopy(value)
+
+
+def train_rows(batch: dict[str, Any]) -> dict[str, Any]:
+    """The first ``TRAIN_BATCH`` sequences of a stream batch, copied, with numpy scalars as Python numbers."""
+    return {key: _plain(value[:TRAIN_BATCH]) for key, value in batch.items()}
+
+
 def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
     trainer = small_trainer(config_dir)
     logged: dict[str, float] = {}
@@ -247,8 +280,19 @@ def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
                 logged[key] = float(extra[key])
 
     trainer._log_metrics = capture
+    grad: dict[str, float] = {}
     try:
         trainer._setup_training_state("cpu", verbose=False)
+        step_optimizer = trainer.optimizer.step
+
+        def read_gradients_then_step(*args: Any, **kwargs: Any) -> Any:
+            # Read-only: the gradient norms the optimizer is about to use (for the zero-gradient check; not stored).
+            for name, parameter in trainer.model.named_parameters():
+                if parameter.grad is not None:
+                    grad[name] = float(parameter.grad.detach().to(torch.float64).norm())
+            return step_optimizer(*args, **kwargs)
+
+        trainer.optimizer.step = read_gradients_then_step
         before = {name: parameter.detach().clone() for name, parameter in trainer.model.named_parameters()}
         rows = {key: value[:TRAIN_BATCH] for key, value in batch.items()}
         torch.manual_seed(0)
@@ -259,7 +303,7 @@ def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
             delta[name] = [float(change.sum()), float(change.abs().sum())]
     finally:
         trainer._release_datasets()
-    return {"logged": logged, "delta": delta}
+    return {"logged": logged, "delta": delta, "grad": grad}
 
 
 def build() -> dict[str, Any]:
@@ -269,8 +313,10 @@ def build() -> dict[str, Any]:
         config_dir = stream_config_dir(work)
         stream, first, dataset = stream_record(config_dir)
         inputs = model_inputs(dataset, first)
-        return {"format": 1, "stream": stream, "model_inputs": inputs, "model": model_record(inputs),
-                "train": train_record(config_dir, first)}
+        train_batch = train_rows(first)
+        train = train_record(config_dir, train_batch)
+        return {"format": 2, "stream": stream, "model_inputs": inputs, "model": model_record(inputs),
+                "train_batch": train_batch, "train": {"logged": train["logged"], "delta": train["delta"]}}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

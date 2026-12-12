@@ -9,7 +9,9 @@ bit-equality instead, which is how a cut is checked on the machine that wrote th
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
+import warnings
 from typing import Any
 
 import pytest
@@ -97,22 +99,124 @@ class TestModel:
         assert names == set(golden["train"]["delta"]) - set(kit.DROPPED)
 
 
+def _report_float_drift(first: dict[str, Any], stored: dict[str, Any]) -> None:
+    """Warn (not fail) when this machine's stream rounds the stored batch's floating data differently. The stream
+    record gates data generation; the message counts, per tensor, the 64-bit values that differ, their differing
+    bits, and the largest distance in units in the last place."""
+    parts = []
+    for key, value in stored.items():
+        if not (isinstance(value, torch.Tensor) and value.dtype == torch.float64) or key not in first:
+            continue
+        current = first[key][:value.shape[0]]
+        if current.shape != value.shape:
+            continue
+        a = current.contiguous().view(torch.int64)
+        b = value.contiguous().view(torch.int64)
+        differ = a != b
+        if not bool(differ.any()):
+            continue
+        xor = (a ^ b)[differ].tolist()
+        bits = sum(bin(word & 0xFFFFFFFFFFFFFFFF).count("1") for word in xor)
+        same_sign = (a[differ] >= 0) == (b[differ] >= 0)
+        ulps = (a[differ] - b[differ]).abs()[same_sign]
+        largest = f"{int(ulps.max())} ulp" if ulps.numel() else "-"
+        if not bool(same_sign.all()):
+            largest += f", {int((~same_sign).sum())} sign changes"
+        parts.append(f"{key} {int(differ.sum())}/{value.numel()} values, {bits} bits, max {largest}")
+    if parts:
+        warnings.warn("golden T8.3 train batch differs from the stored batch on this machine (the train record uses "
+                      "the stored one): " + "; ".join(parts), stacklevel=2)
+
+
+def _same_values(actual: Any, expected: Any, where: str) -> None:
+    """Equal up to rounding: floating values at the stream record's tolerance (bit for bit in EXACT mode, NaN
+    matching NaN), everything else exactly. A number written as text is compared as the number."""
+    if isinstance(expected, torch.Tensor):
+        assert isinstance(actual, torch.Tensor), where
+        assert actual.shape == expected.shape and actual.dtype == expected.dtype, where
+        if not expected.is_floating_point():
+            assert torch.equal(actual, expected), where
+        elif EXACT:
+            bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[expected.element_size()]
+            assert torch.equal(actual.contiguous().view(bits), expected.contiguous().view(bits)), where
+        else:
+            torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-9, equal_nan=True,
+                                       msg=lambda message: f"{where}: {message}")
+    elif isinstance(expected, dict):
+        assert isinstance(actual, dict) and set(actual) == set(expected), where
+        for key in expected:
+            _same_values(actual[key], expected[key], f"{where}/{key}")
+    elif isinstance(expected, (list, tuple)):
+        assert isinstance(actual, (list, tuple)) and len(actual) == len(expected), where
+        for index, (a, b) in enumerate(zip(actual, expected)):
+            _same_values(a, b, f"{where}[{index}]")
+    elif isinstance(expected, float) and isinstance(actual, float) and not EXACT:
+        assert (math.isnan(actual) and math.isnan(expected)) or math.isclose(actual, expected, rel_tol=1e-9,
+                                                                             abs_tol=1e-9), where
+    elif isinstance(expected, str) and isinstance(actual, str) and actual != expected and not EXACT:
+        try:
+            a, b = float(actual), float(expected)
+        except ValueError:
+            raise AssertionError(f"{where}: {actual!r} != {expected!r}") from None
+        assert math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9), (where, actual, expected)
+    else:
+        assert actual == expected or (isinstance(expected, float) and math.isnan(expected) and math.isnan(actual)), \
+            (where, actual, expected)
+
+
 class TestTrainStep:
+    def test_the_stream_draws_the_stored_batch(self, golden: dict[str, Any],
+                                               stream_run: tuple[dict[str, Any], dict[str, Any], str]) -> None:
+        """The train record runs on the stored ``train_batch``; this ties that batch to the stream as it is drawn
+        now, value by value. The stream record compares floating data by per-row moments, which a reordering inside
+        a row (points, columns) leaves unchanged; this comparison does not."""
+        _, first, _ = stream_run
+        stored = {key: value for key, value in golden["train_batch"].items() if key not in kit.DROPPED_BATCH_KEYS}
+        _report_float_drift(first, stored)
+        current = kit.train_rows(first)
+        assert set(current) == set(stored)
+        for key, value in stored.items():
+            _same_values(current[key], value, key)
+
     def test_one_step_is_unchanged(self, golden: dict[str, Any],
                                    stream_run: tuple[dict[str, Any], dict[str, Any], str]) -> None:
-        _, first, config_dir = stream_run
-        record = kit.train_record(config_dir, first)
+        """One optimizer step on the stored batch. Detection limit: the toleranced mode catches a learning rate
+        changed by x1.10 but not by x1.01, nor 1e-3 added to one embedding entry (parameter changes carry the 3 %
+        bfloat16 Newton-Schulz tolerance, and the logged scalars precede the update); EXACT mode catches all three."""
+        _, _, config_dir = stream_run
+        stored = golden["train_batch"]
+        record = kit.train_record(config_dir, {key: value for key, value in stored.items()
+                                               if key not in kit.DROPPED_BATCH_KEYS})
         expected = golden["train"]
         assert set(record["logged"]) == set(expected["logged"])
         for key, value in record["logged"].items():
             _close(torch.tensor(value), torch.tensor(expected["logged"][key]), rtol=1e-5, atol=1e-7)
         current = {kit.RENAMED.get(name, name): change for name, change in record["delta"].items()}
         assert set(current) == set(expected["delta"]) - set(kit.DROPPED)
+        # Exactly the ZERO_GRADIENT parameters have a gradient at rounding level (an exactly zero gradient, as an
+        # unused buffer has, moves a parameter by weight decay alone, which is reproducible).
+        gradient = {kit.RENAMED.get(name, name): norm for name, norm in record["grad"].items()}
+        bound = kit.ZERO_GRADIENT_BOUND * math.sqrt(sum(norm * norm for norm in gradient.values()))
+        noise = sorted(name for name, norm in gradient.items() if 0.0 < norm <= bound)
+        assert all(gradient.get(name, 0.0) <= bound for name in kit.ZERO_GRADIENT), \
+            {name: gradient.get(name) for name in kit.ZERO_GRADIENT}
+        assert set(noise) <= set(kit.ZERO_GRADIENT), noise
+        outside: list[str] = []
+        largest = (0.0, "")
         for name, (total, absolute) in current.items():
             golden_total, golden_absolute = expected["delta"][name]
             if EXACT:
                 assert (total, absolute) == (golden_total, golden_absolute), name
                 continue
+            if name in kit.ZERO_GRADIENT:
+                continue
             # bfloat16 Newton-Schulz: a few per cent per tensor on another CPU, far below what a changed recipe moves.
-            assert abs(absolute - golden_absolute) <= 0.03 * golden_absolute + 1e-9, name
-            assert abs(total - golden_total) <= 0.03 * golden_absolute + 1e-9, name
+            allowed = 0.03 * golden_absolute + 1e-9
+            deviation = max(abs(absolute - golden_absolute), abs(total - golden_total)) / allowed
+            largest = max(largest, (deviation, name))
+            if deviation > 1.0:
+                outside.append(f"{name}: {deviation:.2f} of the tolerance")
+        assert not outside, outside
+        if largest[0] > 0.0:
+            warnings.warn(f"golden T8.3 train step: largest parameter-change deviation {largest[0]:.3f} of the "
+                          f"tolerance ({largest[1]})", stacklevel=2)
