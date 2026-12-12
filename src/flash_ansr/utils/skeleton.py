@@ -304,6 +304,16 @@ def fittable_slots(engine: "SimpliPyEngine", expression: "list[str]") -> "list[b
             for _, value, role in sites if value not in _SPECIAL_CONSTANT_TOKENS]
 
 
+def literal_numerals(engine: "SimpliPyEngine", expression: list[str], keep_specials: bool = False) -> list[str]:
+    """The literal sites of ``expression`` as SimpliPy wrote them (``'2'``, ``'3/2'``, ``'0.25'``), in the order
+    :func:`mask_literals_positional` returns their values: the i-th numeral belongs to the i-th ``<constant>``
+    of its skeleton. The integer-fraction format spells a number from this string, never from its float."""
+    sites = masking.literal_sites(list(expression), engine)
+    if keep_specials:
+        sites = [site for site in sites if site[1] not in _SPECIAL_CONSTANT_TOKENS]
+    return [str(value) for _, value, _ in sites]
+
+
 def mask_literals_positional(engine: "SimpliPyEngine", expression: list[str],
                              keep_specials: bool = False) -> tuple[list[str], list[float]]:
     """Mask every literal in a CONCRETE ``expression`` positionally and return the values.

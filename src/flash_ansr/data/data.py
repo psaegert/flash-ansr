@@ -41,6 +41,7 @@ from flash_ansr.data.missing_values import ABSENT_INPUTS, MISSING_COUNTER_KEYS, 
 from flash_ansr.data.noise_block import NOISE_TOKENS
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
+from flash_ansr.utils import numerals
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from symbolic_data import LampleChartonCatalog, ProblemSource
 from flash_ansr.model.tokenizer import Tokenizer
@@ -186,9 +187,13 @@ class FlashANSRDataset:
             self.unconditional_prob = condition_dropout
         else:
             self.unconditional_prob = float(unconditional_prob)
-        # Expression constants ride <ieee754> spans; <float> carries the numbers the CALLER
-        # supplies (predict_y's x, a prompted complexity). Both token sets are required.
-        required_tokens = (*IEEE754_SPECIAL_TOKENS, COMPACT_CONSTANT_TOKEN)
+        # Expression constants ride <ieee754> spans, or, in the integer-fraction format, structural numbers
+        # ride integer tokens and every free parameter is <constant>; <float> carries the numbers the CALLER
+        # supplies (a prompted complexity, predict_y's x). The format's tokens and <float> are required.
+        self.numeral_format = tokenizer.constants_format == numerals.CONSTANTS_FORMAT
+        format_tokens = (("<constant>", *numerals.NUMERAL_SPECIAL_TOKENS) if self.numeral_format
+                         else IEEE754_SPECIAL_TOKENS)
+        required_tokens = (*format_tokens, COMPACT_CONSTANT_TOKEN)
         missing_tokens = [token for token in required_tokens if token not in tokenizer]
         if missing_tokens:
             raise ValueError(
@@ -365,6 +370,22 @@ class FlashANSRDataset:
             missing_tokens = [t for t in PREDICT_RESIDUAL_TOKENS if t not in tokenizer]
             if missing_tokens:
                 raise ValueError(f"residual_block requires tokens {list(PREDICT_RESIDUAL_TOKENS)}, missing {missing_tokens}.")
+        if self.numeral_format:
+            # Every target is the masked form and the format spells no predicted value, so nothing that predicts a
+            # number (constant infilling, predict_y, the residual, a hypothesized complexity or noise model) and no
+            # emission flag has a spelling here. Refused by name rather than failing on a missing token mid-stream.
+            refused = [name for name, block in (("mask_block", self.mask_block),
+                                                ("predict_y_block", self.predict_y_block),
+                                                ("residual_block", self.residual_block),
+                                                ("noise_block", self.noise_block)) if block is not None]
+            if self.complexity_block is not None and self.complexity_block["p_hypothesize"] > 0.0:
+                refused.append("complexity_block.p_hypothesize > 0")
+            if refused:
+                raise ValueError(f"the {numerals.CONSTANTS_FORMAT!r} constants format predicts no number outside the "
+                                 f"expression, so it cannot train {refused}: remove them from the dataset config.")
+            if target_dialect != TARGET_DIALECT_TAGGED:
+                raise ValueError(f"the {numerals.CONSTANTS_FORMAT!r} constants format requires target_dialect="
+                                 f"'tagged': its fittable-slot walk is defined on the tagged canonical.")
         self.data = None
         #: Monotone worker-counter sums (skipped blocks, restructure gate, drops).
         self.stream_counters: dict[str, int] = {}
@@ -931,6 +952,12 @@ class FlashANSRDataset:
                 completed_slot_idx, metadata_and_constants = self._stream.get_completed_slot()
                 if metadata_and_constants is None:
                     raise RuntimeError("Worker returned empty payload.")
+                if "worker_error" in metadata_and_constants:
+                    # The worker's own exception, reported before it died: raise it here by its message instead
+                    # of failing on the payload's missing 'metadata' key.
+                    raise RuntimeError(
+                        f"A data worker failed: {metadata_and_constants['worker_error']}\n"
+                        f"{metadata_and_constants.get('worker_traceback', '')}")
 
                 metadata_batch = metadata_and_constants["metadata"]
                 metadata_fields: dict[str, list[Any]] = {}
@@ -942,7 +969,7 @@ class FlashANSRDataset:
                 # they were shipped in the payload and read by nobody). Monotone sums
                 # over the run, logged by the trainer.
                 for counter_key in ("n_skipped_task_blocks",
-                                    "n_dropped_nonfinite", "n_dropped_truncation",
+                                    "n_dropped_nonfinite", "n_dropped_truncation", "n_numerals_out_of_set",
                                     *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
                                     *MISSING_COUNTER_KEYS):
                     value = metadata_and_constants.get(counter_key)

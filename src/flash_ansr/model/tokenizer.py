@@ -7,6 +7,13 @@ import torch
 
 from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils.ieee754 import BYTE_TOKENS, CONSTANTS_FORMAT, IEEE754_START_TOKEN
+from flash_ansr.utils import numerals
+
+#: The constants formats this build serves, by the name tokenizer.yaml declares, with the tokens each needs.
+CONSTANTS_FORMATS: dict[str, tuple[str, ...]] = {
+    CONSTANTS_FORMAT: (IEEE754_START_TOKEN, *BYTE_TOKENS),
+    numerals.CONSTANTS_FORMAT: numerals.NUMERAL_SPECIAL_TOKENS,
+}
 
 
 class Tokenizer:
@@ -55,19 +62,33 @@ class Tokenizer:
         if "tokenizer" in config_.keys():
             config_ = config_["tokenizer"]
 
-        # A vocabulary built for a different constants format shares no content token with
-        # this one, so the mismatch is named here rather than surfacing much later as an
-        # out-of-vocabulary error for a single token. A config that declares nothing is
-        # checked by its alphabet instead, below.
+        # A vocabulary built for a constants format this build does not serve shares no content
+        # token with the ones it does, so the mismatch is named here rather than surfacing much
+        # later as an out-of-vocabulary error for a single token. A config that declares nothing
+        # is checked by its alphabet instead, below.
         declared = config_.get("constants_format")
-        if declared is not None and declared != CONSTANTS_FORMAT:
+        if declared is not None and declared not in CONSTANTS_FORMATS:
             raise ValueError(
                 f"This tokenizer declares constants_format {declared!r}, but this build serves "
-                f"{CONSTANTS_FORMAT!r}, which spells constants over a different alphabet. "
+                f"{sorted(CONSTANTS_FORMATS)}, which spell constants over other alphabets. "
                 f"Regenerate the configuration, or use a release that serves {declared!r}.")
 
         tokenizer = cls(vocab=config_["operators"] + config_["variables"],
                         special_tokens=config_["special_tokens"])
+
+        if declared is not None:
+            # The declared format's alphabet must be there in full, and no other format's opener: a
+            # vocabulary holding both could be read either way.
+            missing = [token for token in CONSTANTS_FORMATS[declared] if token not in tokenizer]
+            if missing:
+                raise ValueError(
+                    f"This tokenizer declares constants_format {declared!r} but lacks {missing[:5]}"
+                    f"{' ...' if len(missing) > 5 else ''} ({len(missing)} token(s)). Regenerate the configuration.")
+            if tokenizer.constants_format != declared:
+                raise ValueError(
+                    f"This tokenizer declares constants_format {declared!r} but also carries another format's "
+                    f"tokens ({IEEE754_START_TOKEN!r} or {numerals.FRACTION_TOKEN!r}), so its numbers could be "
+                    f"read either way. Regenerate the configuration.")
 
         # The same check for a vocabulary that declares no format, such as one stored
         # alongside a checkpoint. A vocabulary that serializes constants at all must carry
@@ -80,6 +101,22 @@ class Tokenizer:
                 f"use a release that serves the format this vocabulary was built for.")
 
         return tokenizer
+
+    @property
+    def constants_format(self) -> str | None:
+        """The constants format this vocabulary serves, read from its alphabet.
+
+        ``'ieee754_bytes_f64'`` for a vocabulary with ``<ieee754>`` spans, ``'int_frac_masked'`` for one with
+        ``<frac>`` and the integer tokens (:mod:`flash_ansr.utils.numerals`), ``None`` for one with neither or
+        both. Read from the tokens, not from a stored name, so a tokenizer built from a bare list answers too.
+        """
+        has_ieee = IEEE754_START_TOKEN in self.token2idx
+        has_numerals = numerals.FRACTION_TOKEN in self.token2idx
+        if has_ieee and not has_numerals:
+            return CONSTANTS_FORMAT
+        if has_numerals and not has_ieee:
+            return numerals.CONSTANTS_FORMAT
+        return None
 
     def encode(self, tokens: list[str], return_tensors: bool = False, add_bos: bool = False, add_eos: bool = False, oov: Literal['raise', 'unk'] = 'raise') -> list[int] | torch.Tensor:
         '''

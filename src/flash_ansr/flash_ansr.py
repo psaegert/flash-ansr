@@ -40,7 +40,7 @@ from flash_ansr._refine_pool import RecoverableForkPool
 from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
 from flash_ansr.preprocessing import (
-    CapabilityUnavailable, PromptPrefix, apply_emission_flag, prepare_prompt_prefix)
+    CapabilityUnavailable, PromptPrefix, apply_emission_flag, emission_flag_token, prepare_prompt_prefix)
 from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
                                TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY,
@@ -69,6 +69,7 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import NonFiniteExpressionError, numeral_value, record_non_finite_drop, simplify_and_mask, simplify_realized
 from flash_ansr.data.serialization import TAGGED_DIALECT_TOKENS
 from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
+from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT, FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
 from flash_ansr.utils.tensor_ops import pad_input_set
 from flash_ansr.inference import Candidate, FitResult, build_candidate_ledger, _best_constants
 from flash_ansr.estimator_config import RefineConfig, ComputeConfig, ranking_from
@@ -1692,13 +1693,23 @@ class FlashANSR(BaseEstimator):
         first moment both the config and the tokenizer are in hand, so it is where this belongs
         (design principle 4).
         """
-        # This harness serves mixed-representation (v24+) checkpoints only: a vocabulary without
-        # <ieee754> is not a model this code can serve. Earlier generations need a 0.14.x release.
-        if IEEE754_START_TOKEN not in self.tokenizer:
+        # This harness serves two constants formats, read from the vocabulary: mixed-representation
+        # (v24+, <ieee754> spans) and integer-fraction (integer tokens and <frac>). A vocabulary with
+        # neither is an earlier generation, which needs a 0.14.x release.
+        constants_format = self.tokenizer.constants_format
+        if constants_format is None:
+            if IEEE754_START_TOKEN in self.tokenizer:
+                raise ValueError(
+                    f"This checkpoint's vocabulary carries both {IEEE754_START_TOKEN} and "
+                    f"{NUMERAL_FRACTION_TOKEN}, so its numbers could be read either way.")
             raise ValueError(
-                f"This checkpoint's vocabulary has no {IEEE754_START_TOKEN} token, so it is not a "
-                f"v24 (mixed-representation) model. flash-ansr serves v24+ only; use a 0.14.x "
-                f"release to run an earlier checkpoint.")
+                f"This checkpoint's vocabulary has neither {IEEE754_START_TOKEN} nor "
+                f"{NUMERAL_FRACTION_TOKEN}, so it is not a v24 (mixed-representation) or "
+                f"integer-fraction model. Use a 0.14.x release to run an earlier checkpoint.")
+        if constants_format == NUMERALS_FORMAT and getattr(self.generation_config, 'constrain_ieee754', False):
+            raise CapabilityUnavailable(
+                "constrain_ieee754 is the grammar over <ieee754> spans; this checkpoint writes "
+                "numbers as integer tokens and has no spans to constrain.")
         guidance_weight = getattr(self.generation_config, 'guidance_weight', None)
         if guidance_weight is not None and not getattr(self.flash_ansr_model, 'optional_condition', False):
             raise CapabilityUnavailable(
@@ -2144,11 +2155,14 @@ class FlashANSR(BaseEstimator):
             self,
             *,
             complexity: int | float | tuple[float, float] | None,
-            emission: str = 'fittable') -> PromptPrefix | None:
+            emission: str | None = 'fittable') -> PromptPrefix | None:
+        """The prompt prefix for one call. ``emission=None`` when no decoder reads it (prior sampling, the
+        oracle); otherwise the format is checked against the vocabulary, which refuses a format the checkpoint
+        cannot produce (``emission_flag_token``), and its flag, if it has one, goes in after ``<bos>``."""
         preprocessor = getattr(self.flash_ansr_model, 'preprocessor', None)
         prompt_prefix = prepare_prompt_prefix(preprocessor, complexity=complexity)
 
-        if emission != 'constants':
+        if emission is not None and emission_flag_token(emission, self.tokenizer) is not None:
             if prompt_prefix is None:
                 # No preprocessor -> no prefix was built, but an emission flag still has to reach
                 # the model. Materialize the bare generation prefix and flag that, which is what
@@ -2593,7 +2607,7 @@ class FlashANSR(BaseEstimator):
                 generation_method = getattr(self.generation_config, 'method', None)
                 is_prior = generation_method == 'prior_sampling'
                 # no decoder reads a prompt when the candidates come from elsewhere (the prior, the ground truth)
-                emission = ('constants' if generation_method in ('prior_sampling', 'oracle')
+                emission = (None if generation_method in ('prior_sampling', 'oracle')
                             else str(getattr(self.generation_config, 'emission', 'fittable')))
                 prompt_prefix = self._prepare_prompt_prefix(
                     emission=emission,
@@ -2760,7 +2774,7 @@ class FlashANSR(BaseEstimator):
         # says which sites are the model's prediction and which are the refiner's, and there is no
         # side-channel of values to keep aligned -- `refinement_slots` under refine_scope='fittable'
         # keeps a spelled exponent verbatim and frees a spelled coefficient, by construction.
-        realized_beams = [self.flash_ansr_model._realize_ieee754_spans(beam) for beam in beams]
+        realized_beams = [self.flash_ansr_model._realize_emission(beam) for beam in beams]
         raw_beams_decoded = [self.tokenizer.decode_expression(raw_beam) for raw_beam in gs.raw_beams]
         beams_decoded = [(self._ensure_explicit_dialect(realized) or []) if realized is not None else []
                          for realized in realized_beams]

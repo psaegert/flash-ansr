@@ -36,6 +36,8 @@ class _Host:
     _span_ids = FlashANSRModel._span_ids
     _map_ieee754_spans = FlashANSRModel._map_ieee754_spans
     _realize_ieee754_spans = FlashANSRModel._realize_ieee754_spans
+    _realize_numerals = FlashANSRModel._realize_numerals
+    _realize_emission = FlashANSRModel._realize_emission
     _postprocess_sampled = FlashANSRModel._postprocess_sampled
     extract_valid_raw_expressions = FlashANSRModel.extract_valid_raw_expressions
 

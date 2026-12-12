@@ -18,6 +18,7 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, record_non_finite_drop, simplify_realized)
 from flash_ansr.model.tokenizer import Tokenizer
+from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 from flash_ansr.model.pre_encoder import IEEE754PreEncoder
 from flash_ansr.preprocessing import FlashANSRPreprocessor, PromptPrefix
 from flash_ansr.model.encoders import SetTransformer
@@ -1641,6 +1642,30 @@ class FlashANSRModel(nn.Module):
             # attach one site's prediction to another.
             return None
 
+    def _realize_emission(self, encoded_expression: list[int]) -> list[str] | None:
+        """The emitted expression as the model STATED it, in this vocabulary's constants format; ``None`` for a
+        malformed number. ``<ieee754>`` spans become literals (:meth:`_realize_ieee754_spans`); in the
+        integer-fraction format every ``<n>`` / ``<frac> <p> <q>`` becomes the SimpliPy numeral it states
+        (``2``, ``3/2``) and ``<constant>`` stays a free parameter (:meth:`_realize_numerals`)."""
+        if self.tokenizer.constants_format == NUMERALS_FORMAT:
+            return self._realize_numerals(encoded_expression)
+        return self._realize_ieee754_spans(encoded_expression)
+
+    def _realize_numerals(self, encoded_expression: list[int]) -> list[str] | None:
+        """Integer-fraction format: spelled numbers become SimpliPy numerals, then the expression decode's own
+        filter applies (special tokens dropped unless they are expression content). ``None`` when a number is
+        malformed: an integer token, or ``<frac>`` without two integers in lowest terms (2 <= q <= 100), is
+        never what training wrote, so the beam is not a candidate."""
+        from flash_ansr.utils.numerals import realize_numbers
+
+        tokens = [self.tokenizer.idx2token[int(index)] for index in encoded_expression]
+        realized = realize_numbers(tokens)
+        if realized is None:
+            return None
+        specials = set(self.tokenizer.special_tokens)
+        keep = set(self.tokenizer.EXPRESSION_SPECIAL_TOKENS)
+        return [token for token in realized if token not in specials or token in keep]
+
     def _postprocess_sampled(
         self,
         completed_sequences: list[list[int]],
@@ -1688,9 +1713,9 @@ class FlashANSRModel(nn.Module):
             # emission -- a bare `<constant>` beside a spelled span -- into an all-masked skeleton,
             # deleting the predicted exponent on 72 % of valid candidates.
             raw_expression = list(encoded_expression)
-            realized = self._realize_ieee754_spans(encoded_expression)
+            realized = self._realize_emission(encoded_expression)
             if realized is None:
-                continue                       # malformed span carrier: not a candidate
+                continue                       # malformed number: not a candidate
             # Integer-factor sugar states a KNOWN number: `mult4` is `* 4`, never `* <constant>`.
             expression = cast(list[str], self.tokenizer.constantify_expression(realized, exact=True))
 
@@ -1755,7 +1780,7 @@ class FlashANSRModel(nn.Module):
                 enc, _before, _after = self.tokenizer.extract_expression_from_beam(seq)
             except (ValueError, IndexError):
                 continue
-            realized = self._realize_ieee754_spans(enc)
+            realized = self._realize_emission(enc)
             if realized is None:
                 continue
             expression = cast(list[str], self.tokenizer.constantify_expression(realized, exact=True))

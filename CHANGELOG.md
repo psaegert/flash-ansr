@@ -39,6 +39,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The rename alone changes no output: `f64` was the old name of the same mode.
 
 ### Added
+- **A second constants format, `int_frac_masked`, for new models.** The decoder writes no constant values: every
+  free parameter is `<constant>`, and only the structural numbers are written, from a fixed vocabulary.
+  - Free parameters are the literals SimpliPy's `masking.mask_fittable` masks: coefficients, the orders of
+    `bessely` and `besselk`, and the divisor of `mod`.
+  - A structural integer in [-100, 100] is one token (`<2>`, `<-1>`). A structural rational `p/q` in lowest terms with
+    2 <= q <= 100 and |p| <= 100 is three tokens, `<frac> <p> <q>`. Any other structural number is `<constant>`, and
+    the stream counts it as `n_numerals_out_of_set`.
+  - Examples: `pow x1 2` is written `pow x1 <2>`; `* 2.5 pow x1 1.5` is written
+    `<mul> <constant> pow x1 <frac> <3> <2> </mul>`; `besselj 2 x1` keeps its order, and `bessely 1 x1` is written
+    `bessely <constant> x1`.
+  - A number is spelled from SimpliPy's numeral string read as an exact `Fraction`, never from its float. At decode,
+    the tokens become SimpliPy numerals again (`2`, `3/2`); a malformed number (a fraction not in lowest terms, or a
+    denominator outside [2, 100]) makes the beam invalid.
+  - The tokenizer reads the format from its vocabulary (`Tokenizer.constants_format`); `constants_format` in
+    tokenizer.yaml declares it and is checked against it. A vocabulary that carries both formats is refused.
+  - Under this format the stream never truncates a sequence: one longer than `max_seq_len` stops the stream with an
+    error. The dataset refuses the blocks that predict a number (`mask_block`, `predict_y_block`, `residual_block`,
+    `noise_block`), a hypothesized complexity, and the explicit dialect. `fittable` is the only emission and needs no
+    flag; asking for `constants` or `skeleton` raises `CapabilityUnavailable`.
+  - `FlashANSR` serves both formats, read from the checkpoint's vocabulary. `constrain_ieee754=True` is refused for
+    this one: it has no `<ieee754>` spans to constrain.
+  - Existing models and configs keep the IEEE-754 format and are unchanged. Helpers: `flash_ansr.utils.numerals`,
+    `serialize_numeral_tokens`, `literal_numerals`, `emission_flag_token`.
+- **The `v25.0-T8.3-120M` configs are rebuilt for the T8.3 training run.** They take the T8.3 recipe on simplipy
+  0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `int_frac_masked` format (288 tokens), a decoder
+  window of 256 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant learning rate
+  after warm-up. Gating and QK-norm are off, the number-predicting blocks are gone, and the complexity prompt is a
+  control only (`p_hypothesize: 0`). `erfc` and `harmonic` are drawn at weight 0.01 each.
 - **QK-norm has an inference-time fused form.** `set_fused_qk_norm(model)` (in
   `flash_ansr.model.common.components`) switches every `QKNorm` to one float32 `F.rms_norm` call in place of the
   elementwise float32 chain; `set_fused_qk_norm(model, False)` switches back. The fused form runs only with gradients
@@ -82,6 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `input_projections` and `regroup_adamuon_state`.
 
 ### Fixed
+- **A data worker's own error reaches the training loop.** A worker that failed reported its exception on the result
+  queue, and the consumer then failed on the missing `metadata` key instead. The consumer now raises the worker's
+  message and traceback.
 - **A fitted ratio of constants is refitted as one constant again:** a candidate whose fit folds to a fraction is
   refined with one parameter for it.
   - Under the one-token spelling, a fitted `c1 * x1 / c2` folds to one fraction literal (`* 4/9 x1`).

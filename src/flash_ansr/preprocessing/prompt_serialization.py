@@ -13,6 +13,7 @@ import numpy as np
 
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.preprocessing.schemas import PromptPrefix
+from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 
 
 def complexity_form(complexity: Any) -> tuple[str, tuple[float, ...]]:
@@ -140,6 +141,39 @@ EMISSION_FLAGS: dict[str, str | None] = {
 }
 
 
+def emission_flag_token(emission: str, tokenizer: Any) -> str | None:
+    """The flag that selects ``emission`` for this vocabulary, or ``None`` when the format needs none.
+
+    A vocabulary in the integer-fraction constants format (:mod:`flash_ansr.utils.numerals`) has ONE output
+    format, the fittable one: every free parameter is ``<constant>`` and structural numbers are integer
+    tokens, with no flag. It cannot spell a value, so ``'constants'`` and ``'skeleton'`` are refused.
+
+    Raises
+    ------
+    ValueError
+        If ``emission`` is not a known mode.
+    CapabilityUnavailable
+        If the vocabulary cannot produce ``emission``.
+    """
+    if emission not in EMISSION_FLAGS:
+        raise ValueError(
+            f"emission must be one of {sorted(EMISSION_FLAGS)}, got {emission!r}")
+    if getattr(tokenizer, "constants_format", None) == NUMERALS_FORMAT:
+        if emission != "fittable":
+            raise CapabilityUnavailable(
+                f"emission={emission!r} is not available: this checkpoint writes every free parameter as "
+                f"<constant> and structural numbers as integer tokens ({NUMERALS_FORMAT!r}), its only output "
+                f"format. Use emission='fittable'.")
+        return None
+    flag_token = EMISSION_FLAGS[emission]
+    if flag_token is not None and flag_token not in tokenizer:
+        raise CapabilityUnavailable(
+            f"emission={emission!r} needs the {flag_token} token, which this checkpoint's "
+            f"vocabulary does not contain. Only mixed-representation (v24) checkpoints carry "
+            f"the promptable emission flags; use emission='constants'.")
+    return flag_token
+
+
 def apply_emission_flag(prefix: PromptPrefix, emission: str, tokenizer: Any) -> PromptPrefix:
     """Insert the emission-format flag for ``emission`` directly after ``<bos>``.
 
@@ -170,19 +204,9 @@ def apply_emission_flag(prefix: PromptPrefix, emission: str, tokenizer: Any) -> 
     CapabilityUnavailable
         If the flag is absent from the vocabulary.
     """
-    if emission not in EMISSION_FLAGS:
-        raise ValueError(
-            f"emission must be one of {sorted(EMISSION_FLAGS)}, got {emission!r}")
-
-    flag_token = EMISSION_FLAGS[emission]
+    flag_token = emission_flag_token(emission, tokenizer)
     if flag_token is None:
         return prefix
-
-    if flag_token not in tokenizer:
-        raise CapabilityUnavailable(
-            f"emission={emission!r} needs the {flag_token} token, which this checkpoint's "
-            f"vocabulary does not contain. Only mixed-representation (v24) checkpoints carry "
-            f"the promptable emission flags; use emission='constants'.")
 
     flag_id = int(tokenizer[flag_token])
     return PromptPrefix(

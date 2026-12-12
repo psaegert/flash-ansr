@@ -1,4 +1,18 @@
-# v25.0-T8.3-120M: v25.0-T8.1-120M with the T8.3 changes (owner 2026-11-03):
+# v25.0-T8.3-120M: the T8.3 recipe. The rehearsal's data recipe (v25.0-T8.3-rehearsal-120M: noise model with error bars,
+# distractor columns, the stated complexity in three forms, the 13 new operators) with these changes:
+#   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
+#     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <-100>..<100> or a
+#     fraction <frac> <p> <q> (lowest terms, 2 <= q <= 100); any other structural number is a <constant> too.
+#     constants_format 'int_frac_masked' (flash_ansr.utils.numerals), no IEEE-754 byte tokens;
+#   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
+#     complexity is stated only (as a control), never hypothesized;
+#   - erfc and harmonic at weight 0.01 each;
+#   - decoder_max_seq_len 256; a longer training sequence stops the stream (no truncation);
+#   - T8's attention (no output gates, no QK-norm); every dense input projection under AdaMuon; absent inputs read as
+#     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
+#   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.
+#
+# v25.0-T8.3-120M (release 0.20.0): v25.0-T8.1-120M with the T8.3 changes (owner 2026-11-03):
 #   - gated self-attention in the decoder (decoder_self_attn_gate; Qiu et al. 2025, arXiv:2505.06708). T8-120M parks
 #     4 % (layer 0) to 45 % (layer 9) of its self-attention on <bos>, which carries massive activations (9-35x the
 #     median row norm in the same five channels); the gate lets a head return ~0 instead. Self-attention only (owner);
@@ -18,7 +32,7 @@
 # 5 ISAB + 5 SAB, FFN 1920; decoder 640-d, 10 heads, 10 layers, FFN 1920), the head in float32
 # under mixed precision (head_fp32: the rule for every model from 2026-09-08 on), no pre-logits
 # LayerNorm, outlier head on, optional condition on. Everything else is v25.0-T8-20M verbatim.
-simplipy_engine: 'acj-5-4-llm_0.15'  # SimpliPy 0.15 (confirm the engine name at release)
+simplipy_engine: 'acj-4-llm_0.16'
 tokenizer: './tokenizer.yaml'
 
 pre_encoder_noise_scale: 0.1
@@ -52,8 +66,8 @@ decoder_input_dim: 640
 decoder_model_dim: 640
 decoder_n_heads: 10
 decoder_n_layers: 10
-# 256 holds the task set with room to spare: measured over 25,600 instances of this
-# prior, the longest runs 193 tokens, the 99th percentile 151 and the median 78.
+# 256 tokens: the longest training sequence must fit (the stream stops on one that does not; nothing is
+# truncated). Only RoPE's non-persistent table depends on this value.
 decoder_max_seq_len: 256
 decoder_ffn_hidden_dim: 1920
 decoder_dropout: 0.1
@@ -70,9 +84,12 @@ decoder_cross_attn_kv_norm: 'rms'
 decoder_output_norm: 'rms'
 decoder_use_rope_self_attn: true
 decoder_use_rope_cross_attn: false
-# Gated attention: an elementwise sigmoid gate per head on the self-attention output (owner 2026-11-03: self only).
-decoder_self_attn_gate: true
+# T8's attention: no output gates and no QK-norm in any attention block.
+decoder_self_attn_gate: false
 decoder_cross_attn_gate: false
+decoder_attn_qk_norm: false
+encoder_attn_gate: false
+encoder_attn_qk_norm: false
 
 use_checkpointing: false
 
@@ -88,3 +105,7 @@ null_memory_init_seed: 0
 # the noise mixture's generative contamination labels (see train.yaml: outlier_loss_weight).
 # The decoder-side tasks need no head: they are ordinary next-token prediction.
 outlier_head: true
+
+# Error bars on x and y (owner 2026-12-05): each point is [x, y, lower bars, upper bars], NaN where none is given;
+# the pre-encoder reads 3 x 18 coordinates (flash_ansr.data.error_bars).
+encoder_error_bars: true

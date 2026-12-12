@@ -191,6 +191,63 @@ def serialize_constant_tokens(
     return serialized, numeric
 
 
+def serialize_numeral_tokens(
+    tokens: Sequence[str],
+    numerals: "Sequence[str | None]",
+) -> tuple[list[str], list[float], int]:
+    """Spell the literal sites of a skeleton in the integer-fraction format (:mod:`flash_ansr.utils.numerals`).
+
+    Parameters
+    ----------
+    tokens : Sequence[str]
+        The skeleton; its literal sites are the ``<constant>`` / ``C_<i>`` placeholders.
+    numerals : Sequence[str or None]
+        One entry per placeholder, in order: the site's SimpliPy numeral string to spell, or ``None`` to keep
+        the placeholder (a fittable literal).
+
+    Returns
+    -------
+    tuple[list[str], list[float], int]
+        ``(serialized_tokens, numeric_values, n_out_of_set)``. A numeral the format cannot spell exactly (an
+        integer beyond +-100, a rational beyond the denominator or numerator range, a non-rational decimal)
+        becomes ``<constant>``, a free parameter, and is counted in ``n_out_of_set``. ``numeric_values`` is
+        NaN for every output token: no expression token carries a value on the numeric channel.
+
+    Raises
+    ------
+    ValueError
+        On a placeholder/numerals count mismatch.
+    """
+    from flash_ansr.utils.numerals import spell_numeral
+
+    tokens = list(tokens)
+    numerals = list(numerals)
+    n_placeholders = sum(1 for token in tokens if _is_constant_placeholder(token))
+    if n_placeholders != len(numerals):
+        raise ValueError(
+            f"Numeral count mismatch: {n_placeholders} placeholder(s) in {tokens!r} but {len(numerals)} numeral(s).")
+
+    serialized: list[str] = []
+    n_out_of_set = 0
+    site = 0
+    for token in tokens:
+        if not _is_constant_placeholder(token):
+            serialized.append(token)
+            continue
+        numeral = numerals[site]
+        site += 1
+        if numeral is None:
+            serialized.append(MASKED_CONSTANT_TOKEN)
+            continue
+        spelled = spell_numeral(numeral)
+        if spelled is None:
+            n_out_of_set += 1
+            serialized.append(MASKED_CONSTANT_TOKEN)
+            continue
+        serialized.extend(spelled)
+    return serialized, [float("nan")] * len(serialized), n_out_of_set
+
+
 def find_ieee754_spans(token_ids: Sequence[int], start_id: int, end_id: int) -> list[tuple[int, int]]:
     """Locate the ``(start, end)`` index pairs (inclusive) of ``<ieee754>`` ... ``</ieee754>`` spans."""
     spans: list[tuple[int, int]] = []

@@ -31,9 +31,11 @@ from symbolic_data.generative import GenerativeCatalog, build_catalog
 from symbolic_data.token_ops import substitute_constants
 
 from flash_ansr.data.holdout_family import check_holdout_family
-from flash_ansr.data.serialization import serialize_constant_tokens
+from flash_ansr.data.serialization import serialize_constant_tokens, serialize_numeral_tokens
+from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 from flash_ansr.utils.paths import substitute_root_path
-from flash_ansr.utils.skeleton import NonFiniteExpressionError, fittable_slots, mask_literals_positional
+from flash_ansr.utils.skeleton import (NonFiniteExpressionError, fittable_slots, literal_numerals,
+                                      mask_literals_positional)
 
 CATALOG_FILENAME = "catalog_train.yaml"
 """The training prior's spec, shipped beside ``model.yaml`` in a model bundle."""
@@ -62,8 +64,16 @@ def encode_candidate(expression: list[str], *, engine: Any, tokenizer: Any,
         return None
     if len(placeheld) != len(values) or any(not math.isfinite(v) for v in values):
         return None
-    tokens, _numeric = serialize_constant_tokens(
-        masked, [None if kept else value for value, kept in zip(values, placeheld)])
+    if getattr(tokenizer, "constants_format", None) == NUMERALS_FORMAT:
+        # The integer-fraction format: structural numbers as integer tokens, spelled from SimpliPy's numeral.
+        site_numerals = literal_numerals(engine, expression)
+        if len(site_numerals) != len(values):
+            return None
+        tokens, _numeric, _n_out_of_set = serialize_numeral_tokens(
+            masked, [None if kept else numeral for numeral, kept in zip(site_numerals, placeheld)])
+    else:
+        tokens, _numeric = serialize_constant_tokens(
+            masked, [None if kept else value for value, kept in zip(values, placeheld)])
     body = ["<expression>", *tokens, "</expression>"] if wrap else tokens
     try:
         ids = tokenizer.encode(body, oov="raise")
