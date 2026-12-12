@@ -1,9 +1,10 @@
 # v25.0-T8.3-120M: the T8.3 recipe. The rehearsal's data recipe (v25.0-T8.3-rehearsal-120M: noise model with error bars,
 # distractor columns, the stated complexity in three forms, the 13 new operators) with these changes:
 #   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
-#     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <-100>..<100> or a
+#     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
 #     fraction <frac> <p> <q> (lowest terms, 2 <= q <= 100); any other structural number is a <constant> too.
-#     constants_format 'int_frac_masked' (flash_ansr.utils.numerals), no IEEE-754 byte tokens;
+#     constants_format 'uint_frac_masked' (flash_ansr.utils.numerals), no IEEE-754 byte tokens, and only the tokens
+#     the stream can write;
 #   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
 #     complexity is stated only (as a control), never hypothesized;
 #   - erfc and harmonic at weight 0.01 each;

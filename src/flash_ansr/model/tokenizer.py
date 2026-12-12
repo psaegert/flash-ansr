@@ -106,7 +106,7 @@ class Tokenizer:
     def constants_format(self) -> str | None:
         """The constants format this vocabulary serves, read from its alphabet.
 
-        ``'ieee754_bytes_f64'`` for a vocabulary with ``<ieee754>`` spans, ``'int_frac_masked'`` for one with
+        ``'ieee754_bytes_f64'`` for a vocabulary with ``<ieee754>`` spans, ``'uint_frac_masked'`` for one with
         ``<frac>`` and the integer tokens (:mod:`flash_ansr.utils.numerals`), ``None`` for one with neither or
         both. Read from the tokens, not from a stored name, so a tokenizer built from a bare list answers too.
         """

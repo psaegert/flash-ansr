@@ -1,21 +1,28 @@
-"""The integer-fraction constants format: structural numbers as integer tokens, every free parameter masked.
+"""The unsigned integer-fraction constants format: structural numbers as integer tokens, free parameters masked.
 
 Under this format the decoder never writes a constant's value. Each literal site of the target is one of:
 
 * a FITTABLE literal (SimpliPy's ``masking.mask_fittable`` masks it: coefficients, additive constants,
   bessely/besselk orders, mod divisors) -> ``<constant>``, fitted after decoding;
-* a STRUCTURAL integer ``n`` with ``-100 <= n <= 100`` (a pow exponent, a rootn index, a besselj/besseli
+* a STRUCTURAL integer ``n`` with ``0 <= n <= 100`` (a pow exponent, a rootn index, a besselj/besseli
   order) -> the one token ``<n>``;
-* a STRUCTURAL rational ``p/q`` in lowest terms with ``2 <= q <= 100`` and ``abs(p) <= 100`` -> the three
+* a STRUCTURAL rational ``p/q`` in lowest terms with ``2 <= q <= 100`` and ``1 <= p <= 100`` -> the three
   tokens ``<frac> <p> <q>``;
 * any other structural number -> ``<constant>``: a number with no exact short spelling is a parameter to fit.
+
+The vocabulary has no negative numbers because a SimpliPy (>= 0.16) canonical form has no negative structural
+number. A negative exponent or root index is written as the reciprocal of the positive one (``x1^-2`` is
+``<mul> <div> pow x1 2 </mul>``), and a negative Bessel order folds by symmetry (``besselj -1 x1`` is
+``neg besselj 1 x1``). The negative numbers a canonical form keeps are fittable (the
+``-2`` of ``exp(-2 x1)``), so they are ``<constant>``. A negative structural number would be spelled
+``<constant>``, like any other number outside the set.
 
 ``np.pi`` and ``np.e`` are symbolic tokens of their own and never literal sites.
 
 A number is spelled from SimpliPy's NUMERAL STRING, never from its float: SimpliPy >= 0.16 writes an exact
 rational as one token (``3/2``, ``1/1.01``), and ``Fraction`` reads that string exactly, so ``1/3`` is
 recognized as one third while the float ``0.3333333333333333`` is not. The inverse writes the numeral SimpliPy
-reads back: ``"3"``, ``"-1"``, ``"3/2"``.
+reads back: ``"3"``, ``"3/2"``.
 
 There are no IEEE byte tokens in this format, and a sequence holds no predicted number outside these spellings.
 """
@@ -24,16 +31,16 @@ from math import gcd
 from typing import Sequence
 
 #: The constants format this module serves, declared by ``constants_format`` in tokenizer.yaml.
-CONSTANTS_FORMAT = "int_frac_masked"
+CONSTANTS_FORMAT = "uint_frac_masked"
 
 #: The integer range the vocabulary spells, inclusive at both ends.
-INTEGER_MIN = -100
+INTEGER_MIN = 0
 INTEGER_MAX = 100
 
 #: The largest denominator a fraction may have; the smallest is 2 (a denominator of 1 is an integer).
 MAX_DENOMINATOR = 100
 
-#: Integer tokens in value order: ``INTEGER_TOKENS[0] == '<-100>'``, ``INTEGER_TOKENS[100] == '<0>'``.
+#: Integer tokens in value order: ``INTEGER_TOKENS[0] == '<0>'``, ``INTEGER_TOKENS[100] == '<100>'``.
 INTEGER_TOKENS = tuple(f"<{value}>" for value in range(INTEGER_MIN, INTEGER_MAX + 1))
 
 #: Opens a fraction: ``<frac> <p> <q>``.

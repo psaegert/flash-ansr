@@ -1,8 +1,9 @@
-"""The integer-fraction constants format (``int_frac_masked``, flash_ansr.utils.numerals).
+"""The unsigned integer-fraction constants format (``uint_frac_masked``, flash_ansr.utils.numerals).
 
-The decoder writes no constant values: a fittable literal is ``<constant>``, a structural integer in [-100, 100] is
-``<n>``, a structural rational in lowest terms with 2 <= q <= 100 and |p| <= 100 is ``<frac> <p> <q>``, and any other
-structural number is ``<constant>``. Numbers are spelled from SimpliPy's numeral string, never from a float.
+The decoder writes no constant values: a fittable literal is ``<constant>``, a structural integer in [0, 100] is
+``<n>``, a structural rational in lowest terms with 2 <= q <= 100 and 1 <= p <= 100 is ``<frac> <p> <q>``, and any
+other structural number is ``<constant>``. Numbers are spelled from SimpliPy's numeral string, never from a float.
+A canonical form has no negative structural number, so the format has no negative integers.
 """
 import copy
 from fractions import Fraction
@@ -15,7 +16,7 @@ from symbolic_data.token_ops import tagged_canonical
 from test_task_blocks import _source
 
 from flash_ansr import FlashANSRDataset, get_path
-from flash_ansr.data.serialization import MASKED_CONSTANT_TOKEN, serialize_numeral_tokens
+from flash_ansr.data.serialization import MASKED_CONSTANT_TOKEN, serialize_numeral_tokens, tagged_target_tokens
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.preprocessing import CapabilityUnavailable, emission_flag_token
 from flash_ansr.utils import numerals
@@ -52,13 +53,11 @@ def engine() -> SimpliPyEngine:
 class TestSpelling:
     @pytest.mark.parametrize("numeral, tokens", [
         ("2", ["<2>"]),
-        ("-1", ["<-1>"]),
         ("2.0", ["<2>"]),
         ("100", ["<100>"]),
-        ("-100", ["<-100>"]),
         ("0", ["<0>"]),
         ("3/2", ["<frac>", "<3>", "<2>"]),
-        ("-1/3", ["<frac>", "<-1>", "<3>"]),
+        ("1/3", ["<frac>", "<1>", "<3>"]),
         ("0.5", ["<frac>", "<1>", "<2>"]),
         ("0.37", ["<frac>", "<37>", "<100>"]),
         ("6/4", ["<frac>", "<3>", "<2>"]),
@@ -67,15 +66,15 @@ class TestSpelling:
         assert numerals.spell_numeral(numeral) == tokens
 
     @pytest.mark.parametrize("numeral", [
-        "101", "-101", "1/101", "101/2", "1/1.01", "0.3333333333333333", "3.141592653589793", "1e300",
-        "inf", "nan", "x1", "<constant>", "np.pi", "",
+        "101", "-1", "-100", "-1/3", "-0.5", "1/101", "101/2", "1/1.01", "0.3333333333333333", "3.141592653589793",
+        "1e300", "inf", "nan", "x1", "<constant>", "np.pi", "",
     ])
     def test_a_number_outside_the_set_has_no_spelling(self, numeral: str) -> None:
         assert numerals.spell_numeral(numeral) is None
 
     def test_every_spelling_reads_back_to_its_value(self) -> None:
-        values = {Fraction(n) for n in range(-100, 101)}
-        values |= {Fraction(p, q) for q in range(2, 101) for p in range(-100, 101)}
+        values = {Fraction(n) for n in range(0, 101)}
+        values |= {Fraction(p, q) for q in range(2, 101) for p in range(1, 101)}
         for value in values:
             spelled = numerals.spell_value(value)
             assert spelled is not None, value
@@ -87,7 +86,7 @@ class TestSpelling:
         ["<frac>", "<2>", "<4>"],      # not lowest terms
         ["<frac>", "<3>", "<1>"],      # an integer written as a fraction
         ["<frac>", "<0>", "<5>"],      # zero written as a fraction
-        ["<frac>", "<3>", "<-2>"],     # negative denominator
+        ["<frac>", "<3>", "<0>"],      # zero denominator
         ["<frac>", "<3>"],             # cut short
         ["<frac>", "x1", "<2>"],       # not an integer
         ["pow", "x1", "<frac>"],
@@ -96,8 +95,14 @@ class TestSpelling:
         assert numerals.realize_numbers(tokens) is None
 
     def test_other_tokens_pass_through(self) -> None:
-        assert numerals.realize_numbers(["<mul>", "<constant>", "pow", "x1", "<-2>", "</mul>"]) == \
-            ["<mul>", "<constant>", "pow", "x1", "-2", "</mul>"]
+        assert numerals.realize_numbers(["<mul>", "<constant>", "pow", "x1", "<2>", "</mul>"]) == \
+            ["<mul>", "<constant>", "pow", "x1", "2", "</mul>"]
+
+    def test_the_format_has_no_negative_integers(self) -> None:
+        assert numerals.INTEGER_TOKENS[0] == "<0>" and numerals.INTEGER_TOKENS[-1] == "<100>"
+        assert len(numerals.NUMERAL_SPECIAL_TOKENS) == 102
+        with pytest.raises(ValueError, match="outside"):
+            numerals.integer_token(-1)
 
 
 class TestSerializer:
@@ -143,6 +148,33 @@ class TestTargetsFromTheEngine:
         for numeral, fit, token in zip(site_numerals, fittable, [t for t in realized if t not in skeleton]):
             assert fit or numerals.numeral_fraction(token) == numerals.numeral_fraction(numeral)
 
+    @pytest.mark.parametrize("mode", ["strict", "permissive"])
+    @pytest.mark.parametrize("expression", [
+        # every negative structural number the T8.3 prior can draw: pow exponents, rootn indices (typed slots), and
+        # negative Bessel orders and a power of a power for good measure
+        ["pow", "x1", "-2"], ["pow", "x1", "-5"], ["pow", "x1", "-0.5"], ["pow", "x1", "-0.25"],
+        ["pow", "x1", "-1.5"], ["pow", "x1", "-2.5"], ["pow", "x1", "-0.75"], ["pow", "exp", "x1", "-3/2"],
+        ["rootn", "x1", "-2"], ["rootn", "x1", "-5"],
+        ["besselj", "-1", "x1"], ["besselj", "-2", "x1"], ["besseli", "-1", "x1"], ["besseli", "-2", "x1"],
+        ["pow", "pow", "x1", "2", "-3"],
+    ])
+    def test_a_negative_structural_number_is_written_positive(self, engine: SimpliPyEngine, expression: list,
+                                                              mode: str) -> None:
+        """Why the format has no negative integers: the canonical form writes a negative power as the reciprocal
+        of the positive one (a <div> bag) and folds a negative Bessel order by symmetry, so each of these targets
+        spells its structural number exactly, from the positive integers. The stream's path: the catalog's
+        simplified expression, then the tagged canonical."""
+        target = tagged_canonical(engine, list(engine.simplify(expression, mode=mode)), mode=mode)
+        assert "inv" not in target, target
+        skeleton, _ = mask_literals_positional(engine, target, keep_specials=True)
+        site_numerals = literal_numerals(engine, target, keep_specials=True)
+        fittable = fittable_slots(engine, target)
+        tokens, _, n_out = serialize_numeral_tokens(
+            skeleton, [None if fit else numeral for numeral, fit in zip(site_numerals, fittable)])
+        assert n_out == 0, (target, tokens)
+        assert any(token in numerals.INTEGER_VALUES for token in tokens), (target, tokens)
+        assert MASKED_CONSTANT_TOKEN not in tokens, (target, tokens)
+
 
 class TestTokenizer:
     def test_the_format_is_read_from_the_alphabet(self, numeral_tokenizer: Tokenizer,
@@ -166,6 +198,13 @@ class TestTokenizer:
         config = _numeral_tokenizer_config()
         config["constants_format"] = "decimal_digits"
         with pytest.raises(ValueError, match="decimal_digits"):
+            Tokenizer.from_config(config)
+
+    def test_the_signed_draft_format_refuses_by_name(self) -> None:
+        # the draft vocabulary (integers -100..100) is not served: a configuration that declares it fails at load
+        config = _numeral_tokenizer_config()
+        config["constants_format"] = "int_frac_masked"
+        with pytest.raises(ValueError, match="int_frac_masked"):
             Tokenizer.from_config(config)
 
 
@@ -211,6 +250,20 @@ class TestStream:
         with pytest.raises(ValueError, match="predicts no number"):
             FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, padding="zero",
                              target_dialect="tagged", **{block: value})
+
+    def test_the_vocabulary_needs_only_what_a_tagged_target_can_hold(self) -> None:
+        """+ - * / are bags in the tagged dialect, so a vocabulary without them streams; one without an operator
+        the dialect writes as a token (sin) refuses by name."""
+        config = _numeral_tokenizer_config()
+        config["operators"] = [op for op in config["operators"] if op not in ("+", "-", "*", "/")]
+        with FlashANSRDataset(source=_source(), tokenizer=Tokenizer.from_config(config), padding="zero",
+                              target_dialect="tagged") as dataset:
+            for batch in dataset.iterate(steps=1, batch_size=8):
+                assert dataset.collate(batch, device=torch.device("cpu"))["input_ids"].shape[0] == 8
+        config["operators"].remove("sin")
+        with pytest.raises(ValueError, match="sin"):
+            FlashANSRDataset(source=_source(), tokenizer=Tokenizer.from_config(config), padding="zero",
+                             target_dialect="tagged")
 
     def test_the_explicit_dialect_refuses(self, numeral_tokenizer: Tokenizer) -> None:
         with pytest.raises(ValueError, match="tagged"):
@@ -299,6 +352,19 @@ class TestRealRunConfig:
     def test_the_t83_tokenizer_serves_the_format(self) -> None:
         tokenizer = Tokenizer.from_config(get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml"))
         assert tokenizer.constants_format == numerals.CONSTANTS_FORMAT
-        assert len(tokenizer) == 288
+        assert len(tokenizer) == 170
         for token in ("<mask_fittable>", "<predict_y>", "<noise>", "<hypothesize>", "<ieee754>", "<b00>"):
             assert token not in tokenizer
+
+    def test_the_t83_vocabulary_is_exactly_what_the_stream_can_write(self, engine: SimpliPyEngine) -> None:
+        """Owner 2026-12-12. The operator side is every token a tagged target of the catalog's engine can hold, and
+        nothing else; the special side is the format's numbers, the complexity control, the expression wrappers,
+        <pad>, <bos> and <eos>."""
+        config = load_config(get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml"))
+        catalog = load_config(get_path("configs", "v25.0-T8.3-120M", "catalog_train.yaml"))
+        assert catalog["simplipy_engine"] == "acj-4-llm_0.16"
+        assert set(config["operators"]) == tagged_target_tokens(engine.operator_arity)
+        assert set(config["special_tokens"]) == {
+            "<pad>", "<bos>", "<eos>", "<constant>", "<expression>", "</expression>", "<complexity>",
+            "</complexity>", "<range>", "<float>", "np.pi", "np.e", *numerals.NUMERAL_SPECIAL_TOKENS}
+        assert config["variables"] == [f"x{i}" for i in range(1, 18)]

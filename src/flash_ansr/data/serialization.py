@@ -14,7 +14,7 @@ Non-finite constants raise at serialization time -- assert, don't assume.
 """
 import math
 import re
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import numpy as np
 
@@ -104,6 +104,33 @@ TAGGED_LATTICE_BAGS = {"max": ("<max>", "</max>"), "min": ("<min>", "</min>")}
 #: the same set SimpliPy's readers use to tell the dialects apart. A sequence whose only tags
 #: are lattice bags (``<max> x1 x2 </max>``) is tagged too.
 TAGGED_DIALECT_TOKENS = TAGGED_DELIMITER_TOKENS + tuple(token for bag in TAGGED_LATTICE_BAGS.values() for token in bag)
+
+#: The operators the tagged dialect writes only as bags: ``+`` and ``-`` as ``<add> ... <sub> ... </add>``, ``*``
+#: and ``/`` as ``<mul> ... <div> ... </mul>``, and ``inv`` as the bag whose one member is its ``<div>`` section
+#: (``inv x1`` is ``<mul> <div> x1 </mul>``). A tagged target never holds them as tokens.
+TAGGED_BAG_OPERATORS = ("+", "-", "*", "/", "inv")
+
+
+def tagged_target_tokens(engine_operators: Iterable[str]) -> set[str]:
+    """The operator-side tokens a tagged canonical target can hold, for an engine with these operators.
+
+    Every engine operator except those the dialect writes as bags (:data:`TAGGED_BAG_OPERATORS`, and ``max`` /
+    ``min`` where the engine declares them), plus the delimiters and the lattice bags of the declared ``max`` /
+    ``min``. ``neg`` stays: the tagged dialect writes a lone negation as ``neg x``.
+
+    This holds for a TAGGED input to ``simplify``, which is what the stream gives it (the catalog's simplified
+    expression through ``to_tagged``). An input with no bag at all reads as the explicit dialect and is answered
+    explicitly: ``tagged_canonical`` of the raw ``pow x1 -2`` is ``inv pow x1 2``.
+    """
+    operators = set(engine_operators)
+    tokens = {operator for operator in operators
+              if operator not in TAGGED_BAG_OPERATORS and operator not in TAGGED_LATTICE_BAGS}
+    tokens.update(TAGGED_DELIMITER_TOKENS)
+    for operator, bag in TAGGED_LATTICE_BAGS.items():
+        if operator in operators:
+            tokens.update(bag)
+    return tokens
+
 
 #: v24 target-dialect gate: 'explicit' (default) targets the binary-prefix expression
 #: exactly as today; 'tagged' targets the engine's TAGGED CANONICAL output (contract

@@ -37,15 +37,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The description length is now `complexity(e, certified=True, mode=Mode.strict)`.
   - The training configs list `simplipy_engine_modes: ['strict', 'permissive']`.
   - The rename alone changes no output: `f64` was the old name of the same mode.
+- **In the tagged dialect, the dataset requires only the operator tokens a tagged target can hold.** That is every
+  engine operator except `+ - * / inv` and the declared `max` / `min`, plus the delimiters and the lattice bags
+  (`flash_ansr.data.serialization.tagged_target_tokens`). The explicit dialect still requires every engine operator.
 
 ### Added
-- **A second constants format, `int_frac_masked`, for new models.** The decoder writes no constant values: every
+- **A second constants format, `uint_frac_masked`, for new models.** The decoder writes no constant values: every
   free parameter is `<constant>`, and only the structural numbers are written, from a fixed vocabulary.
   - Free parameters are the literals SimpliPy's `masking.mask_fittable` masks: coefficients, the orders of
     `bessely` and `besselk`, and the divisor of `mod`.
-  - A structural integer in [-100, 100] is one token (`<2>`, `<-1>`). A structural rational `p/q` in lowest terms with
-    2 <= q <= 100 and |p| <= 100 is three tokens, `<frac> <p> <q>`. Any other structural number is `<constant>`, and
-    the stream counts it as `n_numerals_out_of_set`.
+  - A structural integer in [0, 100] is one token (`<2>`). A structural rational `p/q` in lowest terms with
+    2 <= q <= 100 and 1 <= p <= 100 is three tokens, `<frac> <p> <q>`. Any other structural number is `<constant>`,
+    and the stream counts it as `n_numerals_out_of_set`.
+  - There are no negative integers: SimpliPy's canonical form writes a negative power as the reciprocal of the
+    positive one (`pow x1 -2` is `<mul> <div> pow x1 2 </mul>`) and folds a negative Bessel order by symmetry
+    (`besselj -1 x1` is `neg besselj 1 x1`), so no structural number it keeps is negative.
   - Examples: `pow x1 2` is written `pow x1 <2>`; `* 2.5 pow x1 1.5` is written
     `<mul> <constant> pow x1 <frac> <3> <2> </mul>`; `besselj 2 x1` keeps its order, and `bessely 1 x1` is written
     `bessely <constant> x1`.
@@ -63,10 +69,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Existing models and configs keep the IEEE-754 format and are unchanged. Helpers: `flash_ansr.utils.numerals`,
     `serialize_numeral_tokens`, `literal_numerals`, `emission_flag_token`.
 - **The `v25.0-T8.3-120M` configs are rebuilt for the T8.3 training run.** They take the T8.3 recipe on simplipy
-  0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `int_frac_masked` format (288 tokens), a decoder
+  0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `uint_frac_masked` format, a decoder
   window of 256 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant learning rate
   after warm-up. Gating and QK-norm are off, the number-predicting blocks are gone, and the complexity prompt is a
   control only (`p_hypothesize: 0`). `erfc` and `harmonic` are drawn at weight 0.01 each.
+  - The vocabulary holds exactly the tokens the training stream can write, 170 in all: the numbers, `<constant>`,
+    the complexity control, the expression wrappers, `<pad>`, `<bos>` and `<eos>`, the tagged dialect's delimiters
+    and the engine's operators other than `+ - * / inv max min`, which the tagged dialect writes as bags.
 - **QK-norm has an inference-time fused form.** `set_fused_qk_norm(model)` (in
   `flash_ansr.model.common.components`) switches every `QKNorm` to one float32 `F.rms_norm` call in place of the
   elementwise float32 chain; `set_fused_qk_norm(model, False)` switches back. The fused form runs only with gradients

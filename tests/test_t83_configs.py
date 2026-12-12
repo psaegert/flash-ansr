@@ -1,7 +1,8 @@
 """The v25.0-T8.3 configs state the owner's T8.3 rulings and stay internally consistent.
 
 The rulings: 2026-11-03 (the new operators, the coherence prior), 2026-12-05 (the operator tiers), 2026-12-08 (the
-holdout list stays local), 2026-12-11 (no gates, no QK-norm) and 2026-12-12 (erfc and harmonic at 0.01). Read as
+holdout list stays local), 2026-12-11 (no gates, no QK-norm) and 2026-12-12 (erfc and harmonic at 0.01; the
+vocabulary is exactly what the stream can write). Read as
 YAML only, so nothing here builds a model or a catalog.
 """
 import pathlib
@@ -10,6 +11,7 @@ import pytest
 import yaml
 
 from flash_ansr import get_path
+from flash_ansr.data.serialization import TAGGED_BAG_OPERATORS, TAGGED_LATTICE_BAGS
 from flash_ansr.data.units import validate_units_block
 from flash_ansr.model.flash_ansr_model import FRESH_RUN_SETTINGS
 from flash_ansr.train.train import FRESH_RUN_TRAIN_SETTINGS
@@ -74,9 +76,14 @@ def test_the_catalog_has_the_new_operators_and_the_coherence_prior():
     assert catalog["simplipy_engine"] == ENGINE
 
 
-def test_every_catalog_operator_is_in_the_vocabulary():
+def test_every_catalog_operator_is_in_the_vocabulary_or_written_as_a_bag():
+    # owner 2026-12-12: the vocabulary is exactly what the stream can write, so + - * / max min (bags in the tagged
+    # dialect) are not tokens; the exact set is checked against the engine in test_integer_numerals
     operators = set(_load("tokenizer.yaml")["operators"])
-    assert set(_load("catalog_train.yaml")["operator_weights"]) <= operators
+    bags = set(TAGGED_BAG_OPERATORS) | set(TAGGED_LATTICE_BAGS)
+    weights = set(_load("catalog_train.yaml")["operator_weights"])
+    assert weights <= operators | bags
+    assert not operators & bags
 
 
 def test_the_holdout_list_stays_local():

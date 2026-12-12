@@ -1,31 +1,32 @@
-# v25.0-T8.3-120M: the T8.3 vocabulary. Targets are the engine's tagged canonical form (n-ary bags delimited by
-# <add>/</add> and <mul>/</mul>, <sub>/<div> marking inverted members), as in the rehearsal, with every literal written
-# by role:
+# v25.0-T8.3-120M: the T8.3 vocabulary, exactly the tokens the training stream can write. Targets are the engine's
+# tagged canonical form (n-ary bags delimited by <add>/</add> and <mul>/</mul>, <sub>/<div> marking inverted members),
+# as in the rehearsal, with every literal written by role:
 #   - a fittable literal (SimpliPy's masking.mask_fittable: coefficients, additive constants, bessely/besselk orders,
 #     mod divisors) is <constant>;
-#   - a structural integer n in [-100, 100] (pow exponent, rootn index, besselj/besseli order) is the token <n>;
-#   - a structural rational p/q in lowest terms, 2 <= q <= 100 and |p| <= 100, is <frac> <p> <q>;
+#   - a structural integer n in [0, 100] (pow exponent, rootn index, besselj/besseli order) is the token <n>;
+#   - a structural rational p/q in lowest terms, 2 <= q <= 100 and 1 <= p <= 100, is <frac> <p> <q>;
 #   - any other structural number is <constant>.
-# np.pi and np.e stay symbolic tokens. There are no IEEE-754 byte tokens.
+# A canonical form has no negative structural number (a negative power is the <div> bag of the positive one, a
+# negative Bessel order folds by symmetry), so there are no negative integer tokens. np.pi and np.e stay symbolic tokens. There are no IEEE-754
+# byte tokens.
+#
+# Not in this vocabulary because the stream never writes them: <unk>, <cls>, <mask>, the <prompt> and term wrappers
+# (the complexity block is written bare), and the operators + - * / inv max min (the tagged dialect writes them as
+# bags: a reciprocal is <mul> <div> x </mul>). <bos> is the decoder's first input and <pad> fills a batch; <eos> is the stop signal the decoder learns.
 #
 # The tagged delimiters live under `operators` rather than `special_tokens` deliberately: they are EXPRESSION tokens
 # and must survive `Tokenizer.decode(..., special_tokens=...)`, which filters special tokens out.
 
 # The lane this vocabulary belongs to. Checked at Tokenizer.from_config, so a config built for a different constants
 # format fails by NAME rather than as a confusing out-of-vocabulary error several layers down.
-constants_format: "int_frac_masked"
+constants_format: "uint_frac_masked"
 
 special_tokens:
   - "<pad>"
   - "<bos>"
   - "<eos>"
-  - "<unk>"
-  - "<cls>"
-  - "<mask>"
   # Every free parameter: the decoder writes no constant value, the refiner fits it.
   - "<constant>"
-  - "<prompt>"
-  - "</prompt>"
   - "<expression>"
   - "</expression>"
   # The stated complexity (a control, never hypothesized): <complexity> <float> </complexity>, the (mean, spread) pair,
@@ -36,117 +37,11 @@ special_tokens:
   # The compact form of a CALLER-SUPPLIED number: loss-masked, value on the numeric channel. Nothing the model
   # predicts uses it.
   - "<float>"
-  - "<allowed_term>"
-  - "</allowed_term>"
-  - "<include_term>"
-  - "</include_term>"
-  - "<exclude_term>"
-  - "</exclude_term>"
   # Symbolic constants: NOT numeric literals in the tagged canonical dialect.
   - 'np.pi'
   - 'np.e'
-  # Numbers: the integers -100..100 in value order, then the fraction opener <frac> <p> <q> (generated, never
+  # Numbers: the integers 0..100 in value order, then the fraction opener <frac> <p> <q> (generated, never
   # hand-typed: see INTEGER_TOKENS and FRACTION_TOKEN in flash_ansr.utils.numerals).
-  - "<-100>"
-  - "<-99>"
-  - "<-98>"
-  - "<-97>"
-  - "<-96>"
-  - "<-95>"
-  - "<-94>"
-  - "<-93>"
-  - "<-92>"
-  - "<-91>"
-  - "<-90>"
-  - "<-89>"
-  - "<-88>"
-  - "<-87>"
-  - "<-86>"
-  - "<-85>"
-  - "<-84>"
-  - "<-83>"
-  - "<-82>"
-  - "<-81>"
-  - "<-80>"
-  - "<-79>"
-  - "<-78>"
-  - "<-77>"
-  - "<-76>"
-  - "<-75>"
-  - "<-74>"
-  - "<-73>"
-  - "<-72>"
-  - "<-71>"
-  - "<-70>"
-  - "<-69>"
-  - "<-68>"
-  - "<-67>"
-  - "<-66>"
-  - "<-65>"
-  - "<-64>"
-  - "<-63>"
-  - "<-62>"
-  - "<-61>"
-  - "<-60>"
-  - "<-59>"
-  - "<-58>"
-  - "<-57>"
-  - "<-56>"
-  - "<-55>"
-  - "<-54>"
-  - "<-53>"
-  - "<-52>"
-  - "<-51>"
-  - "<-50>"
-  - "<-49>"
-  - "<-48>"
-  - "<-47>"
-  - "<-46>"
-  - "<-45>"
-  - "<-44>"
-  - "<-43>"
-  - "<-42>"
-  - "<-41>"
-  - "<-40>"
-  - "<-39>"
-  - "<-38>"
-  - "<-37>"
-  - "<-36>"
-  - "<-35>"
-  - "<-34>"
-  - "<-33>"
-  - "<-32>"
-  - "<-31>"
-  - "<-30>"
-  - "<-29>"
-  - "<-28>"
-  - "<-27>"
-  - "<-26>"
-  - "<-25>"
-  - "<-24>"
-  - "<-23>"
-  - "<-22>"
-  - "<-21>"
-  - "<-20>"
-  - "<-19>"
-  - "<-18>"
-  - "<-17>"
-  - "<-16>"
-  - "<-15>"
-  - "<-14>"
-  - "<-13>"
-  - "<-12>"
-  - "<-11>"
-  - "<-10>"
-  - "<-9>"
-  - "<-8>"
-  - "<-7>"
-  - "<-6>"
-  - "<-5>"
-  - "<-4>"
-  - "<-3>"
-  - "<-2>"
-  - "<-1>"
   - "<0>"
   - "<1>"
   - "<2>"
@@ -258,23 +153,14 @@ operators:
   - "<mul>"
   - "</mul>"
   - "<div>"
-  # SimpliPy 0.15: max and min are lattice bags in the tagged dialect (max(x1, x2) is <max> x1 x2 </max>; no inverse
-  # section), so a T8.3 target with either spells them with these delimiters.
+  # max and min are lattice bags in the tagged dialect (max(x1, x2) is <max> x1 x2 </max>; no inverse section).
   - "<max>"
   - "</max>"
   - "<min>"
   - "</min>"
-  # --- the generation-2 operator set, engine order ---
-  # '+', '-', '*' and '/' never appear in a tagged target (the delimiters above carry
-  # them); they remain the engine's operator set for the explicit-dialect conversion and
-  # realization paths.
-  - "+"
-  - "-"
+  # --- the engine's other operators, engine order ---
   - "neg"
-  - "*"
-  - "/"
   - abs
-  - inv
   - pow
   - rootn
   - sin
@@ -297,8 +183,6 @@ operators:
   - erf
   - erfc
   - harmonic
-  - max
-  - min
   - mod
   - atan2
   - besselj
