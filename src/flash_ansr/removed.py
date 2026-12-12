@@ -13,8 +13,6 @@ from typing import Any
 T8_ERA_PIN = "a model that needs it runs on flash-ansr 0.19.1 with simplipy 0.14.8."
 #: For an option no released model was trained with.
 NEVER_RELEASED = "no released model uses it, and this version cannot build it."
-#: The span opener of the removed IEEE-754 constants format; a vocabulary that carries it is refused.
-IEEE754_SPAN_TOKEN = "<ieee754>"
 
 
 def is_off(value: Any) -> bool:

@@ -35,7 +35,7 @@ class TestSamplingConfig:
             SoftmaxSamplingConfig(emission=emission)
 
     def test_constrain_ieee754_is_refused(self) -> None:
-        with pytest.raises(ValueError, match=f"constrain_ieee754=True, but the IEEE-754 constants format.*{PIN}"):
+        with pytest.raises(ValueError, match=f"constrain_ieee754=True, but the decode-time grammar.*{PIN}"):
             SoftmaxSamplingConfig(constrain_ieee754=True)
 
     def test_written_off_they_are_ignored(self) -> None:

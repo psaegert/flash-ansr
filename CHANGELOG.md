@@ -72,18 +72,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The tokenizer reads the format from its vocabulary (`Tokenizer.constants_format`); `constants_format` in
     tokenizer.yaml declares it and is checked against it. A vocabulary that carries both formats is refused.
   - Under this format the stream never truncates a sequence: one longer than `max_seq_len` stops the stream with an
-    error. The dataset refuses the blocks that predict a number (`mask_block`, `predict_y_block`, `residual_block`,
-    `noise_block`), a hypothesized complexity, and the explicit dialect. `fittable` is the only emission and needs no
-    flag; asking for `constants` or `skeleton` raises `CapabilityUnavailable`.
-  - `FlashANSR` serves both formats, read from the checkpoint's vocabulary. `constrain_ieee754=True` is refused for
-    this one: it has no `<ieee754>` spans to constrain.
+    error. The format requires the tagged dialect.
+  - `FlashANSR` serves both formats, read from the checkpoint's vocabulary.
   - Existing models and configs keep the IEEE-754 format and are unchanged. Helpers: `flash_ansr.utils.numerals`,
-    `serialize_numeral_tokens`, `literal_numerals`, `emission_flag_token`.
+    `serialize_numeral_tokens`, `literal_numerals`.
 - **The `v25.0-T8.3-120M` configs are rebuilt for the T8.3 training run.** They take the T8.3 recipe on simplipy
   0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `uint_frac_masked` format, a decoder
   window of 256 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant learning rate
-  after warm-up. The number-predicting blocks are gone, and the complexity prompt is a
-  control only (`p_hypothesize: 0`). `erfc` and `harmonic` are drawn at weight 0.01 each.
+  after warm-up. The only task block is the stated complexity, a control the caller may give.
+  `erfc` and `harmonic` are drawn at weight 0.01 each.
   - The vocabulary holds exactly the tokens the training stream can write, 170 in all: the numbers, `<constant>`,
     the complexity control, the expression wrappers, `<pad>`, `<bos>` and `<eos>`, the tagged dialect's delimiters
     and the engine's operators other than `+ - * / inv max min`, which the tagged dialect writes as bags.
@@ -124,6 +121,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attention output gates (`decoder_self_attn_gate`, `decoder_cross_attn_gate`) are removed. A model config that sets
   one of them to true is refused with a message that names it; a model built with one runs on flash-ansr 0.20.2. Set
   to false, as older configs write them, the keys are ignored.
+- **The value-prediction verbs** `predict_constants`, `predict_y` and `predict_complexity`, and the value
+  distributions they returned (`ValueDistribution`, `ComplexityDistribution`).
+- **The `emission` option** of the sampling configs and `HybridConfig`, and **the mask modes** it selected
+  (`<mask_all>`, `<mask_fittable>`). A model writes one output format: every free parameter a `<constant>`.
+- **`constrain_ieee754`**, the decode-time grammar over `<ieee754>` spans (`flash_ansr.decoding.constrained`).
+- **Hypothesized complexity**: `complexity_block.p_hypothesize`, the `<hypothesize>` boundary and
+  `complexity_prefix(hypothesize=...)`. The stated complexity stays.
+- **The training stream's `predict_y`, residual, mask and noise blocks** (`predict_y_block`, `residual_block`,
+  `mask_block`, `noise_block`), and the per-point `residual` batch key, which no trainer read.
+- **`compute.fused_qk_norm`**: no model has QK-norm layers, so there is nothing to fuse.
+- A config key or keyword argument for one of these is refused with a message that names it when it is set; written
+  false, null or 0, as older configs write them, it is ignored. T8-era models run on flash-ansr 0.19.1 with
+  simplipy 0.14.8.
 
 ### Fixed
 - **A data worker's own error reaches the training loop.** A worker that failed reported its exception on the result

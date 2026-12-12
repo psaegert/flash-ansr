@@ -33,7 +33,7 @@ REMOVED_SAMPLING_KEYS: dict[str, str] = {
     "emission": ("the emission option was removed: there is one output format (every free parameter a "
                  "<constant>, structural numbers as integer tokens), so there is nothing to select. Drop the key; "
                  + T8_ERA_PIN),
-    "constrain_ieee754": "the IEEE-754 constants format and the grammar over its spans were removed; " + T8_ERA_PIN,
+    "constrain_ieee754": "the decode-time grammar over <ieee754> spans was removed; " + T8_ERA_PIN,
 }
 
 
