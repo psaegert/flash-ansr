@@ -42,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`flash_ansr.data.serialization.tagged_target_tokens`). The explicit dialect still requires every engine operator.
 
 ### Added
+- **`FlashANSRDataset.iterate(seed=...)` makes the stream reproducible.** Worker `i` draws from the generator seeded
+  `(seed, i)`, so the same settings and worker count write the same instances. With one worker the batch order is
+  reproducible too; with several, the order still depends on timing. `None` (the default) draws fresh entropy, as before.
+- **Golden fixtures for the T8.3 recipe** (`tests/test_golden_t83.py`, written by `tests/data/make_golden_t83.py`).
+  They freeze the training stream, a small model's forward pass and greedy decode, and one training step, so code that
+  is removed later can be shown to leave all three unchanged.
 - **A second constants format, `uint_frac_masked`, for new models.** The decoder writes no constant values: every
   free parameter is `<constant>`, and only the structural numbers are written, from a fixed vocabulary.
   - Free parameters are the literals SimpliPy's `masking.mask_fittable` masks: coefficients, the orders of

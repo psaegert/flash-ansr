@@ -774,6 +774,7 @@ class FlashANSRDataset:
         tokenizer_oov: Literal["unk", "raise"],
         worker_preprocess: bool,
         unconditional_prob: float = 0.0,
+        seed: int | None = None,
     ) -> None:
         self._stream.initialize(
             prefetch_factor=prefetch_factor,
@@ -786,6 +787,7 @@ class FlashANSRDataset:
             worker_preprocess=worker_preprocess,
             preprocessor_prompt_config=self._preprocessor_prompt_config,
             unconditional_prob=unconditional_prob,
+            seed=seed,
         )
 
     def shutdown(self) -> None:
@@ -812,6 +814,7 @@ class FlashANSRDataset:
         keep_alive: bool = False,
         tqdm_kwargs: dict[str, Any] | None = None,
         verbose: bool = False,
+        seed: int | None = None,
     ) -> Generator[dict[str, Any], None, None]:
         """Stream batches of synthetic data.
 
@@ -853,6 +856,12 @@ class FlashANSRDataset:
             Additional arguments forwarded to tqdm progress bars.
         verbose : bool, default False
             Enable progress reporting.
+        seed : int, optional
+            A test hook: seed the workers' generators (worker ``i`` draws from ``(seed, i)``), so a stream with
+            the same settings and worker count writes the same instances. ``None`` (the default) draws fresh
+            entropy. With more than one worker the ORDER of the batches still depends on timing; one worker gives
+            a reproducible stream. Training runs do not seed their stream, and no training config sets this:
+            every run draws fresh entropy.
 
         Yields
         ------
@@ -926,6 +935,7 @@ class FlashANSRDataset:
             tokenizer_oov=tokenizer_oov,
             worker_preprocess=use_worker_preprocess,
             unconditional_prob=effective_unconditional_prob,
+            seed=seed,
         )
 
         if not self._stream.buffers:

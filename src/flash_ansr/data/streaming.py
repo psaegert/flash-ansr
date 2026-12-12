@@ -4,7 +4,7 @@ import math
 import multiprocessing as mp
 import signal
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from multiprocessing import shared_memory
 from multiprocessing.process import BaseProcess
 from typing import Any, Callable, Literal
@@ -119,6 +119,8 @@ class WorkerConfig:
     noise_block: dict[str, Any] | None = None
     absent_inputs: str = "nan_bits"
     missing_values: dict[str, float] | None = None
+    #: ``(seed, worker index)`` for a reproducible stream; ``None`` draws fresh entropy.
+    seed: tuple[int, int] | None = None
 
 
 #: Workers are SPAWNed, not forked. A trainer has CUDA initialised in the parent by the
@@ -200,8 +202,9 @@ class SharedMemoryWorkerPool:
         worker_preprocess: bool = False,
         preprocessor_prompt_config: dict[str, Any] | None = None,
         unconditional_prob: float = 0.0,
+        seed: int | None = None,
     ) -> None:
-        """Allocate shared buffers and spin up producer workers."""
+        """Allocate shared buffers and spin up producer workers (worker ``i`` seeded ``(seed, i)`` when given)."""
         # The shared buffers are sized from these; a live pool cannot serve a different
         # shape. Reuse is only valid for an identical request.
         signature = {
@@ -214,6 +217,7 @@ class SharedMemoryWorkerPool:
             "tokenizer_oov": tokenizer_oov,
             "worker_preprocess": worker_preprocess,
             "unconditional_prob": unconditional_prob,
+            "seed": seed,
         }
         if self._is_initialized:
             if self._init_signature != signature:
@@ -329,10 +333,11 @@ class SharedMemoryWorkerPool:
         )
 
         self._workers = []
-        for _ in range(self._num_workers):
+        for index in range(self._num_workers):
             process = _MP.Process(
                 target=_producer_worker,
-                args=(self._work_queue, self._result_queue, shm_configs, worker_config),
+                args=(self._work_queue, self._result_queue, shm_configs,
+                      worker_config if seed is None else replace(worker_config, seed=(seed, index))),
                 daemon=True,
             )
             process.start()
@@ -430,7 +435,8 @@ def _producer_worker(
     torch.set_num_threads(1)
     # One per-worker Generator created in the CHILD: distinct streams per worker for
     # decorrelation (replaces the old getpid()-based global np.random/random seeding).
-    worker_rng = np.random.default_rng()
+    # A seeded pool gives worker i the seed (seed, i).
+    worker_rng = np.random.default_rng(None if worker_config.seed is None else list(worker_config.seed))
 
     tokenizer = worker_config.tokenizer
     padding = worker_config.padding
