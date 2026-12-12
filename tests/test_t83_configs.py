@@ -1,9 +1,8 @@
-"""The v25.0-T8.3 configs state the owner's T8.3 rulings and stay internally consistent.
+"""The v25.0-T8.3 configs state the T8.3 recipe and stay internally consistent.
 
-The rulings: 2026-11-03 (the new operators, the coherence prior), 2026-12-05 (the operator tiers), 2026-12-08 (the
-holdout list stays local), 2026-12-11 (no gates, no QK-norm) and 2026-12-12 (erfc and harmonic at 0.01; the
-vocabulary is exactly what the stream can write). Read as
-YAML only, so nothing here builds a model or a catalog.
+The recipe: the new operators and the coherence prior, the operator tiers (erfc and harmonic at 0.01), a holdout list
+that stays local, no attention gates and no QK-norm, and a vocabulary that is exactly what the stream can write. Read
+as YAML only, so nothing here builds a model or a catalog.
 """
 import pathlib
 import re
@@ -22,8 +21,8 @@ from symbolic_data.noise import NoiseSpec
 
 NEW_OPERATORS = {"floor", "ceil", "erf", "erfc", "harmonic", "max", "min", "mod", "atan2", "besselj", "bessely",
                  "besseli", "besselk"}
-# Owner 2026-12-05 tiers (a tier is a share of expressions; the binary-pool operators max, min and atan2 carry the
-# weight that lands them there), and 2026-12-12 for erfc and harmonic.
+# The tiers (a tier is a share of expressions; the binary-pool operators max, min and atan2 carry the weight that
+# lands them there), with erfc and harmonic at 0.01.
 NEW_OPERATOR_WEIGHTS = {"erf": 0.25, "besselj": 0.25, "max": 0.07, "min": 0.07, "atan2": 0.07,
                         "floor": 0.05, "ceil": 0.05, "mod": 0.05, "bessely": 0.05, "besseli": 0.05, "besselk": 0.05,
                         "erfc": 0.01, "harmonic": 0.01}
@@ -80,7 +79,7 @@ def test_the_catalog_has_the_new_operators_and_the_coherence_prior():
 
 
 def test_every_catalog_operator_is_in_the_vocabulary_or_written_as_a_bag():
-    # owner 2026-12-12: the vocabulary is exactly what the stream can write, so + - * / max min (bags in the tagged
+    # the vocabulary is exactly what the stream can write, so + - * / max min (bags in the tagged
     # dialect) are not tokens; the exact set is checked against the engine in test_integer_numerals
     operators = set(_load("tokenizer.yaml")["operators"])
     bags = set(TAGGED_BAG_OPERATORS) | set(TAGGED_LATTICE_BAGS)
@@ -90,7 +89,7 @@ def test_every_catalog_operator_is_in_the_vocabulary_or_written_as_a_bag():
 
 
 def test_the_holdout_list_stays_local():
-    # owner 2026-12-08: the pool list stays out of git; the catalog names an untracked local file beside it
+    # the pool list stays out of git; the catalog names an untracked local file beside it
     catalog = _load("catalog_train.yaml")
     assert catalog["holdout_pools"] == "./holdout.local.yaml" and "holdout_cache" not in catalog
     local = pathlib.Path(get_path("configs", "v25.0-T8.3-120M", "holdout.local.yaml"))
@@ -102,7 +101,7 @@ def test_the_holdout_list_stays_local():
 
 
 def test_the_holdout_key_is_precise():
-    # owner 2026-11-28: precise matching from now on; T8.3 names its key instead of riding the default
+    # precise holdout matching; T8.3 names its key instead of riding the default
     assert _load("catalog_train.yaml")["holdout_family"] == "precise"
 
 
@@ -144,8 +143,7 @@ def test_the_inference_classifier_tells_the_three_forms_apart():
 
 
 def test_no_tracked_config_holds_a_machine_path():
-    # owner 2026-12-08: the repository is public; machine paths (cluster workspaces, home directories) stay in
-    # *.local.yaml files, which git ignores
+    # machine paths (cluster file systems, home directories) stay in *.local.yaml files, which git ignores
     offenders = []
     for path in pathlib.Path(get_path("configs")).rglob("*.yaml"):
         if path.name.endswith(".local.yaml"):
@@ -157,14 +155,14 @@ def test_no_tracked_config_holds_a_machine_path():
 
 
 def test_the_prior_has_no_size_cap():
-    # owner 2026-12-06: T8's max_length 35 rejected 8 % of draws; max_operators stays as the size distribution's support
+    # T8's max_length 35 rejected 8 % of draws; max_operators stays as the size distribution's support
     strategy = _load("catalog_train.yaml")["sample_strategy"]
     assert strategy["max_length"] == float("inf") and strategy["max_operators"] == 17
 
 
 def test_the_streams_simulate_the_noise_model_with_errors_in_x_and_bars():
-    # owner 2026-12-05: structure x shape x level, composed structures, errors in x, bars; 2026-12-06: value-dependent
-    # bars quoted from the reading, so a bar never gives the clean value away. 2026-12-12: no noise block.
+    # structure x shape x level, composed structures, errors in x, bars; value-dependent bars quoted from the
+    # reading, so a bar never gives the clean value away; no noise block.
     assert _load("model.yaml")["encoder_error_bars"] is True
     for name in ("dataset_train.yaml", "dataset_val.yaml"):
         cfg = _load(name)

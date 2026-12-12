@@ -214,7 +214,7 @@ def test_ce_split_anchor_exists_in_base_shaped_batches() -> None:
     assert parts["expression/anchor"][1] == int((labels != 9).sum())
 
 
-# A mean and a spread for the stated complexity (owner rulings 2026-11-13): sigma log-normal in mu units.
+# A mean and a spread for the stated complexity: sigma log-normal in mu units.
 COMPLEXITY_SPREAD = {"p_present": 1.0, "spread": {"median": 20000.0, "log_sd": 1.0}}
 
 
@@ -261,7 +261,7 @@ def test_generation_prompts_state_a_spread(tokenizer, engine) -> None:  # type: 
     assert list(serialized["input_num"][2:4]) == [150000.0, 20000.0]
 
 
-# Three stated forms (owner 2026-12-05): exact, (mean, spread) and a [lower, upper] range behind a <range> marker.
+# Three stated forms: exact, (mean, spread) and a [lower, upper] range behind a <range> marker.
 COMPLEXITY_FORMS = {"p_present": 1.0, "forms": {"exact": 1, "spread": 1, "bounds": 1},
                     "spread": {"median": 20000.0, "log_sd": 1.0}, "bounds": {"median": 20000.0, "log_sd": 1.0}}
 

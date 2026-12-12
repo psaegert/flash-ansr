@@ -1,6 +1,6 @@
-"""Units augmentation (flash_ansr.data.units; owner rulings 2026-10-08/09): a change of units along the law's own
-dimensional symmetry. The dimension inference on hand-derived laws, the integer lattice and its guards, exactness of
-the re-valued target on the scaled data, the identity / fallback paths, and the stream wiring end to end."""
+"""Units augmentation (flash_ansr.data.units): a change of units along the law's own dimensional symmetry. The
+dimension inference on hand-derived laws, the integer lattice and its guards, exactness of the re-valued target on
+the scaled data, the identity / fallback paths, and the stream wiring end to end."""
 import math
 
 import numpy as np

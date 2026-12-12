@@ -22,7 +22,7 @@ PLAIN_DEFAULTS = {
     "decoder_data_mode", "decoder_block_cross_attn_norm", "decoder_cross_attn_kv_norm", "decoder_use_rope_cross_attn",
     "decoder_block_norm_position", "encoder_block_norm_position", "optional_condition",
     "null_memory_init_seed", "outlier_head", "head_pre_logits_norm", "decoder_data_norm",
-    # error bars on x and y (owner 2026-12-05): a feature of the data, not a fix
+    # error bars on x and y: a feature of the data, not a fix
     "encoder_error_bars",
     # a record of the training data written by the trainer, not a setting
     "trained_with_missing_values",

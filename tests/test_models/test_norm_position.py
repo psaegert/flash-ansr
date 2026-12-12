@@ -94,7 +94,7 @@ class TestFlashANSRModelAblations:
         return model.forward(tokens, x)
 
     def test_config_pins_the_numeric_width_explicitly(self):
-        """v25: configs PIN the width rather than inherit it (memory rule: pin artifacts)."""
+        """v25: configs PIN the width rather than inherit it (artifacts are pinned)."""
         model = FlashANSRModel.from_config(get_path('configs', 'test', 'model.yaml'))
         assert model.pre_encoder.encoding_size == 64
         assert model.pre_encoder_bits == 64

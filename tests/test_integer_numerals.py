@@ -316,7 +316,7 @@ class TestRealRunConfig:
             assert token not in tokenizer
 
     def test_the_t83_vocabulary_is_exactly_what_the_stream_can_write(self, engine: SimpliPyEngine) -> None:
-        """Owner 2026-12-12. The operator side is every token a tagged target of the catalog's engine can hold, and
+        """The operator side is every token a tagged target of the catalog's engine can hold, and
         nothing else; the special side is the format's numbers, the complexity control, the expression wrappers,
         <pad>, <bos> and <eos>."""
         config = load_config(get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml"))

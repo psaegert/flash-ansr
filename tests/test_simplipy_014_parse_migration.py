@@ -1,6 +1,6 @@
 """simplipy 0.14 removed ``SimpliPyEngine.parse``. Its replacement per the 0.14
 migration table is ``read_infix`` -- the SAME raw reader under the name that states
-its contract ("renamed from ``parse``", simplipy ruling 2026-08-18), with the same
+its contract ("renamed from ``parse``", simplipy 0.14), with the same
 ``mask_numbers=`` flag routed to the same internal masking. Both call sites are
 MIGRATED as a rename (``convert_data._process_expression`` and the
 ``flash_ansr_model`` sympy post-processing site), and the byte-identity proof below

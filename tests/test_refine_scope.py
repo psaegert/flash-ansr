@@ -1,4 +1,4 @@
-"""Predict-vs-refine doctrine (owner ruling 2026-09-02): which literals the refiner may move.
+"""Predict-vs-refine doctrine: which literals the refiner may move.
 
 The model PREDICTS the typed literals (pow exponents, rootn indices) and the refiner fits the
 rest. ``refinement_slots`` is the one slot definition the refiner and the p0 seeding share.

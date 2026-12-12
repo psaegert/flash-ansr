@@ -1,7 +1,7 @@
 """The three ranking modes: primitives, resolution, and the sort they share.
 
-RANKING_SPEC.md §5 item 4: the non-dominated front against a brute-force oracle, an all-unpriceable
-pool raising, and a tie-break outside the declared metric set giving a total order.
+Covered: the non-dominated front against a brute-force oracle, an all-unpriceable pool raising, and
+a tie-break outside the declared metric set giving a total order.
 """
 from __future__ import annotations
 
@@ -232,7 +232,7 @@ class TestScoreRow:
         assert score_row(row, {'mdl': 4.5e-3}) == float('inf')
 
 
-# --- the spec's two replacement invariants (RANKING_SPEC.md section 5) ---------------------------
+# --- two invariants of the description-length ranking --------------------------------------------
 import json  # noqa: E402
 import os  # noqa: E402
 
@@ -253,7 +253,7 @@ def _mu(engine: SimpliPyEngine, tokens: list[str]) -> float:
 
 class TestModeOneVersusModeTwo:
     """Mode 2 at the engineered count weights approximates Mode 1 on the EMITTED spelling, where
-    every constant is the same flat placeholder. Not equality (owner: close, not exact): agreement
+    every constant is the same flat placeholder. Not equality (close, not exact): agreement
     to the measured emitted-spelling tolerance, so a broken pricer or a mis-scaled weight is caught
     without asserting the two modes coincide."""
 
@@ -289,8 +289,8 @@ class TestModeOneVersusModeTwo:
 
 
 class TestPrecisionMonotonicity:
-    """Coarse-graining a constant must never RAISE its Mode 1 penalty. This is the property the
-    constant coarse-graining plan depends on, and the one a count-based Mode 2 provably lacks."""
+    """Coarse-graining a constant must never RAISE its Mode 1 penalty. This is the property a
+    coarse-graining of constants depends on, and the one a count-based Mode 2 provably lacks."""
 
     @pytest.mark.parametrize("skeleton", [
         ['*', '{c}', 'x1'],

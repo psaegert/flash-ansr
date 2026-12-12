@@ -1,12 +1,12 @@
-"""Condition dropout (owner ruling): "I'd like to have 10% condition dropout, meaning in
-10% of the training instances, the data tokens are not included in the sequence and the
-model has to learn to predict unconditionally."
+"""Condition dropout: 10% condition dropout, meaning in 10% of the training instances
+the data tokens are not included in the sequence and the model has to learn to predict
+unconditionally.
 
 In the CURRENT architecture (cross-attention over SetTransformer memory) this is
 implemented via the EXISTING optional-condition/null-memory routing: a
 `condition_dropout: 0.10` data config key drops the condition per instance with
 probability 0.10 (seeded draw seam), routing the null-memory path during training.
-Under the planned v24 self-attn-only decoder this becomes span omission — the data
+Under a self-attn-only decoder this becomes span omission — the data
 tokens are literally omitted from the sequence — the cleaner formulation.
 
 T3-style acceptance: dropout rate over N collated instances within tolerance, plus

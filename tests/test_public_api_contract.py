@@ -221,7 +221,7 @@ class TestRefiner:
 
 class TestGenerativeCatalog:
     """``LampleChartonCatalog`` / ``NoValidSampleFoundError`` -- srbf's SkeletonPoolModel baseline +
-    flash-ansr training import the generative catalog from ``symbolic_data`` (the data-layer owner;
+    flash-ansr training import the generative catalog from ``symbolic_data`` (the data layer, which defines it;
     0.6 replaced ``SkeletonPool`` with the catalog-based ``LampleChartonCatalog``)."""
 
     def test_importable(self):

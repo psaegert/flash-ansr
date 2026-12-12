@@ -102,7 +102,7 @@ def test_t5_numeric_pathway_reaches_decoder(tokenizer: Tokenizer, engine) -> Non
 
 def test_t5_ablation_reproduces_token_only_path(tokenizer: Tokenizer, engine) -> None:  # type: ignore[no-untyped-def]
     # Ablation is an EXTERNAL patch on this test's model instance, never a switch in the
-    # model class (owner ruling 2026-08-17: production stays clean and minimal; experiments
+    # model class (production stays clean and minimal; experiments
     # patch it or branch off it). Severing only the decoder's `extra_parallel_embeddings`
     # argument and landing bitwise on token-only logits ALSO proves that argument is the
     # sole route by which `input_num` reaches the logits.

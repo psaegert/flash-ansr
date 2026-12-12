@@ -1,4 +1,4 @@
-"""The tagged canonicalization follows the catalog's configured target canon (task #92)."""
+"""The tagged canonicalization follows the catalog's configured target canon."""
 from flash_ansr.data.streaming import _tagged_canonical_mode
 
 

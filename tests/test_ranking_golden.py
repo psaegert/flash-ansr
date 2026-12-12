@@ -252,7 +252,7 @@ class TestMdlEndToEnd:
         assert {"mdl", "mu"} <= names, "both must exist -- mu is the skeleton unit fit(complexity=) eats"
 
     def test_worker_prices_the_realized_spelling_not_the_emitted_one(self) -> None:
-        """The owner's R1 ruling: mdl is priced AFTER the constants are substituted.
+        """R1: mdl is priced AFTER the constants are substituted.
 
         Pricing the emitted spelling would make mdl a re-parameterisation of (n_nodes, n_constants)
         to 99% of within-problem pairs, and would be blind to constant precision -- the axis a future

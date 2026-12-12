@@ -46,8 +46,8 @@ def test_pre_encoder_reports_its_own_width():
 #
 # The per-site asserts above catch a mismatch once it reaches the pre-encoder. This one
 # catches it at the seam where it is INTRODUCED -- collate is the last place a batch can
-# still be normalized, and a single site left behind there is the failure the migration's
-# own plan flags as most likely to hide.
+# still be normalized, and a single site left behind there is the failure most likely to
+# go unnoticed.
 # ---------------------------------------------------------------------------
 
 class _DummyCatalog:

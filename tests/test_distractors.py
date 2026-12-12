@@ -1,4 +1,4 @@
-"""Distractors: unused input columns that keep their drawn values (owner rulings 2026-11-13)."""
+"""Distractors: unused input columns that keep their drawn values."""
 from collections import Counter
 
 import numpy as np

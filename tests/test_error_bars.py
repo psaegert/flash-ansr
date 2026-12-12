@@ -1,4 +1,4 @@
-"""Error bars on x and y (owner 2026-12-05; design/T8.3_NOISE_AND_ERROR_BARS.md).
+"""Error bars on x and y (design/T8.3_NOISE_AND_ERROR_BARS.md).
 
 The encoder of a model built with ``encoder_error_bars`` reads, per point, ``[x, y, lower bars, upper bars]`` with NaN
 where no bar is given; the stream emits the bars symbolic-data's structure x shape noise model simulated, and the

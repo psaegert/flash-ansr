@@ -1,4 +1,4 @@
-"""Inference precision (owner 2026-11-19: "Inference should run in bf16"): ComputeConfig.precision resolves to bf16
+"""Inference precision (inference runs in bf16 by default): ComputeConfig.precision resolves to bf16
 only where the device has native bf16, and the static decoder stores K/V in the layers' dtype, not the fp32 head's."""
 import contextlib
 

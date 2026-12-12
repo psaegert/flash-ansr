@@ -142,7 +142,7 @@ class TestPySRBranch:
     def test_the_pick_prices_under_the_two_part_code(self, tmp_path, monkeypatch, engine):
         """flash-ansr 0.18 ranks with the two-part code (mode mdl, no mdl_strength), whose per-bit weight
         depends on the support size. The pick asked for effective_weights, which raises under it, so on
-        2026-09-19 every PySR-alone row on solomon searched its whole budget and then recorded a
+        2026-09-19 every PySR-alone row of a benchmark run searched its whole budget and then recorded a
         RankingError. The fake above ranks with a fixed weight and never reached that path."""
         from flash_ansr.scoring import RankingConfig, two_part_strength
 
