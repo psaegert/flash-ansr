@@ -193,11 +193,30 @@ class TestTrainStep:
             _close(torch.tensor(value), torch.tensor(expected["logged"][key]), rtol=1e-5, atol=1e-7)
         current = {kit.RENAMED.get(name, name): change for name, change in record["delta"].items()}
         assert set(current) == set(expected["delta"]) - set(kit.DROPPED)
+        # Exactly the ZERO_GRADIENT parameters have a gradient at rounding level (an exactly zero gradient, as an
+        # unused buffer has, moves a parameter by weight decay alone, which is reproducible).
+        gradient = {kit.RENAMED.get(name, name): norm for name, norm in record["grad"].items()}
+        bound = kit.ZERO_GRADIENT_BOUND * math.sqrt(sum(norm * norm for norm in gradient.values()))
+        noise = sorted(name for name, norm in gradient.items() if 0.0 < norm <= bound)
+        assert all(gradient.get(name, 0.0) <= bound for name in kit.ZERO_GRADIENT), \
+            {name: gradient.get(name) for name in kit.ZERO_GRADIENT}
+        assert set(noise) <= set(kit.ZERO_GRADIENT), noise
+        outside: list[str] = []
+        largest = (0.0, "")
         for name, (total, absolute) in current.items():
             golden_total, golden_absolute = expected["delta"][name]
             if EXACT:
                 assert (total, absolute) == (golden_total, golden_absolute), name
                 continue
+            if name in kit.ZERO_GRADIENT:
+                continue
             # bfloat16 Newton-Schulz: a few per cent per tensor on another CPU, far below what a changed recipe moves.
-            assert abs(absolute - golden_absolute) <= 0.03 * golden_absolute + 1e-9, name
-            assert abs(total - golden_total) <= 0.03 * golden_absolute + 1e-9, name
+            allowed = 0.03 * golden_absolute + 1e-9
+            deviation = max(abs(absolute - golden_absolute), abs(total - golden_total)) / allowed
+            largest = max(largest, (deviation, name))
+            if deviation > 1.0:
+                outside.append(f"{name}: {deviation:.2f} of the tolerance")
+        assert not outside, outside
+        if largest[0] > 0.0:
+            warnings.warn(f"golden T8.3 train step: largest parameter-change deviation {largest[0]:.3f} of the "
+                          f"tolerance ({largest[1]})", stacklevel=2)

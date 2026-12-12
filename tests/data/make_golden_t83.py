@@ -72,6 +72,18 @@ DROPPED: dict[str, str] = {
     "encoder.sabs.0.mab.norm_kv.gamma": "a SAB is self-attention: its w_qkv reads only the query stream, so this norm was "
                                         "computed and discarded (unchanged by the golden training step)",
 }
+#: Parameters whose gradient is zero in exact arithmetic, so one optimizer step moves them by normalized rounding
+#: noise: the cross-attention key biases (the encoder memory carries no positions, so a key bias adds the same
+#: q . b to every logit of a query, which softmax ignores). Measured at the golden step: their gradient is 3e-10 to
+#: 7e-10 of the step's total gradient norm (the smallest other one is 1.5e-4), and their change moves by 3 % to 28 %
+#: between two CPU kernel paths of one machine. The test compares their change only in EXACT mode and checks instead
+#: that exactly these parameters have a gradient below ZERO_GRADIENT_BOUND of the total.
+ZERO_GRADIENT: tuple[str, ...] = (
+    "decoder.layers.0.cross_attention.w_k.bias",
+    "decoder.layers.1.cross_attention.w_k.bias",
+)
+ZERO_GRADIENT_BOUND = 1e-6
+
 #: Golden batch keys a cut removed, each with the reason (a buffer no trainer reads).
 DROPPED_BATCH_KEYS: dict[str, str] = {
     "residual": "per-point observed-minus-clean residual buffer; no trainer read it",
@@ -268,8 +280,19 @@ def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
                 logged[key] = float(extra[key])
 
     trainer._log_metrics = capture
+    grad: dict[str, float] = {}
     try:
         trainer._setup_training_state("cpu", verbose=False)
+        step_optimizer = trainer.optimizer.step
+
+        def read_gradients_then_step(*args: Any, **kwargs: Any) -> Any:
+            # Read-only: the gradient norms the optimizer is about to use (for the zero-gradient check; not stored).
+            for name, parameter in trainer.model.named_parameters():
+                if parameter.grad is not None:
+                    grad[name] = float(parameter.grad.detach().to(torch.float64).norm())
+            return step_optimizer(*args, **kwargs)
+
+        trainer.optimizer.step = read_gradients_then_step
         before = {name: parameter.detach().clone() for name, parameter in trainer.model.named_parameters()}
         rows = {key: value[:TRAIN_BATCH] for key, value in batch.items()}
         torch.manual_seed(0)
@@ -280,7 +303,7 @@ def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
             delta[name] = [float(change.sum()), float(change.abs().sum())]
     finally:
         trainer._release_datasets()
-    return {"logged": logged, "delta": delta}
+    return {"logged": logged, "delta": delta, "grad": grad}
 
 
 def build() -> dict[str, Any]:
@@ -291,8 +314,9 @@ def build() -> dict[str, Any]:
         stream, first, dataset = stream_record(config_dir)
         inputs = model_inputs(dataset, first)
         train_batch = train_rows(first)
+        train = train_record(config_dir, train_batch)
         return {"format": 2, "stream": stream, "model_inputs": inputs, "model": model_record(inputs),
-                "train_batch": train_batch, "train": train_record(config_dir, train_batch)}
+                "train_batch": train_batch, "train": {"logged": train["logged"], "delta": train["delta"]}}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
