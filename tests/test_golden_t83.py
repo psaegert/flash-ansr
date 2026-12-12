@@ -9,6 +9,7 @@ bit-equality instead, which is how a cut is checked on the machine that wrote th
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 import warnings
 from typing import Any
@@ -127,12 +128,63 @@ def _report_float_drift(first: dict[str, Any], stored: dict[str, Any]) -> None:
                       "the stored one): " + "; ".join(parts), stacklevel=2)
 
 
+def _same_values(actual: Any, expected: Any, where: str) -> None:
+    """Equal up to rounding: floating values at the stream record's tolerance (bit for bit in EXACT mode, NaN
+    matching NaN), everything else exactly. A number written as text is compared as the number."""
+    if isinstance(expected, torch.Tensor):
+        assert isinstance(actual, torch.Tensor), where
+        assert actual.shape == expected.shape and actual.dtype == expected.dtype, where
+        if not expected.is_floating_point():
+            assert torch.equal(actual, expected), where
+        elif EXACT:
+            bits = {2: torch.int16, 4: torch.int32, 8: torch.int64}[expected.element_size()]
+            assert torch.equal(actual.contiguous().view(bits), expected.contiguous().view(bits)), where
+        else:
+            torch.testing.assert_close(actual, expected, rtol=1e-9, atol=1e-9, equal_nan=True,
+                                       msg=lambda message: f"{where}: {message}")
+    elif isinstance(expected, dict):
+        assert isinstance(actual, dict) and set(actual) == set(expected), where
+        for key in expected:
+            _same_values(actual[key], expected[key], f"{where}/{key}")
+    elif isinstance(expected, (list, tuple)):
+        assert isinstance(actual, (list, tuple)) and len(actual) == len(expected), where
+        for index, (a, b) in enumerate(zip(actual, expected)):
+            _same_values(a, b, f"{where}[{index}]")
+    elif isinstance(expected, float) and isinstance(actual, float) and not EXACT:
+        assert (math.isnan(actual) and math.isnan(expected)) or math.isclose(actual, expected, rel_tol=1e-9,
+                                                                             abs_tol=1e-9), where
+    elif isinstance(expected, str) and isinstance(actual, str) and actual != expected and not EXACT:
+        try:
+            a, b = float(actual), float(expected)
+        except ValueError:
+            raise AssertionError(f"{where}: {actual!r} != {expected!r}") from None
+        assert math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9), (where, actual, expected)
+    else:
+        assert actual == expected or (isinstance(expected, float) and math.isnan(expected) and math.isnan(actual)), \
+            (where, actual, expected)
+
+
 class TestTrainStep:
+    def test_the_stream_draws_the_stored_batch(self, golden: dict[str, Any],
+                                               stream_run: tuple[dict[str, Any], dict[str, Any], str]) -> None:
+        """The train record runs on the stored ``train_batch``; this ties that batch to the stream as it is drawn
+        now, value by value. The stream record compares floating data by per-row moments, which a reordering inside
+        a row (points, columns) leaves unchanged; this comparison does not."""
+        _, first, _ = stream_run
+        stored = {key: value for key, value in golden["train_batch"].items() if key not in kit.DROPPED_BATCH_KEYS}
+        _report_float_drift(first, stored)
+        current = kit.train_rows(first)
+        assert set(current) == set(stored)
+        for key, value in stored.items():
+            _same_values(current[key], value, key)
+
     def test_one_step_is_unchanged(self, golden: dict[str, Any],
                                    stream_run: tuple[dict[str, Any], dict[str, Any], str]) -> None:
-        _, first, config_dir = stream_run
+        """One optimizer step on the stored batch. Detection limit: the toleranced mode catches a learning rate
+        changed by x1.10 but not by x1.01 (parameter changes carry the 3 % bfloat16 Newton-Schulz tolerance, and the
+        logged scalars precede the update); EXACT mode catches both."""
+        _, _, config_dir = stream_run
         stored = golden["train_batch"]
-        _report_float_drift(first, stored)
         record = kit.train_record(config_dir, {key: value for key, value in stored.items()
                                                if key not in kit.DROPPED_BATCH_KEYS})
         expected = golden["train"]

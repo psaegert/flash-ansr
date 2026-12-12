@@ -19,7 +19,7 @@ Three records, each built from ``configs/v25.0-T8.3-120M`` as it stands:
   The stream record compares floating data by its moments, and another CPU's math library may round a drawn value
   differently in the last bit; with 64-bit input encoding that is a different input, which can move the gradient
   norm past the record's tolerance while the loss stays within it. Stored, the train record checks the training
-  code alone.
+  code alone, and the test ties the stored batch to the stream value by value, at the stream record's tolerance.
 
 ``tests/test_golden_t83.py`` compares the current code against the file. A change that is MEANT to move one of
 these numbers regenerates the file in the same commit and says which record moved and why; a cut that renames or
