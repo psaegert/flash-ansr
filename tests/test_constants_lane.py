@@ -18,8 +18,6 @@ PIN = "flash-ansr 0.19.1 with simplipy 0.14.8"
 
 #: Configurations this build serves.
 SERVED = ("test", "v25.0-T8.3-120M")
-#: Configurations of the removed IEEE-754 format.
-IEEE = ("v25.0-T1", "v25.0-T8-120M", "v25.0-T8.1-20M")
 
 
 def _ieee_vocabulary() -> dict:
@@ -32,6 +30,11 @@ def _ieee_vocabulary() -> dict:
     return config
 
 
+def _declared_ieee_vocabulary() -> dict:
+    """The IEEE-754 vocabulary as the format's tokenizer configs wrote it, with the format declared."""
+    return {**_ieee_vocabulary(), "constants_format": "ieee754_bytes_f64"}
+
+
 @pytest.mark.parametrize("name", SERVED)
 def test_served_configs_carry_the_format(name: str) -> None:
     config = load_config(get_path("configs", name, "tokenizer.yaml"))
@@ -42,10 +45,9 @@ def test_served_configs_carry_the_format(name: str) -> None:
     assert "<ieee754>" not in tokenizer and "<b00>" not in tokenizer
 
 
-@pytest.mark.parametrize("name", IEEE)
-def test_ieee_format_configs_are_refused_by_name(name: str) -> None:
+def test_an_ieee_format_config_is_refused_by_name() -> None:
     with pytest.raises(ValueError, match="constants_format='ieee754_bytes_f64'") as error:
-        Tokenizer.from_config(get_path("configs", name, "tokenizer.yaml"))
+        Tokenizer.from_config(_declared_ieee_vocabulary())
     assert "<ieee754>" in str(error.value) and f"T8-era models run on {PIN}" in str(error.value)
 
 
@@ -55,7 +57,7 @@ def test_a_model_with_an_ieee_vocabulary_is_refused_when_it_is_built() -> None:
     from flash_ansr import FlashANSRModel
 
     config = load_config(get_path("configs", "v25.0-T8.3-120M", "model.yaml"))
-    config["tokenizer"] = get_path("configs", "v25.0-T8-120M", "tokenizer.yaml")
+    config["tokenizer"] = _declared_ieee_vocabulary()
     with pytest.raises(ValueError, match="<ieee754>") as error:
         FlashANSRModel.from_config(config)
     assert f"T8-era models run on {PIN}" in str(error.value)

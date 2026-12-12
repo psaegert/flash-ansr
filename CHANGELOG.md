@@ -116,6 +116,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `input_projections` and `regroup_adamuon_state`.
 
 ### Removed
+- **The configuration bundles of earlier releases**: `configs/v24.0-T13`..`T16`, `configs/v25.0-T1`..`T7`,
+  `T7-20M`, `T8-{3M,20M,120M,1B}`, `T8.1-{3M,20M,120M}`, `configs/v26.0-3M` and `configs/test_set`, and six test
+  configs nothing read (`configs/test/{model,train}_{no_numeric_head,numeric_head,numeric_head_deterministic}.yaml`).
+  This release builds none of them. Each is in the repository at tag v0.19.1, where the README's training column
+  now links the T8 bundles.
 - **Attention options that no model uses.** Exclusive self-attention (`decoder_use_xsa_self_attn`) and the decoder's
   attention output gates (`decoder_self_attn_gate`, `decoder_cross_attn_gate`) are removed. A model config that sets
   one of them to true is refused with a message that names it; flash-ansr 0.20.2 is the last release that builds

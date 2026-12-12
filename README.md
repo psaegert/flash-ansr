@@ -100,9 +100,9 @@ The v25.0-T8 series: one recipe and one data prior at three sizes. Pick by the h
 
 | Checkpoint | Parameters | Training | Notes |
 |---|---|---|---|
-| [`psaegert/flash-ansr-v25.0-T8-3M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-3M) | 3.5M | 1.5M steps, batch 128, `configs/v25.0-T8-3M` | the smallest; comfortable on a CPU |
-| [`psaegert/flash-ansr-v25.0-T8-20M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-20M) | 23.7M | 1.5M steps, batch 128, `configs/v25.0-T8-20M` | the reference checkpoint for this release |
-| [`psaegert/flash-ansr-v25.0-T8-120M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-120M) | 123.6M | 1.5M steps, batch 128, `configs/v25.0-T8-120M` | the largest; a GPU is advisable |
+| [`psaegert/flash-ansr-v25.0-T8-3M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-3M) | 3.5M | 1.5M steps, batch 128, [`configs/v25.0-T8-3M`](https://github.com/psaegert/flash-ansr/tree/v0.19.1/configs/v25.0-T8-3M) (at v0.19.1) | the smallest; comfortable on a CPU |
+| [`psaegert/flash-ansr-v25.0-T8-20M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-20M) | 23.7M | 1.5M steps, batch 128, [`configs/v25.0-T8-20M`](https://github.com/psaegert/flash-ansr/tree/v0.19.1/configs/v25.0-T8-20M) (at v0.19.1) | the reference checkpoint for this release |
+| [`psaegert/flash-ansr-v25.0-T8-120M`](https://huggingface.co/psaegert/flash-ansr-v25.0-T8-120M) | 123.6M | 1.5M steps, batch 128, [`configs/v25.0-T8-120M`](https://github.com/psaegert/flash-ansr/tree/v0.19.1/configs/v25.0-T8-120M) (at v0.19.1) | the largest; a GPU is advisable |
 
 ```sh
 flash_ansr install psaegert/flash-ansr-v25.0-T8-20M

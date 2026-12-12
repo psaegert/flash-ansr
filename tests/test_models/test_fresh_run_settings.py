@@ -1,8 +1,7 @@
 """A fresh training run carries every fix whose default is legacy (FRESH_RUN_SETTINGS).
 
 The fixes default to the legacy behaviour so that old checkpoints load bit-identically; the trainer refuses to
-start a NEW model without them. The v25.0-T8 series was trained without two of them because nothing checked,
-so the T8 configs are the case that must fail here, and the T8.1 configs the case that must pass.
+start a NEW model without them. The test config carries every fix and must pass.
 """
 import ast
 import inspect
@@ -27,9 +26,6 @@ PLAIN_DEFAULTS = {
     # a record of the training data written by the trainer, not a setting
     "trained_with_missing_values",
 }
-T8_1_SIZES = ("3M", "20M", "120M")
-# The fixes T8.1 was defined to carry. A fix registered later is checked on the newest new-run config below.
-T8_1_FIXES = ("encoder_mask_query_norms", "sanitize_input_num", "head_fp32", "pre_encoder_bits")
 NEW_RUN_CONFIGS = ("v25.0-T8.3-120M",)
 
 
@@ -54,8 +50,7 @@ def test_every_defaulted_model_key_is_classified():
     assert set(FRESH_RUN_SETTINGS) <= keys, "every registered fix is read by from_config"
 
 
-#: The vocabulary the models here are built with: the T8 and T8.1 configs' own is of the removed IEEE-754 constants
-#: format, and the encoder checked here does not read the vocabulary.
+#: The vocabulary the models here are built with (the encoder checked here does not read it).
 TOKENIZER = get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml")
 
 
@@ -82,23 +77,9 @@ def _padding_change(model: FlashANSRModel, n: int = 16, rows: int = 1024) -> flo
     return float((tight - wide).norm() / tight.norm())
 
 
-def test_t8_is_refused_and_depends_on_padding():
-    model = _model("v25.0-T8-3M")
-    assert set(model.fresh_run_deviations()) == {"encoder_mask_query_norms", "sanitize_input_num",
-                                                 "encoder_absent_inputs"}
-    assert _padding_change(model) > 1e-2
-
-
-@pytest.mark.parametrize("size", T8_1_SIZES)
-def test_t8_1_configs_state_every_fix(size):
-    config = yaml.safe_load(open(get_path("configs", f"v25.0-T8.1-{size}", "model.yaml")))
-    # Stated in the file, not inherited from a default that happens to agree today.
-    assert {key: config.get(key) for key in T8_1_FIXES} == {key: FRESH_RUN_SETTINGS[key] for key in T8_1_FIXES}
-
-
-def test_t8_1_carries_every_fix_and_ignores_padding():
-    model = _model("v25.0-T8.1-3M")
-    assert not set(model.fresh_run_deviations()) & set(T8_1_FIXES)
+def test_the_test_config_carries_every_fix_and_ignores_padding():
+    model = _model("test")
+    assert not model.fresh_run_deviations()
     assert _padding_change(model) < 1e-6
 
 
@@ -180,8 +161,8 @@ def test_a_resumed_run_keeps_the_settings_it_started_with(tmp_path):
 
 @pytest.mark.parametrize("key", sorted(REMOVED_MODEL_KEYS))
 def test_a_removed_attention_option_is_refused_by_name_when_on(key):
-    config = load_config(get_path("configs", "v25.0-T8.1-3M", "model.yaml"))
-    config["simplipy_engine"] = "acj-4-llm_0.16"
+    config = load_config(get_path("configs", "test", "model.yaml"))
+    config["tokenizer"] = TOKENIZER
     config[key] = True
     with pytest.raises(ValueError, match=key):
         FlashANSRModel.from_config(config)
@@ -189,8 +170,7 @@ def test_a_removed_attention_option_is_refused_by_name_when_on(key):
 
 def test_a_removed_attention_option_set_false_is_ignored():
     # older configs write the options as false; such a config builds the model it always built
-    config = load_config(get_path("configs", "v25.0-T8.1-3M", "model.yaml"))
-    config["simplipy_engine"] = "acj-4-llm_0.16"
+    config = load_config(get_path("configs", "test", "model.yaml"))
     config["tokenizer"] = TOKENIZER
     plain = FlashANSRModel.from_config(dict(config))
     config.update({key: False for key in REMOVED_MODEL_KEYS})
