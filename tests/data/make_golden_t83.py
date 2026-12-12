@@ -14,8 +14,10 @@ Three records, each built from ``configs/v25.0-T8.3-120M`` as it stands:
   eval mode on three of those sequences: logits, encoder memory, outlier-head scores, and a greedy decode with and
   without the key/value cache. The inputs are stored with the outputs, so the record does not move with the stream.
 - **train:** one optimizer step of a ``Trainer`` built from the T8.3 train config around that small model, in fp32,
-  on the stream's first ``TRAIN_BATCH`` sequences: the loss terms, the gradient norm, and per parameter the sum and
-  absolute sum of its change. Those sequences are stored with the record (``train_batch``), as the model inputs are.
+  on ``TRAIN_BATCH`` sequences of the stream's first batch (``train_indices``: the first ones, with a sequence whose
+  conditioning is dropped swapped in when none of them is, so the step reaches every parameter, the null memory
+  included): the loss terms, the gradient norm, and per parameter the sum and absolute sum of its change. Those
+  sequences are stored with the record (``train_batch``), as the model inputs are.
   The stream record compares floating data by its moments, and another CPU's math library may round a drawn value
   differently in the last bit; with 64-bit input encoding that is a different input, which can move the gradient
   norm past the record's tolerance while the loss stays within it. Stored, the train record checks the training
@@ -68,21 +70,15 @@ SMALL = {
 #: Current parameter name -> the name its golden weight was drawn under (a cut that renames a module).
 RENAMED: dict[str, str] = {}
 #: Golden parameter names a cut removed, each with the reason (a module that no T8.3 output reads).
-DROPPED: dict[str, str] = {
-    "encoder.sabs.0.mab.norm_kv.gamma": "a SAB is self-attention: its w_qkv reads only the query stream, so this norm was "
-                                        "computed and discarded (unchanged by the golden training step)",
-}
-#: Parameters whose gradient is zero in exact arithmetic, so one optimizer step moves them by normalized rounding
-#: noise: the cross-attention key biases (the encoder memory carries no positions, so a key bias adds the same
-#: q . b to every logit of a query, which softmax ignores). Measured at the golden step: their gradient is 3e-10 to
-#: 7e-10 of the step's total gradient norm (the smallest other one is 1.5e-4), and their change moves by 3 % to 28 %
-#: between two CPU kernel paths of one machine. The test compares their change only in EXACT mode and checks instead
-#: that exactly these parameters have a gradient below ZERO_GRADIENT_BOUND of the total.
-ZERO_GRADIENT: tuple[str, ...] = (
-    "decoder.layers.0.cross_attention.w_k.bias",
-    "decoder.layers.1.cross_attention.w_k.bias",
-)
-ZERO_GRADIENT_BOUND = 1e-6
+DROPPED: dict[str, str] = {}
+#: The train step must reach every parameter: each one's gradient (each output slice of a fused projection, see
+#: ``FUSED``) exceeds this fraction of the step's total gradient norm. A parameter no output reads has none, and one
+#: whose gradient is zero in exact arithmetic carries rounding noise only, which AdamW's first step normalizes into a
+#: full-size change: a key bias that softmax cancels measured 1e-11 to 7e-10 of the total, the smallest real
+#: gradient 1.5e-4.
+GRADIENT_FLOOR = 1e-6
+#: Fused projections, by parameter-name suffix: their output slices in forward order (query, key, value).
+FUSED: dict[str, tuple[str, ...]] = {"w_qkv.weight": ("q", "k", "v"), "w_kv.weight": ("k", "v")}
 
 #: Golden batch keys a cut removed, each with the reason (a buffer no trainer reads).
 DROPPED_BATCH_KEYS: dict[str, str] = {
@@ -263,9 +259,51 @@ def _plain(value: Any) -> Any:
     return item() if callable(item) and type(value).__module__ == "numpy" else copy.deepcopy(value)
 
 
+def train_indices(batch: dict[str, Any]) -> list[int]:
+    """The rows of a stream batch the train record uses: the first ``TRAIN_BATCH``, with the last swapped for the
+    batch's first sequence whose conditioning is dropped when none of them is one (only such a sequence reaches the
+    null memory)."""
+    conditioned = [bool(value) for value in batch["condition_mask"]]
+    indices = list(range(TRAIN_BATCH))
+    if all(conditioned[:TRAIN_BATCH]):
+        dropped = [row for row, flag in enumerate(conditioned) if not flag]
+        if not dropped:
+            raise ValueError("the stream's first batch has no sequence with its conditioning dropped")
+        indices[-1] = dropped[0]
+    return indices
+
+
+def _rows(value: Any, indices: list[int]) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value[torch.tensor(indices)]
+    if isinstance(value, (list, tuple)):
+        return type(value)(value[index] for index in indices)
+    return value[indices]
+
+
 def train_rows(batch: dict[str, Any]) -> dict[str, Any]:
-    """The first ``TRAIN_BATCH`` sequences of a stream batch, copied, with numpy scalars as Python numbers."""
-    return {key: _plain(value[:TRAIN_BATCH]) for key, value in batch.items()}
+    """The ``train_indices`` rows of a stream batch, copied, with numpy scalars as Python numbers."""
+    indices = train_indices(batch)
+    return {key: _plain(_rows(value, indices)) for key, value in batch.items()}
+
+
+def gradient_norms(model: torch.nn.Module) -> tuple[dict[str, float], list[str]]:
+    """The gradient norm of every parameter, of each output slice for a fused projection (``name[q]``, ...), and
+    the names of the parameters without a gradient."""
+    norms: dict[str, float] = {}
+    missing: list[str] = []
+    for name, parameter in model.named_parameters():
+        if parameter.grad is None:
+            missing.append(name)
+            continue
+        gradient = parameter.grad.detach().to(torch.float64)
+        labels = next((parts for suffix, parts in FUSED.items() if name.endswith(suffix)), None)
+        if labels is None:
+            norms[name] = float(gradient.norm())
+        else:
+            for label, part in zip(labels, gradient.chunk(len(labels), dim=0)):
+                norms[f"{name}[{label}]"] = float(part.norm())
+    return norms, missing
 
 
 def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
@@ -281,15 +319,16 @@ def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
 
     trainer._log_metrics = capture
     grad: dict[str, float] = {}
+    no_grad: list[str] = []
     try:
         trainer._setup_training_state("cpu", verbose=False)
         step_optimizer = trainer.optimizer.step
 
         def read_gradients_then_step(*args: Any, **kwargs: Any) -> Any:
-            # Read-only: the gradient norms the optimizer is about to use (for the zero-gradient check; not stored).
-            for name, parameter in trainer.model.named_parameters():
-                if parameter.grad is not None:
-                    grad[name] = float(parameter.grad.detach().to(torch.float64).norm())
+            # Read-only: the gradients the optimizer is about to use (for the gradient check; not stored).
+            norms, missing = gradient_norms(trainer.model)
+            grad.update(norms)
+            no_grad.extend(missing)
             return step_optimizer(*args, **kwargs)
 
         trainer.optimizer.step = read_gradients_then_step
@@ -303,7 +342,7 @@ def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
             delta[name] = [float(change.sum()), float(change.abs().sum())]
     finally:
         trainer._release_datasets()
-    return {"logged": logged, "delta": delta, "grad": grad}
+    return {"logged": logged, "delta": delta, "grad": grad, "no_grad": no_grad}
 
 
 def build() -> dict[str, Any]:
@@ -316,7 +355,8 @@ def build() -> dict[str, Any]:
         train_batch = train_rows(first)
         train = train_record(config_dir, train_batch)
         return {"format": 2, "stream": stream, "model_inputs": inputs, "model": model_record(inputs),
-                "train_batch": train_batch, "train": {"logged": train["logged"], "delta": train["delta"]}}
+                "train_indices": train_indices(first), "train_batch": train_batch,
+                "train": {"logged": train["logged"], "delta": train["delta"]}}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

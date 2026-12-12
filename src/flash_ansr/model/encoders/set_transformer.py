@@ -1,4 +1,5 @@
 """Set Transformer encoder building blocks."""
+import math
 import warnings
 from typing import List, Optional, Union
 
@@ -9,6 +10,12 @@ from torch.utils.checkpoint import checkpoint
 
 from flash_ansr.model.common import FeedForward, RMSSetNorm
 from flash_ansr.model.encoders.base import SetEncoder
+
+
+def _projection_bias(dim_out: int, fan_in: int) -> nn.Parameter:
+    """A projection bias drawn as ``nn.Linear`` draws its own: uniform on +-1/sqrt(fan_in)."""
+    bound = 1.0 / math.sqrt(fan_in)
+    return nn.Parameter(torch.empty(dim_out).uniform_(-bound, bound))
 
 
 class MultiheadAttentionBlock(nn.Module):
@@ -27,7 +34,8 @@ class MultiheadAttentionBlock(nn.Module):
     dropout : float, optional
         Dropout probability applied inside scaled dot-product attention. Defaults to ``0.0``.
     bias : bool, optional
-        Whether to include bias terms in the projections. Defaults to ``True``.
+        Whether the query, value and output projections carry a bias. Keys never do (see ``__init__``).
+        Defaults to ``True``.
     is_self_attention : bool, optional
         When ``True``, query/key/value share projections and ``dim_q`` must equal ``dim_kv``. Defaults to ``False``.
     query_is_projected : bool, optional
@@ -54,10 +62,15 @@ class MultiheadAttentionBlock(nn.Module):
         self.is_self_attention = is_self_attention
         self.query_is_projected = query_is_projected
 
+        # No key bias: the attention reads a set, so its keys carry no position, and a key bias b adds the same
+        # q . b to every logit of a query, which softmax cancels (its gradient is zero in exact arithmetic). The fused
+        # projections are therefore built without a bias, and the query and value biases are added after the split.
+        self.q_bias: Optional[nn.Parameter] = None
         if self.is_self_attention:
             if dim_q != dim_kv:
                 raise ValueError("For self-attention, dim_q must be equal to dim_kv.")
-            self.w_qkv = nn.Linear(dim_q, 3 * dim_out, bias=bias)
+            self.w_qkv = nn.Linear(dim_q, 3 * dim_out, bias=False)
+            self.q_bias = _projection_bias(dim_out, dim_q) if bias else None
         else:
             if self.query_is_projected:
                 # If query is pre-projected, its dimension must match dim_out
@@ -66,7 +79,8 @@ class MultiheadAttentionBlock(nn.Module):
                 self.w_q = nn.Identity()
             else:
                 self.w_q = nn.Linear(dim_q, dim_out, bias=bias)  # type: ignore
-            self.w_kv = nn.Linear(dim_kv, 2 * dim_out, bias=bias)
+            self.w_kv = nn.Linear(dim_kv, 2 * dim_out, bias=False)
+        self.v_bias = _projection_bias(dim_out, dim_kv) if bias else None
 
         self.w_o = nn.Linear(dim_out, dim_out, bias=bias)
 
@@ -101,6 +115,10 @@ class MultiheadAttentionBlock(nn.Module):
         else:
             q = self.w_q(query)  # This will be an identity operation if query_is_projected
             k, v = self.w_kv(key_value).chunk(2, dim=-1)
+        if self.q_bias is not None:
+            q = q + self.q_bias
+        if self.v_bias is not None:
+            v = v + self.v_bias
 
         q = q.view(batch_size, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(batch_size, seq_len_kv, self.n_heads, self.head_dim).transpose(1, 2)

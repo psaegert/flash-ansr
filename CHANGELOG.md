@@ -44,6 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their cross-attention reads the key/value stream. Outputs are unchanged (the T8.3 golden fixtures hold bit for bit).
   A state dict carrying `encoder.sabs.*.mab.norm_kv.*` no longer loads; models trained before this change run on their
   pinned releases.
+- **Attention over a set or over the encoder memory has no key bias.** A key bias b adds the same q . b to every
+  logit of a query, which softmax cancels, so its gradient is zero in exact arithmetic and an optimizer step moved it
+  by rounding noise alone. The encoder's attentions (SAB, ISAB, PMA) build their fused projection without a bias and
+  add the query and value biases after the split (`q_bias`, `v_bias`); the decoder's cross-attention key projection
+  has no bias. Decoder self-attention keeps its key bias: rotary embeddings rotate it by position. With the same
+  weights, outputs agree with the previous code up to rounding; the T8.3 golden fixtures were regenerated. The
+  v25.0-T8.3-120M shape trains 16,640 parameters fewer. A state dict carrying the removed biases (`w_qkv.bias`,
+  `w_kv.bias`, `cross_attention.w_k.bias`) no longer loads; models trained before this change run on their pinned
+  releases.
 - **Saved `FitResult`s move to format 5**, which adds each candidate's `n_rows`, `coverage` and `fvu_all`; the
   ranking reads them. A result saved in an earlier format is refused at `FitResult.load` with a message saying so;
   re-run the fit.

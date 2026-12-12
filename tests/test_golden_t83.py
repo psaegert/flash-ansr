@@ -24,6 +24,10 @@ kit = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(kit)
 
 EXACT = os.environ.get("FLASH_ANSR_GOLDEN_EXACT") == "1"
+#: Relative tolerance on a parameter's change (sum and absolute sum) in the toleranced mode. The optimizer's
+#: Newton-Schulz runs in bfloat16, so another CPU's rounding moves a change a little: three CI runs measured at most
+#: 8e-4 relative, which this leaves about six times over.
+DELTA_RTOL = 0.005
 
 
 def _close(actual: torch.Tensor, expected: torch.Tensor, rtol: float, atol: float) -> None:
@@ -99,15 +103,15 @@ class TestModel:
         assert names == set(golden["train"]["delta"]) - set(kit.DROPPED)
 
 
-def _report_float_drift(first: dict[str, Any], stored: dict[str, Any]) -> None:
-    """Warn (not fail) when this machine's stream rounds the stored batch's floating data differently. The stream
-    record gates data generation; the message counts, per tensor, the 64-bit values that differ, their differing
-    bits, and the largest distance in units in the last place."""
+def _report_float_drift(drawn: dict[str, Any], stored: dict[str, Any]) -> None:
+    """Warn (not fail) when this machine's stream rounds the stored batch's floating data differently: ``drawn``
+    holds the same rows as drawn now. The stream record gates data generation; the message counts, per tensor, the
+    64-bit values that differ, their differing bits, and the largest distance in units in the last place."""
     parts = []
     for key, value in stored.items():
-        if not (isinstance(value, torch.Tensor) and value.dtype == torch.float64) or key not in first:
+        if not (isinstance(value, torch.Tensor) and value.dtype == torch.float64) or key not in drawn:
             continue
-        current = first[key][:value.shape[0]]
+        current = drawn[key]
         if current.shape != value.shape:
             continue
         a = current.contiguous().view(torch.int64)
@@ -172,8 +176,9 @@ class TestTrainStep:
         a row (points, columns) leaves unchanged; this comparison does not."""
         _, first, _ = stream_run
         stored = {key: value for key, value in golden["train_batch"].items() if key not in kit.DROPPED_BATCH_KEYS}
-        _report_float_drift(first, stored)
+        assert kit.train_indices(first) == golden["train_indices"]
         current = kit.train_rows(first)
+        _report_float_drift(current, stored)
         assert set(current) == set(stored)
         for key, value in stored.items():
             _same_values(current[key], value, key)
@@ -181,8 +186,8 @@ class TestTrainStep:
     def test_one_step_is_unchanged(self, golden: dict[str, Any],
                                    stream_run: tuple[dict[str, Any], dict[str, Any], str]) -> None:
         """One optimizer step on the stored batch. Detection limit: the toleranced mode catches a learning rate
-        changed by x1.10 but not by x1.01, nor 1e-3 added to one embedding entry (parameter changes carry the 3 %
-        bfloat16 Newton-Schulz tolerance, and the logged scalars precede the update); EXACT mode catches all three."""
+        changed by x1.01 (every change moves 1 %, twice the tolerance) but not 1e-3 added to one weight of the numeric
+        embedding (the largest change then moves 4e-5 relative); EXACT mode catches both."""
         _, _, config_dir = stream_run
         stored = golden["train_batch"]
         record = kit.train_record(config_dir, {key: value for key, value in stored.items()
@@ -193,14 +198,14 @@ class TestTrainStep:
             _close(torch.tensor(value), torch.tensor(expected["logged"][key]), rtol=1e-5, atol=1e-7)
         current = {kit.RENAMED.get(name, name): change for name, change in record["delta"].items()}
         assert set(current) == set(expected["delta"]) - set(kit.DROPPED)
-        # Exactly the ZERO_GRADIENT parameters have a gradient at rounding level (an exactly zero gradient, as an
-        # unused buffer has, moves a parameter by weight decay alone, which is reproducible).
-        gradient = {kit.RENAMED.get(name, name): norm for name, norm in record["grad"].items()}
-        bound = kit.ZERO_GRADIENT_BOUND * math.sqrt(sum(norm * norm for norm in gradient.values()))
-        noise = sorted(name for name, norm in gradient.items() if 0.0 < norm <= bound)
-        assert all(gradient.get(name, 0.0) <= bound for name in kit.ZERO_GRADIENT), \
-            {name: gradient.get(name) for name in kit.ZERO_GRADIENT}
-        assert set(noise) <= set(kit.ZERO_GRADIENT), noise
+        # The step reaches every parameter: none is without a gradient, and each one (each output slice of a fused
+        # projection) is above GRADIENT_FLOOR of the total, so a parameter no output reads, or one whose gradient is
+        # zero in exact arithmetic, fails here.
+        assert not record["no_grad"], record["no_grad"]
+        total_norm = math.sqrt(sum(norm * norm for norm in record["grad"].values()))
+        weak = {name: norm / total_norm for name, norm in record["grad"].items()
+                if norm <= kit.GRADIENT_FLOOR * total_norm}
+        assert not weak, weak
         outside: list[str] = []
         largest = (0.0, "")
         for name, (total, absolute) in current.items():
@@ -208,10 +213,7 @@ class TestTrainStep:
             if EXACT:
                 assert (total, absolute) == (golden_total, golden_absolute), name
                 continue
-            if name in kit.ZERO_GRADIENT:
-                continue
-            # bfloat16 Newton-Schulz: a few per cent per tensor on another CPU, far below what a changed recipe moves.
-            allowed = 0.03 * golden_absolute + 1e-9
+            allowed = DELTA_RTOL * golden_absolute + 1e-9
             deviation = max(abs(absolute - golden_absolute), abs(total - golden_total)) / allowed
             largest = max(largest, (deviation, name))
             if deviation > 1.0:

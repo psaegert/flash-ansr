@@ -108,7 +108,10 @@ class Attention(nn.Module):
         self.use_rope = use_rope
 
         self.w_q = nn.Linear(dim, dim)
-        self.w_k = nn.Linear(dim, dim)
+        # A key bias b adds the same q . b to every logit of a query, which softmax cancels (its gradient is zero in
+        # exact arithmetic), unless rotary embeddings rotate it by position. So only rotated keys carry one;
+        # cross-attention reads the encoder memory, whose positions are only seed indices, and is not rotated.
+        self.w_k = nn.Linear(dim, dim, bias=use_rope)
         self.w_v = nn.Linear(dim, dim)
         self.w_o = nn.Linear(dim, dim)
         self.dropout = dropout
