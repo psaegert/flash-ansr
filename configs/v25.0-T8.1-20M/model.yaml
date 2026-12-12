@@ -1,4 +1,4 @@
-# v25.0-T8.1-20M: v25.0-T8-20M with the two fixes T8 was trained without (flash-ansr 900e20d, default off
+# v25.0-T8.1-20M: v25.0-T8-20M with two encoder options T8 was trained without (flash-ansr 900e20d, default off
 # so that old checkpoints load bit-identically, and never switched on in a run config): the ISAB
 # self-refinement set norms read the valid rows only (encoder_mask_query_norms), so the encoding no
 # longer depends on the zero rows a training batch pads a set with and inference never adds; and the
@@ -8,7 +8,7 @@
 #
 # v25.0-T8-20M: the T7-20M shape (the 20M point of the v23 size ladder: encoder 384-d, 6 heads,
 # 2 ISAB + 2 SAB, FFN 1152; decoder 384-d, 6 heads, 6 layers, FFN 1152) WITHOUT the pre-logits
-# LayerNorm (owner ruling 2026-09-07, see head_pre_logits_norm below). Every other pin is T7's
+# LayerNorm (see head_pre_logits_norm below). Every other pin is T7's
 # (binary64 numeric channel, seq len 256, optional condition, outlier head).
 simplipy_engine: 'acj-5-4-llm'
 tokenizer: './tokenizer.yaml'
@@ -48,7 +48,7 @@ decoder_ffn_hidden_dim: 1152
 decoder_dropout: 0.1
 decoder_block_self_attn_norm: 'rms'
 decoder_block_cross_attn_norm: 'rms'
-# No LayerNorm before the final logit projection (owner ruling 2026-09-07). T7-20M showed the
+# No LayerNorm before the final logit projection. T7-20M showed the
 # norm moves the loss-flat logit-offset drift into its own gain and bias (rms 1.65/0.48 at 575k
 # -> 14.5/16.3 at 1.5M, mean |logit| 34 -> 1,881) instead of removing it; the restoring force
 # is the z-loss in train.yaml, and the head activations stay bounded by decoder_output_norm.

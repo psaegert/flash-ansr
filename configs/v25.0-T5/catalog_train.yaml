@@ -1,7 +1,7 @@
 # v25.0-T5 catalog: T4 + the minimal operator reweight (pow/rootn 5). Priors, typed slots, holdout pools, canon: unchanged from T4.
 # support endpoints cauchy(0,10) UNCAPPED, literal_prior cauchy(0,5), n_support 1-1024,
 # max_tries 4. Typed slots, operator weights, holdout pools, canon: unchanged from T3.
-# Base: v25.0-T3, the corrected target canon. Identical to v25.0-T2 in every pin
+# Base: v25.0-T3, the permissive target canon. Identical to v25.0-T2 in every pin
 # except simplify_mode: targets canonicalize in the PERMISSIVE corpus tier, the
 # designed choice -- data generates FROM the simplified skeleton (target == data),
 # so the lossy tier is licensed and buys the denser canon (mean ratio 0.936 vs
@@ -62,8 +62,8 @@ allow_nan: false
 simplify: true
 simplify_mode: 'permissive'
 
-# Literals at constant leaves: cauchy(0, 5), the v23.8 prior (owner ruling 2026-08-31;
-# replaces the v24-era int/rounded mixture on this arm). Typed slots below keep their own
+# Literals at constant leaves: cauchy(0, 5), the v23.8 prior (it replaces the v24-era
+# int/rounded mixture on this arm). Typed slots below keep their own
 # priors -- they belong to the typed-exponent redesign, not to the literal prior.
 literal_prior:
   name: cauchy
@@ -96,12 +96,9 @@ typed_slots:
         values: [2, -2, 3, -3, 4, -4, 5, -5]
         weights: [4, 4, 3, 3, 2, 2, 1, 1]
 
-# Support prior restored to the v23.8 form (wandb run v238-1b-resync is the source of
-# truth): box endpoints are cauchy(0, 10) and the box is UNCAPPED -- no [-30, 30] clip.
-# The normal(0,10)+clip form T3 inherited descends from flash-ansr's v23.0/v23.1-era
-# config snapshot; research moved to cauchy-uncapped at v23.2 and ran it through v23.8,
-# but the change never crossed repos (1fc8528 then propagated the stale form into every
-# catalog). Owner ruling 2026-08-31: no caps, cauchy like 23.8.
+# Support prior in the v23.8 form: box endpoints are cauchy(0, 10) and the box is UNCAPPED -- no
+# [-30, 30] clip and no caps. Cauchy-uncapped is the support prior of v23.2 through v23.8; the
+# normal(0,10)+clip form of the v23.0/v23.1 configs is not used.
 support_sampler:
   support_prior:
     name: "sampler"
@@ -124,12 +121,12 @@ support_sampler:
 
 variables: ['x1', 'x2', 'x3', 'x4', 'x5', 'x6', 'x7', 'x8', 'x9', 'x10', 'x11', 'x12', 'x13', 'x14', 'x15', 'x16', 'x17']
 
-# v25.0-T5 operator prior (owner ruling 2026-09-02): pow/rootn 4 -> 5, everything else
+# v25.0-T5 operator prior: pow/rootn 4 -> 5, everything else
 # unchanged -- a deliberately minimal, non-overfitting reweight. Measured on T4@750k
 # (prior_align.py): benchmark canonical laws carry transcendentals at x0.3-1.1 of the
 # training token frequency and pow at x2-4.4; configured draw shares move
-# transcendentals 22.6% -> 20.9%, pow+rootn 12.9% -> 14.9%. Delivered frequencies are
-# re-measured before launch (canonicalization and rejection reshape them).
+# transcendentals 22.6% -> 20.9%, pow+rootn 12.9% -> 14.9%. Delivered frequencies differ
+# from the configured shares (canonicalization and rejection reshape them).
 operator_weights:
   "+": 10
   "-": 10

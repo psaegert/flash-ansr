@@ -1,8 +1,8 @@
 # v24.0-T14 pilot catalog: the T13 shape (v23.0-3M size/support, v24 generation
 # surface -- concrete numeric literals via the choice + rounded mixture, typed
-# exponent slots for pow/rootn) with two ruled changes: the acj-4 engine pinned
-# (pin-everything ruling, 2026-08-24) and support oversampling retired -- the
-# owner-ruled all-or-nothing whole-box rejection shapes the prior
+# exponent slots for pow/rootn) with two changes: the acj-4 engine pinned (every
+# dependency is pinned) and support oversampling retired -- the all-or-nothing
+# whole-box rejection shapes the prior
 # (support_oversampling_max defaults to 1 and is deliberately absent here).
 type: lample_charton
 simplipy_engine: 'acj-4'

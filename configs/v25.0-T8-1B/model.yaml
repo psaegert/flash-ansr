@@ -35,7 +35,7 @@ decoder_ffn_hidden_dim: 3840
 decoder_dropout: 0.1
 decoder_block_self_attn_norm: 'rms'
 decoder_block_cross_attn_norm: 'rms'
-# No LayerNorm before the final logit projection (owner ruling 2026-09-07). T7-20M showed the
+# No LayerNorm before the final logit projection. T7-20M showed the
 # norm moves the loss-flat logit-offset drift into its own gain and bias (rms 1.65/0.48 at 575k
 # -> 14.5/16.3 at 1.5M, mean |logit| 34 -> 1,881) instead of removing it; the restoring force
 # is the z-loss in train.yaml, and the head activations stay bounded by decoder_output_norm.

@@ -5,7 +5,7 @@
 #     <bos> <data> m_1 .. m_128 </data> <expression> ... </expression> <eos>
 # with bidirectional attention over the data block and causal attention over the expression
 # (decoder_data_mode below; the two tags are learned vectors inside the decoder). Every other pin
-# follows the T8 recipe (owner ruling 2026-09-10: every model from v26 on carries the 20M/120M
+# follows the T8 recipe (every model from v26 on carries the 20M/120M
 # improvements): head in float32 under mixed precision, no pre-logits LayerNorm (the z-loss in
 # train.yaml is the restoring force), binary64 numeric channel, seq len 256, optional condition,
 # outlier head.
@@ -46,7 +46,7 @@ decoder_max_seq_len: 256
 decoder_ffn_hidden_dim: 576
 decoder_dropout: 0.1
 decoder_block_self_attn_norm: 'rms'
-# No LayerNorm before the final logit projection (owner ruling 2026-09-07): T7-20M showed the norm
+# No LayerNorm before the final logit projection: T7-20M showed the norm
 # moves the loss-flat logit-offset drift into its own gain and bias instead of removing it; the
 # restoring force is the z-loss in train.yaml, and the head activations stay bounded by
 # decoder_output_norm.

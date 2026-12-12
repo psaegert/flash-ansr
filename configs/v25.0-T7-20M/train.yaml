@@ -1,9 +1,9 @@
-# v25.0-T7-20M: the T7 arm at 20M parameters over 1.5M steps (solomon RTX 4090). Data and training
+# v25.0-T7-20M: the T7 arm at 20M parameters over 1.5M steps (one RTX 4090). Data and training
 # pins are T7's verbatim (catalog_train.yaml with the depth and width priors on the plain sampler,
 # trapezoid, AdamW, head_pre_logits_norm, symbolic-data 0.18.0, simplipy 0.14.6); only
 # model.yaml (the 20M shape) and the step budget differ.
 #
-# Steps: 1.5M (owner ruling 2026-09-04). The trapezoid keeps T7's 1/79/20 proportions: warmup 15k,
+# Steps: 1.5M. The trapezoid keeps T7's 1/79/20 proportions: warmup 15k,
 # constant 1e-4 to 1.2M, cooldown to 1.5M. Checkpoints stay on T7's 25k grid so matched-step
 # comparisons (100k, 450k, 750k, 1M) line up against the 3M run.
 #

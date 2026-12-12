@@ -1,4 +1,4 @@
-# v25.0-T8-3M: the CROSS-ATTENTION control of v26.0-3M (owner ruling 2026-09-10: a fair comparison of
+# v25.0-T8-3M: the CROSS-ATTENTION control of v26.0-3M (a fair comparison of
 # the 3M model with cross-attention against the prefix decoder), and the 3M point of the T8 ladder. This
 # file is v26.0-3M's train.yaml verbatim -- the two runs differ in model.yaml's data path only. The 3M shape
 # of v25.0-T7; the training recipe is v25.0-T8-20M's verbatim -- AdaMuon, z-loss 1e-4, no pre-logits
@@ -8,10 +8,9 @@
 # plain sampler, symbolic-data 0.18.0, simplipy 0.14.6). The 20M config's own header is kept below for
 # the reasoning behind the recipe.
 #
-# v25.0-T8-20M: the T7-20M recipe with the three changes of the owner ruling 2026-09-07, after the
-# T7-20M post-mortem (the pre-logits LayerNorm's gain and bias carried a loss-flat logit-offset
-# drift that Adam's sign-persistence turned into a x50 logit blow-up and, through the bf16 head,
-# into a ruined second half of the run):
+# v25.0-T8-20M: the T7-20M recipe with three changes. In T7-20M the pre-logits LayerNorm's gain and
+# bias carried a loss-flat logit-offset drift that Adam's sign-persistence turned into a x50 logit
+# growth, which the bf16 head carried into the second half of the run. The changes:
 #   1. AdaMuon (Si, Zhang, Shen 2025, arXiv:2507.11005) instead of AdamW. The hidden matrices take
 #      the sign-stabilized, orthogonalized, variance-normalized, RMS-aligned update; embeddings, the
 #      heads' projections and every bias or norm gain stay on AdamW. The RMS alignment reuses T7's
@@ -22,8 +21,8 @@
 # Everything else is T7-20M's verbatim: the data pins (catalog_train.yaml with the depth and width
 # priors on the plain sampler, symbolic-data 0.18.0, simplipy 0.14.6), the 20M shape, 1.5M steps
 # on the 1/79/20 trapezoid (warmup 15k, constant 1e-4 to 1.2M, cooldown to 1.5M), checkpoints on
-# the 25k grid so matched-step comparisons line up against T7-3M and T7-20M. If this run succeeds
-# the recipe is the default for every run after it (owner ruling 2026-09-07).
+# the 25k grid so matched-step comparisons line up against T7-3M and T7-20M. The recipe is the
+# default for every run after it.
 #
 # Numeric format: IEEE-754 binary64 throughout. Constants are 8 byte tokens over the
 # 256-symbol alphabet; the encoder and the numeric channel are binary64.
@@ -64,7 +63,7 @@ train_dataset: ./dataset_train.yaml
 val_dataset: "./dataset_val.yaml"
 val_batch_size: 128
 # The validation pool is kept alive NEXT TO the training pool. On a shared GPU node the job owns
-# cores_total/num_gpus cores (16 on compgpu14); the training pool takes the rest (-w on the command
+# cores_total/num_gpus cores (16 on the training node); the training pool takes the rest (-w on the command
 # line), these two only stretch validation wall time.
 validate_num_workers: 2
 # Sized for the per-task validation curves: 2,048 instances leaves too much

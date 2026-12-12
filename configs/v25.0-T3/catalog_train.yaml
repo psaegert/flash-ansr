@@ -1,4 +1,4 @@
-# v25.0-T3 catalog: the corrected target canon. Identical to v25.0-T2 in every pin
+# v25.0-T3 catalog: the permissive target canon. Identical to v25.0-T2 in every pin
 # except simplify_mode: targets canonicalize in the PERMISSIVE corpus tier, the
 # designed choice -- data generates FROM the simplified skeleton (target == data),
 # so the lossy tier is licensed and buys the denser canon (mean ratio 0.936 vs

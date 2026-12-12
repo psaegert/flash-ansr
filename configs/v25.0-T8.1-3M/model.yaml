@@ -1,11 +1,11 @@
-# v25.0-T8.1-3M: v25.0-T8-3M with the two fixes T8 was trained without (flash-ansr 900e20d, default off
+# v25.0-T8.1-3M: v25.0-T8-3M with two encoder options T8 was trained without (flash-ansr 900e20d, default off
 # so that old checkpoints load bit-identically, and never switched on in a run config): the ISAB
 # self-refinement set norms read the valid rows only (encoder_mask_query_norms), so the encoding no
 # longer depends on the zero rows a training batch pads a set with and inference never adds; and the
 # numeric embedding is zero where a position carries no number (sanitize_input_num). Every other line is
 # T8's; its header follows.
 #
-# v25.0-T8-3M: the CROSS-ATTENTION control of v26.0-3M (owner ruling 2026-09-10: a fair comparison of the
+# v25.0-T8-3M: the CROSS-ATTENTION control of v26.0-3M (a fair comparison of the
 # 3M model with cross-attention against the prefix decoder). Byte-identical to configs/v26.0-3M except the
 # data path: the set transformer's 128 memory slots reach the expression through cross-attention in every
 # decoder block, as in every v25 model. It is also the 3M point of the T8 ladder (T8-20M, T8-120M): the
@@ -55,7 +55,7 @@ decoder_max_seq_len: 256
 decoder_ffn_hidden_dim: 576
 decoder_dropout: 0.1
 decoder_block_self_attn_norm: 'rms'
-# No LayerNorm before the final logit projection (owner ruling 2026-09-07): T7-20M showed the norm
+# No LayerNorm before the final logit projection: T7-20M showed the norm
 # moves the loss-flat logit-offset drift into its own gain and bias instead of removing it; the
 # restoring force is the z-loss in train.yaml, and the head activations stay bounded by
 # decoder_output_norm.

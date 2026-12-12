@@ -1,7 +1,7 @@
-# v25.0-T2: the acj-5-4-llm engine arm (3M params, 1.5M steps, solomon RTX 4090).
+# v25.0-T2: the acj-5-4-llm engine arm (3M params, 1.5M steps, one RTX 4090).
 #
 # Identical to v25.0-T1 except the engine pin: the arm contrast against T1 (acj-4,
-# compgpu14 A100) is engine-only by construction -- same stack, priors, tasks, fold.
+# one A100) is engine-only by construction -- same stack, priors, tasks, fold.
 #
 # Numeric format: IEEE-754 binary64 throughout. Constants are 8 byte tokens over the
 # 256-symbol alphabet; the encoder and the numeric channel are binary64.

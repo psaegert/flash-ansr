@@ -1,4 +1,4 @@
-# v24.0-T16: THE FULL v24.0 RUN (3M params, 1.5M steps, solomon RTX 4090) -- the
+# v24.0-T16: THE FULL v24.0 RUN (3M params, 1.5M steps, one RTX 4090) -- the
 # complete audited task set: noise mixture, outlier head, complexity block with
 # hypothesis mode, predict_y, promptable masking and the <predict_constants>
 # infilling block (collection-stability gated). T13/T15 architecture and batch;
@@ -25,7 +25,7 @@ train_dataset: ./dataset_train.yaml
 val_dataset: "./dataset_val.yaml"
 val_batch_size: 128
 # 4x the T13 val size: the pilot's read is the per-task val curves, and 2,048
-# instances left too much variance on them (owner request 2026-08-24).
+# instances left too much variance on them.
 val_size: 8_192
 
 compile_mode: 'reduce-overhead'
@@ -38,7 +38,7 @@ wandb_watch_log_freq: 1000
 steps: 1_500_000
 
 # Outlier-head auxiliary loss (small: the head must not distort the encoder);
-# pos_weight 1.0 = calibrated suspicion scores (ruling 2026-08-24).
+# pos_weight 1.0 = calibrated suspicion scores.
 outlier_loss_weight: 0.05
 outlier_pos_weight: 1.0
 device: cuda
