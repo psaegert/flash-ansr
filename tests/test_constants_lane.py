@@ -46,13 +46,25 @@ def test_served_configs_carry_the_format(name: str) -> None:
 def test_ieee_format_configs_are_refused_by_name(name: str) -> None:
     with pytest.raises(ValueError, match="constants_format='ieee754_bytes_f64'") as error:
         Tokenizer.from_config(get_path("configs", name, "tokenizer.yaml"))
-    assert PIN in str(error.value)
+    assert "<ieee754>" in str(error.value) and f"T8-era models run on {PIN}" in str(error.value)
+
+
+def test_a_model_with_an_ieee_vocabulary_is_refused_when_it_is_built() -> None:
+    """``FlashANSR.load`` builds the model from its config first, so a checkpoint of the format stops there, before
+    any weights are read."""
+    from flash_ansr import FlashANSRModel
+
+    config = load_config(get_path("configs", "v25.0-T8.3-120M", "model.yaml"))
+    config["tokenizer"] = get_path("configs", "v25.0-T8-120M", "tokenizer.yaml")
+    with pytest.raises(ValueError, match="<ieee754>") as error:
+        FlashANSRModel.from_config(config)
+    assert f"T8-era models run on {PIN}" in str(error.value)
 
 
 def test_an_undeclared_ieee_vocabulary_is_refused_by_its_span_opener() -> None:
     with pytest.raises(ValueError, match="<ieee754>") as error:
         Tokenizer.from_config(_ieee_vocabulary())
-    assert PIN in str(error.value)
+    assert f"T8-era models run on {PIN}" in str(error.value)
 
 
 def test_an_ieee_vocabulary_is_refused_beside_the_numeral_tokens() -> None:

@@ -18,13 +18,14 @@ T8_ERA_MODELS_PIN = "T8-era models run on flash-ansr 0.19.1 with simplipy 0.14.8
 #: The removed IEEE-754 constants format: its name in tokenizer.yaml and its span opener.
 IEEE754_FORMAT_NAME = "ieee754_bytes_f64"
 IEEE754_SPAN_TOKEN = "<ieee754>"
+#: What a refusal of the IEEE-754 constants format says.
+IEEE754_FORMAT_REMOVED = f"the IEEE-754 constants format ({IEEE754_SPAN_TOKEN} spans) was removed. {T8_ERA_MODELS_PIN}"
 
 
 def ieee754_vocabulary_refusal(what: str) -> str:
     """The message refusing a vocabulary that carries the IEEE-754 span opener (``what``: e.g. "This checkpoint's
     vocabulary")."""
-    return (f"{what} carries {IEEE754_SPAN_TOKEN}: it writes numbers in the IEEE-754 constants format, which was "
-            f"removed. {T8_ERA_MODELS_PIN}")
+    return f"{what} carries {IEEE754_SPAN_TOKEN}: {IEEE754_FORMAT_REMOVED}"
 
 
 def is_off(value: Any) -> bool:

@@ -5,8 +5,8 @@ from typing import Iterator, Any, Literal
 
 import torch
 
-from flash_ansr.removed import (IEEE754_FORMAT_NAME, IEEE754_SPAN_TOKEN, T8_ERA_PIN, ieee754_vocabulary_refusal,
-                                refuse_removed)
+from flash_ansr.removed import (IEEE754_FORMAT_NAME, IEEE754_FORMAT_REMOVED, IEEE754_SPAN_TOKEN,
+                                ieee754_vocabulary_refusal, refuse_removed)
 from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils import numerals
 
@@ -68,8 +68,7 @@ class Tokenizer:
         # is checked by its alphabet instead, below.
         declared = config_.get("constants_format")
         if declared == IEEE754_FORMAT_NAME:
-            refuse_removed(config_, {"constants_format": "the IEEE-754 constants format was removed; " + T8_ERA_PIN},
-                           where="tokenizer config")
+            refuse_removed(config_, {"constants_format": IEEE754_FORMAT_REMOVED}, where="tokenizer config")
         if declared is not None and declared not in CONSTANTS_FORMATS:
             raise ValueError(
                 f"This tokenizer declares constants_format {declared!r}, but this build serves "
