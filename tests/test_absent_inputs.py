@@ -213,7 +213,7 @@ def _estimator(absent: str, missing_values: bool = False) -> FlashANSR:
     tokenizer = Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
     return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True),
                      flash_ansr_model=_model(absent, missing_values).eval(),
-                     tokenizer=tokenizer, generation_config=SoftmaxSamplingConfig(draws=4, emission='constants'),
+                     tokenizer=tokenizer, generation_config=SoftmaxSamplingConfig(draws=4),
                      refine={'n_restarts': 1}, compute={'workers': 0}, model_directory=None)
 
 

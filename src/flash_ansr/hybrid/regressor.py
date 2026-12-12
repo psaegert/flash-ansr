@@ -90,7 +90,7 @@ class HybridConfig:
     and of the added candidates' pricing that PySR's share pays besides the search.
     ``first_chunk`` / ``min_chunk``: the generation chunk sizes; ``pysr_niterations_ceiling``: PySR's
     iteration cap (the clock stops it first); ``min_search_s``: below this search time PySR is not
-    run. ``emission``: the emission format Flash-ANSR generates in. ``pysr``: PySR's own knobs."""
+    run. ``pysr``: PySR's own knobs."""
 
     budget_s: float | None = None
     ratio: float | None = None
@@ -109,7 +109,6 @@ class HybridConfig:
     min_chunk: int = 16
     pysr_niterations_ceiling: int = 1_000_000
     min_search_s: float = 0.5
-    emission: str = "fittable"
     pysr: PySRSettings = field(default_factory=PySRSettings)
 
     def __post_init__(self) -> None:
@@ -214,10 +213,6 @@ class HybridRegressor:
         self._prepared = True
         if self.snapshot_dir is not None:
             self.snapshot_dir.mkdir(parents=True, exist_ok=True)
-        # The emission format is the decoder's sampling policy (flash-ansr 0.17): set once, here.
-        generation = getattr(self.model, "generation_config", None)
-        if generation is not None and hasattr(generation, "emission"):
-            generation.emission = self.config.emission
         cfg = self.config
         searches = int(cfg.niterations or 0) > 0 if cfg.mode == "knobs" else self.pysr_seconds(float(cfg.ratio or 0.0)) > 0
         if searches and cfg.pysr.warmup:

@@ -32,8 +32,7 @@ def _estimator(engine, tokenizer, optional_condition: bool, guidance_weight: flo
     model = FlashANSRModel.from_config(cfg)  # random weights: the memory routing is what is under test
     model.eval()
     return FlashANSR(simplipy_engine=engine, flash_ansr_model=model, tokenizer=tokenizer,
-                     # the test vocabulary has no emission flags
-                     generation_config=SoftmaxSamplingConfig(draws=4, emission='constants', guidance_weight=guidance_weight),
+                     generation_config=SoftmaxSamplingConfig(draws=4, guidance_weight=guidance_weight),
                      refine={'n_restarts': 1}, compute={'workers': 0}, model_directory=None)
 
 

@@ -18,6 +18,7 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, record_non_finite_drop, simplify_realized)
 from flash_ansr.model.tokenizer import Tokenizer
+from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, refuse_removed
 from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 from flash_ansr.model.pre_encoder import IEEE754PreEncoder
 from flash_ansr.preprocessing import FlashANSRPreprocessor, PromptPrefix
@@ -32,6 +33,14 @@ TerminalFunction: TypeAlias = Callable[[Tuple[int, ...]], bool]
 
 # The install that loads models trained with SimpliPy 0.14's rules, such as the published v25.0-T8 models.
 LEGACY_ENGINE_INSTALL = 'pip install "flash-ansr==0.19.1" "simplipy==0.14.8"'
+
+# Prompt options that were removed, refused by name when set (see :mod:`flash_ansr.removed`).
+REMOVED_PROMPT_KEYS: dict[str, str] = {
+    "hypothesize": "hypothesized complexity (the <hypothesize> boundary) was removed; the stated complexity "
+                   "stays. " + T8_ERA_PIN,
+    "mask": "the mask modes (<mask_all>, <mask_fittable>) were removed: in the one output format every free "
+            "parameter is a <constant>. " + T8_ERA_PIN,
+}
 
 
 def engine_refusal_message(engine: Any, refusal: Exception) -> str:
@@ -101,7 +110,7 @@ FRESH_RUN_SETTINGS: dict[str, Any] = {
 }
 
 _PIN_0202 = "a model trained with it runs on flash-ansr 0.20.2."
-_NEVER_RELEASED = "no released model uses it, and this version cannot build it."
+_NEVER_RELEASED = NEVER_RELEASED
 #: Architecture options that were removed, each with where a model that used it still runs. A config that sets one
 #: to true is refused (from_config); false, as older configs write it, is ignored.
 REMOVED_MODEL_KEYS: dict[str, str] = {
@@ -817,19 +826,13 @@ class FlashANSRModel(nn.Module):
     def complexity_prefix(self, mu: "float | int | None" = None, *,
                           sigma: "float | None" = None,
                           bounds: "tuple[float, float] | None" = None,
-                          hypothesize: bool = False,
-                          mask: "str | None" = None) -> tuple[list[int], list[float]]:
-        """The generation prompt, up to the point where the model takes over.
+                          **removed: Any) -> tuple[list[int], list[float]]:
+        """The generation prompt, up to the point where the model takes over::
 
-        The prompt is everything GIVEN, in canonical order, and it ends at the boundary
-        (owner ruling 2026-08-27)::
+            <bos> <complexity> <float> </complexity> <expression>
 
-            <bos> [mask flag] [<complexity> <float> </complexity>] <hypothesize>
-            <bos> [mask flag] [<complexity> <float> </complexity>] <expression>
-
-        With ``<hypothesize>`` the model authors the property blocks it wants and then
-        opens the expression itself; without it the harness opens ``<expression>`` and the
-        model writes only the body. Either way generation starts at the LAST token here.
+        The harness opens ``<expression>`` and the model writes only the body; generation starts at the
+        LAST token here.
 
         ``mu`` conditions on a stated complexity: it rides the numeric channel of a compact
         ``<float>``, because a number the CALLER supplies is compact. Sweep it over a grid
@@ -838,53 +841,35 @@ class FlashANSRModel(nn.Module):
 
         ``sigma`` adds a spread to the stated ``mu`` (both in mu units) for a model trained with
         ``complexity_block.spread``: the block then carries two ``<float>`` tokens, mean then spread.
-
-        ``mu`` and ``hypothesize`` COMPOSE: state what you know, let the model hypothesize
-        the rest. What you stated may not be hypothesized again -- the decode grammar bans
-        re-opening a block already in the prefix, so the two never contradict each other.
-
-        ``mask`` selects the promptable target format (owner ruling 2026-08-24): ``'all'``
-        or ``'fittable'`` insert the harness-owned flag directly after ``<bos>``, so the
-        model emits the expression under simplipy's corresponding masking policy --
-        constants as ``<constant>`` placeholders for a downstream fitter instead of
-        predicted values. ``None`` (the default) is the unmasked format. It composes with
-        everything and may be used alone.
+        ``bounds=(low, high)`` states a complexity range instead.
 
         Returns ``(initial_tokens, input_num)`` for generation.
         """
+        refuse_removed(removed, REMOVED_PROMPT_KEYS, where="complexity_prefix")
+        unknown = sorted(set(removed) - set(REMOVED_PROMPT_KEYS))
+        if unknown:
+            raise TypeError(f"complexity_prefix got unexpected keyword arguments {unknown}")
         if sigma is not None and mu is None:
             raise ValueError("sigma is the spread of a stated complexity: give mu as well")
         if bounds is not None and (mu is not None or sigma is not None):
             raise ValueError("bounds=(low, high) states a complexity range on its own: drop mu and sigma")
-        if mu is None and bounds is None and not hypothesize and mask is None:
-            raise ValueError("give at least one of mu=<value> (condition on a stated "
-                             "complexity), hypothesize=True (let the model author property "
-                             "blocks), or mask=... (promptable target format)")
+        if mu is None and bounds is None:
+            raise ValueError("give mu=<value> (a stated complexity) or bounds=(low, high) (a stated range)")
         # Deferred import: flash_ansr.data imports the model package, not the other way around.
         from flash_ansr.data.serialization import (
-            COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPLEXITY_START_TOKEN,
-            HYPOTHESIS_TOKEN, MASK_MODE_TOKENS)
+            COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPLEXITY_START_TOKEN)
 
         required: list[str] = []
-        if mask is not None:
-            if mask not in MASK_MODE_TOKENS:
-                raise ValueError(f"mask must be one of {sorted(MASK_MODE_TOKENS)} or None, got {mask!r}")
-            required.append(MASK_MODE_TOKENS[mask])
         if mu is not None:
             required += [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
         if bounds is not None:
             required += [COMPLEXITY_START_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
-        if hypothesize:
-            required.append(HYPOTHESIS_TOKEN)
         missing = [token for token in required if token not in self.tokenizer]
         if missing:
             raise ValueError(f"this checkpoint's vocabulary is missing {missing}")
 
         tokens = [self.tokenizer['<bos>']]
         numeric = [float("nan")]
-        if mask is not None:
-            tokens.append(self.tokenizer[MASK_MODE_TOKENS[mask]])
-            numeric.append(float("nan"))
         if mu is not None:
             if sigma is None:
                 tokens += [self.tokenizer[COMPLEXITY_START_TOKEN],
@@ -905,16 +890,9 @@ class FlashANSRModel(nn.Module):
                        self.tokenizer[COMPACT_CONSTANT_TOKEN], self.tokenizer[COMPACT_CONSTANT_TOKEN],
                        self.tokenizer[COMPLEXITY_END_TOKEN]]
             numeric += [float("nan"), float("nan"), low, high, float("nan")]
-        if hypothesize:
-            # The boundary. The model was never trained to utter it -- only the harness may
-            # hand over the pen -- and everything after it carries loss.
-            tokens.append(self.tokenizer[HYPOTHESIS_TOKEN])
-            numeric.append(float("nan"))
-        elif '<expression>' in self.tokenizer:
-            # No boundary, so generation starts after <expression> and the model writes the
-            # body only. Force-feeding a token it would have emitted anyway removes a step
-            # where it could emit something else. Vocabularies without the wrappers (the
-            # pre-v24 lane) simply end the prompt earlier, as they always did.
+        if '<expression>' in self.tokenizer:
+            # Generation starts after <expression> and the model writes the body only. Force-feeding a
+            # token it would have emitted anyway removes a step where it could emit something else.
             tokens.append(self.tokenizer['<expression>'])
             numeric.append(float("nan"))
         return tokens, numeric
@@ -995,7 +973,6 @@ class FlashANSRModel(nn.Module):
         input_num: list[float] | None = None,
         memory: torch.Tensor | None = None,
         guidance_weight: float | None = None,
-        constrain_ieee754: bool = False,
     ) -> tuple[list[list[int]], list[float], list[bool]] | tuple[list[list[int]], list[float]]:
         """Decode candidate expressions from ``data`` by top-k / top-p (nucleus) sampling.
 
@@ -1049,11 +1026,6 @@ class FlashANSRModel(nn.Module):
         guidance_weight : float, optional
             Classifier-free guidance weight (optional-condition models only): ``1`` is a pure
             conditioned decode, ``0`` a pure prior decode, ``>1`` amplifies the data signal.
-        constrain_ieee754 : bool, optional
-            Apply the v24 constrained-decoding vocabulary mask (grammar over ``<ieee754>``
-            spans; ``<float>`` forbidden outright). Applied AFTER the CFG combine and BEFORE
-            top-k / temperature / top-p; like those, it shapes only the sampling distribution
-            (``original_scores`` stays the raw conditioned log-likelihood). Defaults to False.
 
         Returns
         -------
@@ -1110,16 +1082,9 @@ class FlashANSRModel(nn.Module):
                 batch_size=batch_size, temperature=temperature, valid_only=valid_only,
                 simplify=simplify, unique=unique, verbose=verbose, return_raw=return_raw,
                 prompt_prefix=prompt_prefix, initial_tokens=initial_tokens,
-                input_num=input_num, memory=memory, constrain_ieee754=constrain_ieee754)
+                input_num=input_num, memory=memory)
 
         device = data.device
-
-        # v24 constrained decoding (T6/T7): a stateless vocabulary mask recomputed per step
-        # from each row's token prefix (correct under KV cache + mini-batching by construction).
-        grammar = None
-        if constrain_ieee754:
-            from flash_ansr.decoding.constrained import IEEE754GrammarConstraint
-            grammar = IEEE754GrammarConstraint(self.tokenizer)
 
         # --- 1. Vectorized Initialization ---
         base_tokens, base_input_num = self._resolve_generation_prefix(
@@ -1238,16 +1203,6 @@ class FlashANSRModel(nn.Module):
                         next_token_uncond = logits_uncond[:, -1, :]
                         next_token_logits = next_token_uncond + guidance_weight * (next_token_logits - next_token_uncond)
 
-                    if grammar is not None:
-                        # Hard grammar constraint: applied AFTER the CFG combine, BEFORE the
-                        # top_k/temperature/top_p shaping. Like those transforms it steers only
-                        # WHICH tokens are drawn; `original_scores` above stays the raw
-                        # conditioned log-likelihood.
-                        forbidden = grammar.forbidden(
-                            sequences[batch_indices, :current_length],
-                            remaining=max_len - current_length)
-                        next_token_logits = next_token_logits.masked_fill(forbidden, -float('inf'))
-
                     if top_k > 0:
                         top_k_val = min(top_k, next_token_logits.size(-1))
                         ignore_mask = next_token_logits < torch.topk(next_token_logits, top_k_val, dim=1)[0][..., -1, None]
@@ -1336,7 +1291,6 @@ class FlashANSRModel(nn.Module):
         initial_tokens: list[int] | None = None,
         input_num: list[float] | None = None,
         memory: torch.Tensor | None = None,
-        constrain_ieee754: bool = False,
     ) -> tuple[list[list[int]], list[float], list[bool]] | tuple[list[list[int]], list[float]]:
         """Static-shape, position-indexed-KV variant of ``sample_top_kp`` (Stage 1b).
 
@@ -1371,13 +1325,6 @@ class FlashANSRModel(nn.Module):
             raise ValueError(
                 f"max_len {max_len} exceeds the decoder's max_seq_len {rope_limit}; the static "
                 f"decode indexes the RoPE table by absolute position and cannot extrapolate.")
-
-        # v24 constrained decoding (T6/T7): the mask is stateless (recomputed per step from the
-        # token prefix), so the static position-indexed cache needs no extra bookkeeping.
-        grammar = None
-        if constrain_ieee754:
-            from flash_ansr.decoding.constrained import IEEE754GrammarConstraint
-            grammar = IEEE754GrammarConstraint(self.tokenizer)
 
         block0 = self.decoder.layers[0]
 
@@ -1503,13 +1450,6 @@ class FlashANSRModel(nn.Module):
                     original_scores = torch.log_softmax(active_logits, dim=-1)     # BEFORE top_k/p/temp
 
                     work = active_logits
-                    if grammar is not None:
-                        # Hard grammar constraint BEFORE the top_k/temperature/top_p shaping
-                        # (mirrors the dynamic path; `original_scores` stays raw).
-                        forbidden = grammar.forbidden(
-                            sequences[global_active, :current_length],
-                            remaining=max_len - current_length)
-                        work = work.masked_fill(forbidden, -float('inf'))
                     if top_k > 0:
                         top_k_val = min(top_k, work.size(-1))
                         ignore = work < torch.topk(work, top_k_val, dim=1)[0][..., -1, None]

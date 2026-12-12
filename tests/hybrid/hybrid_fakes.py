@@ -36,7 +36,7 @@ def fake_model(seconds_per_candidate: float, call_overhead: float, engine=None, 
 
     fit.counter = 0
     model = SimpleNamespace(
-        fit=fit, generation_config=SimpleNamespace(draws=1024, emission="fittable"),
+        fit=fit, generation_config=SimpleNamespace(draws=1024),
         simplipy_engine=engine if engine is not None else SimpleNamespace(operator_arity={"*": 2, "+": 2}),
         ranking=SimpleNamespace(as_dict=lambda: dict(ranking or {"mode": "mdl", "mdl_strength": 1e-2})),
         n_restarts=8, refiner_method="curve_fit_lm", refiner_p0_noise="normal", refiner_p0_noise_kwargs={"loc": 0.0, "scale": 5},

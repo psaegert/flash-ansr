@@ -18,7 +18,6 @@ from test_task_blocks import _source
 from flash_ansr import FlashANSRDataset, get_path
 from flash_ansr.data.serialization import MASKED_CONSTANT_TOKEN, serialize_numeral_tokens, tagged_target_tokens
 from flash_ansr.model.tokenizer import Tokenizer
-from flash_ansr.preprocessing import CapabilityUnavailable, emission_flag_token
 from flash_ansr.utils import numerals
 from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
@@ -208,18 +207,6 @@ class TestTokenizer:
             Tokenizer.from_config(config)
 
 
-class TestEmission:
-    def test_fittable_is_the_only_format_and_needs_no_flag(self, numeral_tokenizer: Tokenizer) -> None:
-        assert emission_flag_token("fittable", numeral_tokenizer) is None
-        for emission in ("constants", "skeleton"):
-            with pytest.raises(CapabilityUnavailable, match="fittable"):
-                emission_flag_token(emission, numeral_tokenizer)
-
-    def test_the_ieee_format_keeps_its_flags(self, ieee_tokenizer: Tokenizer) -> None:
-        assert emission_flag_token("fittable", ieee_tokenizer) == "<mask_fittable>"
-        assert emission_flag_token("constants", ieee_tokenizer) is None
-
-
 class TestStream:
     def test_targets_carry_no_values_and_no_flags(self, numeral_tokenizer: Tokenizer) -> None:
         complexity = {"p_present": 0.5, "p_hypothesize": 0.0}
@@ -340,12 +327,6 @@ class TestFit:
         nsr = self._estimator(SoftmaxSamplingConfig(draws=4))
         prefix = nsr._prepare_prompt_prefix(complexity=None)
         assert prefix is None or not any(token in prefix.tokens for token in ("<mask_fittable>", "<mask_all>"))
-
-    def test_the_ieee_grammar_is_refused(self) -> None:
-        from flash_ansr import SoftmaxSamplingConfig
-
-        with pytest.raises(CapabilityUnavailable, match="constrain_ieee754"):
-            self._estimator(SoftmaxSamplingConfig(draws=4, constrain_ieee754=True))
 
 
 class TestRealRunConfig:

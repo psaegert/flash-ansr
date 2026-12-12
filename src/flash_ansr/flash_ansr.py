@@ -39,8 +39,7 @@ from symbolic_data.token_ops import normalize_skeleton
 from flash_ansr._refine_pool import RecoverableForkPool
 from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
-from flash_ansr.preprocessing import (
-    CapabilityUnavailable, PromptPrefix, apply_emission_flag, emission_flag_token, prepare_prompt_prefix)
+from flash_ansr.preprocessing import CapabilityUnavailable, PromptPrefix, prepare_prompt_prefix
 from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
                                TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY,
@@ -66,7 +65,7 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import NonFiniteExpressionError, numeral_value, record_non_finite_drop, simplify_and_mask, simplify_realized
 from flash_ansr.data.serialization import TAGGED_DIALECT_TOKENS
 from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
-from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT, FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
+from flash_ansr.utils.numerals import FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
 from flash_ansr.utils.tensor_ops import pad_input_set
 from flash_ansr.inference import Candidate, FitResult, build_candidate_ledger, _best_constants
 from flash_ansr.estimator_config import RefineConfig, ComputeConfig, ranking_from
@@ -1406,7 +1405,7 @@ class FlashANSR(BaseEstimator):
         directory : str
             Directory that contains ``model.yaml``, ``tokenizer.yaml`` and ``model.safetensors``.
         generation_config : SoftmaxSamplingConfig or PriorSamplingConfig, optional
-            The sampler's policy (the draw budget, the emission format, temperature, ...). Default:
+            The sampler's policy (the draw budget, temperature, top-k / top-p, ...). Default:
             ``SoftmaxSamplingConfig()``.
         refine : RefineConfig or mapping, optional
             The refiner's policy (optimizer, restarts, scope, typed spans, the constant ladder,
@@ -1663,15 +1662,7 @@ class FlashANSR(BaseEstimator):
         return self.result_
 
     def _validate_checkpoint(self) -> None:
-        """Refuse a checkpoint this harness does not serve, at LOAD time.
-
-        `SoftmaxSamplingConfig` already validates the compact/constrain/use_cache pairings at config
-        time, but nothing checked the vocabulary -- so `constrain_ieee754=True` on a checkpoint
-        without the span tokens constructed happily, loaded happily, and failed inside `fit()` only
-        after shape coercion, the R1 scan, the prompt build and a full encoder forward. Load is the
-        first moment both the config and the tokenizer are in hand, so it is where this belongs
-        (design principle 4).
-        """
+        """Refuse a checkpoint this harness does not serve, at LOAD time, before any compute is spent."""
         # This harness serves two constants formats, read from the vocabulary: mixed-representation
         # (v24+, <ieee754> spans) and integer-fraction (integer tokens and <frac>). A vocabulary with
         # neither is an earlier generation, which needs a 0.14.x release.
@@ -1685,10 +1676,6 @@ class FlashANSR(BaseEstimator):
                 f"This checkpoint's vocabulary has neither {IEEE754_START_TOKEN} nor "
                 f"{NUMERAL_FRACTION_TOKEN}, so it is not a v24 (mixed-representation) or "
                 f"integer-fraction model. Use a 0.14.x release to run an earlier checkpoint.")
-        if constants_format == NUMERALS_FORMAT and getattr(self.generation_config, 'constrain_ieee754', False):
-            raise CapabilityUnavailable(
-                "constrain_ieee754 is the grammar over <ieee754> spans; this checkpoint writes "
-                "numbers as integer tokens and has no spans to constrain.")
         guidance_weight = getattr(self.generation_config, 'guidance_weight', None)
         if guidance_weight is not None and not getattr(self.flash_ansr_model, 'optional_condition', False):
             raise CapabilityUnavailable(
@@ -1847,7 +1834,6 @@ class FlashANSR(BaseEstimator):
             generation_kwargs['max_len'] = int(self.flash_ansr_model.decoder_max_seq_len)
         if draws is not None:
             generation_kwargs['draws'] = int(draws)
-        generation_kwargs.pop('emission', None)   # a prompt-prefix matter, resolved by `generate`
 
         effective_prompt = prompt_prefix
         if effective_prompt is None and complexity is not None:
@@ -2130,29 +2116,10 @@ class FlashANSR(BaseEstimator):
             case _:
                 raise ValueError(f"Invalid generation method: {self.generation_config.method}")
 
-    def _prepare_prompt_prefix(
-            self,
-            *,
-            complexity: int | float | tuple[float, float] | None,
-            emission: str | None = 'fittable') -> PromptPrefix | None:
-        """The prompt prefix for one call. ``emission=None`` when no decoder reads it (prior sampling, the
-        oracle); otherwise the format is checked against the vocabulary, which refuses a format the checkpoint
-        cannot produce (``emission_flag_token``), and its flag, if it has one, goes in after ``<bos>``."""
+    def _prepare_prompt_prefix(self, *, complexity: int | float | tuple[float, float] | None) -> PromptPrefix | None:
+        """The prompt prefix for one call: ``<bos>``, the stated complexity if any, ``<expression>``."""
         preprocessor = getattr(self.flash_ansr_model, 'preprocessor', None)
         prompt_prefix = prepare_prompt_prefix(preprocessor, complexity=complexity)
-
-        if emission is not None and emission_flag_token(emission, self.tokenizer) is not None:
-            if prompt_prefix is None:
-                # No preprocessor -> no prefix was built, but an emission flag still has to reach
-                # the model. Materialize the bare generation prefix and flag that, which is what
-                # the capability probes did by hand.
-                tokens, numeric = self.flash_ansr_model._resolve_generation_prefix(prompt_prefix=None)
-                numeric_values = list(numeric) if numeric is not None else [float('nan')] * len(tokens)
-                prompt_prefix = PromptPrefix(
-                    tokens=list(tokens), numeric=numeric_values,
-                    mask=[True] * len(tokens), metadata={})
-            prompt_prefix = apply_emission_flag(prompt_prefix, emission, self.tokenizer)
-
         self._prompt_prefix = prompt_prefix
         return prompt_prefix
 
@@ -2585,13 +2552,7 @@ class FlashANSR(BaseEstimator):
 
                 generation_method = getattr(self.generation_config, 'method', None)
                 is_prior = generation_method == 'prior_sampling'
-                # no decoder reads a prompt when the candidates come from elsewhere (the prior, the ground truth)
-                emission = (None if generation_method in ('prior_sampling', 'oracle')
-                            else str(getattr(self.generation_config, 'emission', 'fittable')))
-                prompt_prefix = self._prepare_prompt_prefix(
-                    emission=emission,
-                    complexity=complexity,
-                )
+                prompt_prefix = self._prepare_prompt_prefix(complexity=complexity)
 
                 resolved_draws = int(draws) if draws is not None else int(getattr(self.generation_config, 'draws', 1))
                 _t_gen = time.time()
@@ -2784,9 +2745,9 @@ class FlashANSR(BaseEstimator):
             # expression itself. A slot is either a literal the model spelled (seed = that value) or
             # a '<constant>' it masked (no seed -- the model declined to predict it). The two cannot
             # be mixed in one p0 vector, so a candidate carrying ANY masked slot takes the ordinary
-            # multi-restart search, which is exactly what such a slot asks for. Under
-            # `<mask_fittable>` this is the common case and the split is clean: the typed literals
-            # are spelled (and not slots), the fittable ones are masked (and are).
+            # multi-restart search, which is exactly what such a slot asks for. In the integer-fraction
+            # format this is the common case and the split is clean: the typed literals are spelled
+            # (and not slots), the fittable ones are masked (and are).
             slot_tokens = [beam_decoded[index] for index
                            in refinement_slots(beam_decoded, self.simplipy_engine, self.refiner_scope)]
             p0: list[float] | None = None

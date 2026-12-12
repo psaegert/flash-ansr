@@ -9,13 +9,12 @@ a random harness draw and context-only.
 """
 import math
 
-import numpy as np
 import pytest
 import torch
 
 from test_task_blocks import _iterate, _rows, _source, engine, tokenizer  # noqa: F401
 
-from flash_ansr import FlashANSRDataset, get_path
+from flash_ansr import FlashANSRDataset
 from flash_ansr.data.serialization import (
     MASK_ALL_TOKEN,
     MASK_FITTABLE_TOKEN,
@@ -24,7 +23,6 @@ from flash_ansr.data.serialization import (
     PREDICT_CONSTANTS_START_TOKEN,
     serialize_constant_tokens,
 )
-from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils.ieee754 import (
     IEEE754_N_BYTES,
     IEEE754_START_TOKEN,
@@ -237,34 +235,6 @@ class TestSplitsAndAnchor:
             assert "expression/anchor" not in parts, \
                 "every instance is masked, so nothing is base-shaped"
             assert "constants/partial" not in parts, "no partial rows in a flagged-only run"
-
-
-class TestPromptSurface:
-    def test_mask_prefix_composes_and_stands_alone(self, tokenizer, engine) -> None:  # type: ignore[no-untyped-def]  # noqa: F811
-        from flash_ansr.model.flash_ansr_model import FlashANSRModel
-        cfg = load_config(get_path("configs", "test", "model.yaml"))
-        kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
-        model = FlashANSRModel(simplipy_engine=engine, tokenizer=tokenizer, **kwargs)
-
-        tokens, numeric = model.complexity_prefix(mask="all")
-        assert [tokenizer.vocab[i] for i in tokens] == ["<bos>", MASK_ALL_TOKEN, "<expression>"]
-        assert all(np.isnan(v) for v in numeric)
-
-        tokens, numeric = model.complexity_prefix(76000, mask="fittable")
-        names = [tokenizer.vocab[i] for i in tokens]
-        assert names == ["<bos>", MASK_FITTABLE_TOKEN, "<complexity>", "<float>",
-                         "</complexity>", "<expression>"]
-        assert numeric[3] == 76000.0
-
-        # The flag stays first and the boundary stays last, whatever is given between them.
-        tokens, _ = model.complexity_prefix(76000, mask="all", hypothesize=True)
-        assert [tokenizer.vocab[i] for i in tokens] == [
-            "<bos>", MASK_ALL_TOKEN, "<complexity>", "<float>", "</complexity>", "<hypothesize>"]
-
-        with pytest.raises(ValueError, match="mask"):
-            model.complexity_prefix(mask="everything")
-        with pytest.raises(ValueError):
-            model.complexity_prefix()
 
 
 class TestNaivePlaceholding:

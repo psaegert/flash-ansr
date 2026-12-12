@@ -31,7 +31,7 @@ def _fake_flash(engine, calls):
         return FitResult(candidates=cands, ledger=ledger, generation_time=0.1, refinement_time=0.2, ranking=ranking,
                          n_variables=2, variable_mapping={}, draws=draws, n_points=int(np.asarray(y).shape[0]), engine=engine)
 
-    return SimpleNamespace(fit=fit, simplipy_engine=engine, generation_config=SimpleNamespace(draws=1024, emission="fittable"),
+    return SimpleNamespace(fit=fit, simplipy_engine=engine, generation_config=SimpleNamespace(draws=1024),
                            ranking=SimpleNamespace(as_dict=lambda: ranking.as_dict()))
 
 

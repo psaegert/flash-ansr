@@ -158,7 +158,7 @@ def test_complexity_prefix_for_generation(tokenizer, engine) -> None:  # type: i
     assert names == ["<bos>", "<complexity>", "<float>", "</complexity>", "<expression>"]
     assert numeric[2] == 76000.0 and all(np.isnan(v) for i, v in enumerate(numeric) if i != 2)
 
-    with pytest.raises(ValueError, match="at least one"):
+    with pytest.raises(ValueError, match="give mu="):
         model.complexity_prefix()
 
 
@@ -278,25 +278,6 @@ def test_hypothesis_config_validation(tokenizer) -> None:  # type: ignore[no-unt
         FlashANSRDataset(source=_source(), tokenizer=old_tokenizer, padding="zero",
                          target_dialect="tagged",
                          complexity_block=HYPOTHESIS_ONLY)
-
-
-def test_complexity_prefix_hypothesize_mode(tokenizer, engine) -> None:  # type: ignore[no-untyped-def]
-    from flash_ansr.model.flash_ansr_model import FlashANSRModel
-    cfg = load_config(get_path("configs", "test", "model.yaml"))
-    kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
-    model = FlashANSRModel(simplipy_engine=engine, tokenizer=tokenizer, **kwargs)
-    tokens, numeric = model.complexity_prefix(hypothesize=True)
-    # The prompt STOPS at the boundary: past it the model opens its own blocks, and it
-    # opens <expression> itself rather than being handed it.
-    assert [tokenizer.vocab[i] for i in tokens] == ["<bos>", "<hypothesize>"]
-    assert all(np.isnan(v) for v in numeric)
-
-    # mu and hypothesize COMPOSE now: state what you know, hypothesize the rest. The
-    # stated block sits BEFORE the boundary and is compact.
-    tokens, numeric = model.complexity_prefix(42.0, hypothesize=True)
-    assert [tokenizer.vocab[i] for i in tokens] == [
-        "<bos>", "<complexity>", "<float>", "</complexity>", "<hypothesize>"]
-    assert numeric[2] == 42.0
 
 
 def test_ce_split_anchor_is_the_cross_arm_common_ground(tokenizer) -> None:  # type: ignore[no-untyped-def]
