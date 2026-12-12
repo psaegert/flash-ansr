@@ -119,7 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 - **Attention options that no model uses.** Exclusive self-attention (`decoder_use_xsa_self_attn`) and the decoder's
   attention output gates (`decoder_self_attn_gate`, `decoder_cross_attn_gate`) are removed. A model config that sets
-  one of them to true is refused with a message that names it; a model built with one runs on flash-ansr 0.20.2. Set
+  one of them to true is refused with a message that names it; flash-ansr 0.20.2 is the last release that builds them. Set
   to false, as older configs write them, the keys are ignored.
 - **The value-prediction verbs** `predict_constants`, `predict_y` and `predict_complexity`, and the value
   distributions they returned (`ValueDistribution`, `ComplexityDistribution`).

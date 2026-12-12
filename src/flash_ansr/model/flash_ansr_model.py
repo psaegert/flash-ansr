@@ -109,7 +109,7 @@ FRESH_RUN_SETTINGS: dict[str, Any] = {
     "encoder_absent_inputs": "zero",
 }
 
-_PIN_0202 = "a model trained with it runs on flash-ansr 0.20.2."
+_PIN_0202 = "flash-ansr 0.20.2 is the last release that builds it."
 _NEVER_RELEASED = NEVER_RELEASED
 #: Architecture options that were removed, each with where a model that used it still runs. A config that sets one
 #: to true is refused (from_config); false, as older configs write it, is ignored.
