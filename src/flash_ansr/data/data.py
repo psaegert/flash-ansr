@@ -24,8 +24,8 @@ from flash_ansr.data.serialization import (
     COMPLEXITY_TOKENS,
     COMPACT_CONSTANT_TOKEN,
     TAGGED_DELIMITER_TOKENS,
+    TARGET_DIALECT_EXPLICIT_REMOVED,
     TARGET_DIALECT_TAGGED,
-    TARGET_DIALECTS,
     tagged_target_tokens,
 )
 from flash_ansr.data.holdout_family import check_holdout_family
@@ -46,6 +46,17 @@ from flash_ansr.utils.metrics import (
     estimate_curvature_metric,
     estimate_fisher_metric,
 )
+
+
+def check_target_dialect(target_dialect: "str | None", *, where: str) -> str:
+    """The target dialect a config or caller names: ``'tagged'`` (also for ``None``, the default); the removed
+    ``'explicit'`` dialect is refused by name, any other value as unknown."""
+    if target_dialect is None or target_dialect == TARGET_DIALECT_TAGGED:
+        return TARGET_DIALECT_TAGGED
+    if target_dialect == TARGET_DIALECT_EXPLICIT_REMOVED:
+        raise ValueError(f"{where} sets target_dialect={target_dialect!r}, but the explicit target dialect was "
+                         f"removed: targets are the engine's tagged canonical form; {T8_ERA_PIN}")
+    raise ValueError(f"Unknown target_dialect {target_dialect!r}: the one target dialect is {TARGET_DIALECT_TAGGED!r}.")
 
 
 def _validate_task_block(raw: "dict[str, Any] | None", *, name: str,
@@ -157,7 +168,7 @@ class FlashANSRDataset:
         preprocessor: FlashANSRPreprocessor | None = None,
         unconditional_prob: float = 0.0,
         condition_dropout: float | None = None,
-        target_dialect: str = TARGET_DIALECT_TAGGED,
+        target_dialect: "str | None" = TARGET_DIALECT_TAGGED,
         complexity_block: "dict[str, Any] | None" = None,
         units_block: "dict[str, Any] | None" = None,
         distractor_block: "dict[str, Any] | None" = None,
@@ -205,31 +216,23 @@ class FlashANSRDataset:
                 f"the {numerals.CONSTANTS_FORMAT!r} constants format requires the special tokens "
                 f"{list(required_tokens)}, but the tokenizer is missing {missing_tokens}."
             )
-        # Target-dialect gate: 'explicit' (default) targets the binary-prefix expression;
-        # 'tagged' targets the engine's TAGGED CANONICAL output (contract A3) and requires
-        # the tagged delimiter tokens in the tokenizer.
-        if target_dialect not in TARGET_DIALECTS:
+        # Targets are the engine's TAGGED CANONICAL output (contract A3), the form the integer-fraction format's
+        # fittable-slot walk is defined on; they need the tagged delimiter tokens.
+        check_target_dialect(target_dialect, where="FlashANSRDataset")
+        missing_delimiters = [token for token in TAGGED_DELIMITER_TOKENS if token not in tokenizer]
+        if missing_delimiters:
             raise ValueError(
-                f"Unknown target_dialect {target_dialect!r}; expected one of {TARGET_DIALECTS}."
+                f"tagged targets require the delimiter tokens {list(TAGGED_DELIMITER_TOKENS)}, but the tokenizer is "
+                f"missing {missing_delimiters}."
             )
-        if target_dialect == TARGET_DIALECT_TAGGED:
-            missing_delimiters = [token for token in TAGGED_DELIMITER_TOKENS if token not in tokenizer]
-            if missing_delimiters:
-                raise ValueError(
-                    f"target_dialect 'tagged' requires the tagged delimiter tokens "
-                    f"{list(TAGGED_DELIMITER_TOKENS)}, but the tokenizer is missing "
-                    f"{missing_delimiters}."
-                )
-        # Every operator token the catalog's engine can put into a target must be in the vocabulary: in the explicit
-        # dialect every engine operator, in the tagged dialect every one it does not write as a bag, plus the bags
-        # (serialization.tagged_target_tokens). Simplification can produce an operator the catalog never samples --
+        # Every operator token the catalog's engine can put into a target must be in the vocabulary: every one the
+        # tagged dialect does not write as a bag, plus the bags (serialization.tagged_target_tokens). Simplification can produce an operator the catalog never samples --
         # on SimpliPy 0.15, 1 in 300 test-catalog draws carried an atan2 nobody drew -- and an unknown target token
         # kills the data worker mid-stream, where it surfaced only as a missing 'metadata' key. Refused here instead,
         # by name.
         engine = getattr(getattr(source, "catalog", None), "simplipy_engine", None)
         if engine is not None:
-            engine_tokens = (tagged_target_tokens(engine.operator_arity) if target_dialect == TARGET_DIALECT_TAGGED
-                             else set(engine.operator_arity))
+            engine_tokens = tagged_target_tokens(engine.operator_arity)
             missing_engine_tokens = sorted(token for token in engine_tokens if token not in tokenizer)
             if missing_engine_tokens:
                 raise ValueError(
@@ -237,7 +240,6 @@ class FlashANSRDataset:
                     "target (simplification may produce any engine operator, sampled or not). Add them to the "
                     "tokenizer's operators."
                 )
-        self.target_dialect = target_dialect
         # The task block: the optional stated <complexity>, compact on the numeric channel, requiring the expression
         # wrappers and its block tokens up front.
         # An optional `spread` (owner rulings 2026-11-13) turns the stated complexity into a mean and a spread:
@@ -278,9 +280,6 @@ class FlashANSRDataset:
         # Units augmentation (owner rulings 2026-10-08/09; flash_ansr.data.units): a change of units along
         # the law's own dimensional symmetry. The dimension inference reads the TAGGED canonical target.
         self.units_block = validate_units_block(units_block)
-        if self.units_block is not None and target_dialect != TARGET_DIALECT_TAGGED:
-            raise ValueError("units_block requires target_dialect='tagged': the law's dimensions are inferred "
-                             "on the tagged canonical target.")
         # Distractors (owner rulings 2026-11-13; flash_ansr.data.distractors): some unused input columns keep their
         # drawn values. They only exist where unused columns are zeroed at all.
         self.distractor_block = validate_distractor_block(distractor_block)
@@ -307,9 +306,6 @@ class FlashANSRDataset:
             missing_tokens = [t for t in COMPLEXITY_TOKENS if t not in tokenizer]
             if missing_tokens:
                 raise ValueError(f"complexity_block requires tokens {list(COMPLEXITY_TOKENS)}, missing {missing_tokens}.")
-        if target_dialect != TARGET_DIALECT_TAGGED:
-            raise ValueError(f"the {numerals.CONSTANTS_FORMAT!r} constants format requires target_dialect="
-                             f"'tagged': its fittable-slot walk is defined on the tagged canonical.")
         self.data = None
         #: Monotone worker-counter sums (skipped blocks, restructure gate, drops).
         self.stream_counters: dict[str, int] = {}
@@ -319,7 +315,6 @@ class FlashANSRDataset:
             source=source,
             tokenizer=tokenizer,
             padding=padding,
-            target_dialect=target_dialect,
             complexity_block=self.complexity_block,
             units_block=self.units_block,
             distractor_block=self.distractor_block,
@@ -385,6 +380,7 @@ class FlashANSRDataset:
 
         # Before anything is built: a removed option is refused by name, not after the catalog has loaded.
         refuse_removed(config_, REMOVED_DATASET_KEYS, where="dataset config")
+        target_dialect = check_target_dialect(config_.get("target_dialect"), where="dataset config")
         for key in ("source", "tokenizer", "padding"):
             if key not in config_:
                 raise ValueError(f"Dataset config is missing required key {key!r}.")
@@ -454,7 +450,7 @@ class FlashANSRDataset:
             unconditional_prob=config_.get("unconditional_prob", 0.0),
             # v24 canonical key for the same probability; the constructor rejects a conflict.
             condition_dropout=config_.get("condition_dropout"),
-            target_dialect=config_.get("target_dialect", TARGET_DIALECT_TAGGED),
+            target_dialect=target_dialect,
             complexity_block=config_.get("complexity_block"),
             units_block=config_.get("units_block"),
             distractor_block=config_.get("distractor_block"),

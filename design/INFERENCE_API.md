@@ -82,6 +82,8 @@ These belonged to earlier model generations. Models of that era run on **flash-a
 - **The IEEE-754 constants format** (`constants_format: ieee754_bytes_f64`, `<ieee754>` spans of `<b00>`..`<bff>`
   byte tokens). A checkpoint whose vocabulary carries `<ieee754>` is refused at load, naming the token.
 - **`constrain_ieee754`**, the decode-time grammar over `<ieee754>` spans.
+- **The explicit target dialect** (`target_dialect: explicit` in a dataset config). Models write the tagged canonical
+  form; results still render in prefix and infix notation.
 - **A hypothesized complexity** (`<hypothesize>`); the stated complexity stays.
 - **The training stream's `predict_y`, residual, mask and noise blocks.**
 - **`compute.fused_qk_norm`**: no released model has QK-norm layers.

@@ -70,12 +70,11 @@ def tagged_target_tokens(engine_operators: Iterable[str]) -> set[str]:
     return tokens
 
 
-#: v24 target-dialect gate: 'explicit' (default) targets the binary-prefix expression
-#: exactly as today; 'tagged' targets the engine's TAGGED CANONICAL output (contract
-#: A3) -- simplify run IN the tagged dialect per problem, np.pi/np.e staying symbolic.
-TARGET_DIALECT_EXPLICIT = "explicit"
+#: The target dialect: the engine's TAGGED CANONICAL output (contract A3) -- simplify run IN the tagged dialect per
+#: problem, np.pi/np.e staying symbolic. The one dialect training writes.
 TARGET_DIALECT_TAGGED = "tagged"
-TARGET_DIALECTS = (TARGET_DIALECT_EXPLICIT, TARGET_DIALECT_TAGGED)
+#: The removed binary-prefix target dialect, refused by name.
+TARGET_DIALECT_EXPLICIT_REMOVED = "explicit"
 
 _INDEXED_CONSTANT_PATTERN = re.compile(r"C_\d+$")
 

@@ -130,6 +130,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is refused when the tokenizer is built and at `FlashANSR.load`, with a message that names the token. The encoder's
   IEEE-754 input bits (`pre_encoder_bits`) are unchanged.
 - **`constrain_ieee754`**, the decode-time grammar over `<ieee754>` spans (`flash_ansr.decoding.constrained`).
+- **The explicit target dialect** (`target_dialect: explicit`). Training targets are the engine's tagged canonical
+  form, the form the `uint_frac_masked` format is defined on; `target_dialect` may be left out or set to `tagged`.
+  Results still render in prefix and infix notation.
 - **Hypothesized complexity**: `complexity_block.p_hypothesize`, the `<hypothesize>` boundary and
   `complexity_prefix(hypothesize=...)`. The stated complexity stays.
 - **The training stream's `predict_y`, residual and mask blocks** (`predict_y_block`, `residual_block`,

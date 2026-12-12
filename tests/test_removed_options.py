@@ -110,3 +110,23 @@ class TestDatasetOptions:
         with FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect="tagged",
                               complexity_block={"p_present": 0.4, "p_hypothesize": 0.0}) as dataset:
             assert dataset.complexity_block is not None and "p_hypothesize" not in dataset.complexity_block
+
+
+class TestTargetDialect:
+    def test_the_explicit_dialect_is_refused(self, t83_tokenizer: Tokenizer) -> None:
+        with pytest.raises(ValueError, match="FlashANSRDataset sets target_dialect='explicit', but the explicit target "
+                                             f"dialect was removed.*{PIN}"):
+            FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect="explicit")
+        # the config path refuses before it builds anything
+        with pytest.raises(ValueError, match=f"dataset config sets target_dialect='explicit'.*{PIN}"):
+            FlashANSRDataset.from_config({"source": {}, "tokenizer": {}, "padding": "zero",
+                                          "target_dialect": "explicit"})
+
+    def test_an_unknown_dialect_is_refused(self, t83_tokenizer: Tokenizer) -> None:
+        with pytest.raises(ValueError, match="Unknown target_dialect 'prefix'"):
+            FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect="prefix")
+
+    @pytest.mark.parametrize("value", [None, "tagged"])
+    def test_tagged_or_unset_is_the_one_dialect(self, t83_tokenizer: Tokenizer, value: "str | None") -> None:
+        with FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect=value):
+            pass

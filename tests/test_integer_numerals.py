@@ -231,7 +231,7 @@ class TestStream:
                              target_dialect="tagged")
 
     def test_the_explicit_dialect_refuses(self, numeral_tokenizer: Tokenizer) -> None:
-        with pytest.raises(ValueError, match="tagged"):
+        with pytest.raises(ValueError, match="target_dialect='explicit'.*tagged canonical"):
             FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, padding="zero",
                              target_dialect="explicit")
 

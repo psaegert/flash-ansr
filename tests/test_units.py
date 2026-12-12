@@ -291,12 +291,6 @@ def _source():  # type: ignore[no-untyped-def]
     return ProblemSource({"catalog": catalog, "sampling": {"n_support": "prior", "n_validation": 0, "noise": 0.0}})
 
 
-def test_units_block_requires_the_tagged_dialect(v24_tokenizer: Tokenizer) -> None:
-    with pytest.raises(ValueError, match="tagged"):
-        FlashANSRDataset(source=_source(), tokenizer=v24_tokenizer, padding="zero", target_dialect="explicit",
-                         units_block=dict(CFG))
-
-
 def test_stream_scales_data_and_literals_consistently(v24_tokenizer: Tokenizer) -> None:
     n_applied = 0
     with FlashANSRDataset(source=_source(), tokenizer=v24_tokenizer, padding="zero", target_dialect="tagged",

@@ -22,7 +22,6 @@ from flash_ansr.data.serialization import (
     COMPLEXITY_END_TOKEN,
     COMPLEXITY_RANGE_TOKEN,
     COMPLEXITY_START_TOKEN,
-    TARGET_DIALECT_TAGGED,
     serialize_numeral_tokens,
 )
 from flash_ansr.model.tokenizer import Tokenizer
@@ -81,7 +80,6 @@ class WorkerConfig:
     max_seq_len: int
     preprocessor_prompt_config: dict[str, Any] | None
     unconditional_prob: float = 0.0
-    target_dialect: str = TARGET_DIALECT_TAGGED
     complexity_block: dict[str, Any] | None = None
     units_block: dict[str, Any] | None = None
     distractor_block: dict[str, Any] | None = None
@@ -110,7 +108,6 @@ class SharedMemoryWorkerPool:
         source: ProblemSource,
         tokenizer: Tokenizer,
         padding: Literal["random", "zero"],
-        target_dialect: str = TARGET_DIALECT_TAGGED,
         complexity_block: dict[str, Any] | None = None,
         units_block: dict[str, Any] | None = None,
         distractor_block: dict[str, Any] | None = None,
@@ -121,7 +118,6 @@ class SharedMemoryWorkerPool:
         self.source = source
         self.tokenizer = tokenizer
         self.padding = padding
-        self.target_dialect = target_dialect
         self.complexity_block = complexity_block
         self.units_block = units_block
         self.distractor_block = distractor_block
@@ -270,7 +266,6 @@ class SharedMemoryWorkerPool:
             max_seq_len=max_seq_len,
             preprocessor_prompt_config=preprocessor_prompt_config,
             unconditional_prob=unconditional_prob,
-            target_dialect=self.target_dialect,
             complexity_block=self.complexity_block,
             units_block=self.units_block,
             distractor_block=self.distractor_block,
@@ -414,10 +409,8 @@ def _producer_worker(
     # form, fittable literals as <constant> and structural numbers as integer tokens; a CALLER-supplied number is a
     # compact <float> (value on the numeric channel). A sequence must fit max_seq_len whole (no truncation of any
     # kind; an overlong one is an error, not a filter).
-    # Target dialect (contract A3): targets are the engine's TAGGED CANONICAL output,
-    # produced by simplify IN the tagged dialect per problem (literals fold canonically, so
-    # it cannot be cached per skeleton). 'explicit' (default) keeps today's prefix targets.
-    tagged_targets = worker_config.target_dialect == TARGET_DIALECT_TAGGED
+    # Targets are the engine's TAGGED CANONICAL output (contract A3), produced by simplify IN the tagged dialect per
+    # problem (literals fold canonically, so it cannot be cached per skeleton).
     # The tagged canonicalization runs in the catalog's CONFIGURED target canon
     # (owner ruling 2026-08-31): a corpus whose prefix targets are permissive-canonical
     # is permissive-canonical in the tagged dialect too. Catalogs without the knob
@@ -543,28 +536,23 @@ def _producer_worker(
                 # problem shapes take the same path.
                 expression = substitute_constants(
                     list(problem.skeleton), values=list(problem.constants), inplace=False)
-                site_numerals: list[str] | None = None
-                if tagged_targets:
-                    # The tagged canonical differs STRUCTURALLY from the prefix canonical
-                    # (rational literal spellings, negative exponents absorbed into pow,
-                    # negation distributed into <sub> sections) -- see
-                    # symbolic_data.token_ops.tagged_canonical. np.pi/np.e stay symbolic
-                    # tokens; every NUMERIC literal is extracted and spelled by its role.
-                    try:
-                        target_expression = tagged_canonical(
-                            simplipy_engine, expression, mode=tagged_canon_mode)
-                        skeleton, literal_values = mask_literals_positional(
-                            simplipy_engine, target_expression, keep_specials=True)
-                        site_numerals = literal_numerals(simplipy_engine, target_expression, keep_specials=True)
-                    except NonFiniteExpressionError:
-                        # Minted by OUR tagged simplify call (the producer validated the
-                        # prefix form finite), so this is candidate-direction semantics:
-                        # drop the instance and count it.
-                        n_dropped_nonfinite += 1
-                        continue
-                else:
+                # The tagged canonical differs STRUCTURALLY from the prefix canonical
+                # (rational literal spellings, negative exponents absorbed into pow,
+                # negation distributed into <sub> sections) -- see
+                # symbolic_data.token_ops.tagged_canonical. np.pi/np.e stay symbolic
+                # tokens; every NUMERIC literal is extracted and spelled by its role.
+                try:
+                    target_expression = tagged_canonical(
+                        simplipy_engine, expression, mode=tagged_canon_mode)
                     skeleton, literal_values = mask_literals_positional(
-                        simplipy_engine, expression)
+                        simplipy_engine, target_expression, keep_specials=True)
+                    site_numerals = literal_numerals(simplipy_engine, target_expression, keep_specials=True)
+                except NonFiniteExpressionError:
+                    # Minted by OUR tagged simplify call (the producer validated the
+                    # prefix form finite), so this is candidate-direction semantics:
+                    # drop the instance and count it.
+                    n_dropped_nonfinite += 1
+                    continue
                 literals = np.asarray(literal_values, dtype=NUMERIC_DTYPE_NP)
 
                 units_meta: dict[str, Any] | None = None
@@ -653,7 +641,6 @@ def _producer_worker(
 
                 # The one target format: simplipy's mask_fittable per slot, structural numbers spelled from
                 # the numeral SimpliPy wrote (exact; a float would not tell 1/3 from 0.3333...).
-                assert site_numerals is not None   # the numeral format is tagged-only (FlashANSRDataset)
                 fittable = fittable_slots(simplipy_engine, target_expression)
                 if not len(fittable) == len(site_numerals) == n_slots:
                     raise ValueError(f"literal slots misaligned: {len(fittable)} fittable flags, "
@@ -899,10 +886,9 @@ def _producer_worker(
                 payload.update(missing_counts)
             # Structural numbers the format has no exact spelling for, written <constant> in THIS batch.
             payload["n_numerals_out_of_set"] = n_numerals_out_of_set
-            if tagged_targets:
-                # Instances whose tagged canonicalization folded a degenerate sub-expression
-                # to a non-finite spelling while filling THIS batch (tagged targets only).
-                payload["n_dropped_nonfinite"] = n_dropped_nonfinite
+            # Instances whose tagged canonicalization folded a degenerate sub-expression to a non-finite spelling
+            # while filling THIS batch.
+            payload["n_dropped_nonfinite"] = n_dropped_nonfinite
             result_queue.put((slot_idx, payload))
     except Exception as exc:  # noqa: BLE001 - a dead worker must not become a silent hang
         # Without this the loop was `try: while True: ... finally: shm.close()` with NO except.
