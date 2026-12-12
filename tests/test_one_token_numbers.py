@@ -1,7 +1,6 @@
 """simplipy >= 0.16 writes every number as ONE token: ``* 4/9 x1``, ``pow x1 3/2``, ``+ x1 1/1.01``.
 
-flash-ansr's side of that change (owner, 2026-12-06: "If a candidate turns out to have a fraction in it,
-if it is refined, it should be refined as a single parameter"):
+flash-ansr's side of that change (a candidate whose fit folds to a fraction is refined with one parameter for it):
 
 * every site that reads a number token reads a one-token fraction, exactly (nearest float, rounded once);
 * a fitted ``c1 * x1 / c2`` whose canonical form folds to one fraction literal is refitted as ONE constant;

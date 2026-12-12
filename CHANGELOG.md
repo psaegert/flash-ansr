@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The rename alone changes no output: `f64` was the old name of the same mode.
 
 ### Fixed
-- **A fitted ratio of constants is refitted as one constant again.** Owner, 2026-12-06: "If a candidate turns out
-  to have a fraction in it, if it is refined, it should be refined as a single parameter".
+- **A fitted ratio of constants is refitted as one constant again:** a candidate whose fit folds to a fraction is
+  refined with one parameter for it.
   - Under the one-token spelling, a fitted `c1 * x1 / c2` folds to one fraction literal (`* 4/9 x1`).
   - `canonicalize_fitted` read that literal with `float()`, which refuses `4/9`. It treated the failure as a
     symbol slot and kept the two-constant fit, skipping the merge this step exists for. Slots are now read as
