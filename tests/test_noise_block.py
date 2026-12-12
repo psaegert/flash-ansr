@@ -301,9 +301,3 @@ def test_block_metadata_is_one_arrow_type(tokenizer):
     rows = [{"noise_block_items": items} for items in batch["noise_block_items"]]
     table = datasets.Dataset.from_list(rows)
     assert table[0]["noise_block_items"] == rows[0]["noise_block_items"]
-
-
-def test_the_rehearsal_tokenizer_has_every_registry_token():
-    from symbolic_data.noise_registry import SHAPES, STRUCTURES
-    tokens = load_config(get_path("configs", "v25.0-T8.3-rehearsal-120M", "tokenizer.yaml"))["special_tokens"]
-    assert {f"<{name}>" for name in (*STRUCTURES, *SHAPES)} <= set(NOISE_TOKENS) <= set(tokens)

@@ -47,11 +47,6 @@ class TransformerDecoder(nn.Module):
         use_checkpointing: bool = False,
         use_rope_self_attn: bool = False,
         use_rope_cross_attn: bool = False,
-        use_xsa_self_attn: bool = False,
-        gate_self_attn: bool = False,
-        gate_cross_attn: bool = False,
-        qk_norm_self_attn: bool = False,
-        qk_norm_cross_attn: bool = False,
         block_norm_position: str = "pre",
         data_mode: str = "cross_attention",
         memory_len: int | None = None,
@@ -107,11 +102,6 @@ class TransformerDecoder(nn.Module):
                 use_checkpointing=use_checkpointing,
                 use_rope_self_attn=use_rope_self_attn,
                 use_rope_cross_attn=use_rope_cross_attn,
-                use_xsa_self_attn=use_xsa_self_attn,
-                gate_self_attn=gate_self_attn,
-                gate_cross_attn=gate_cross_attn,
-                qk_norm_self_attn=qk_norm_self_attn,
-                qk_norm_cross_attn=qk_norm_cross_attn,
                 self_attn_norm_type=block_self_attn_norm_type,
                 cross_attn_norm_type=block_cross_attn_norm_type,
                 ffn_norm_type=block_ffn_norm_type,
@@ -221,7 +211,7 @@ class TransformerDecoder(nn.Module):
     ) -> torch.Tensor:
         """Static-shape (graph-capturable) single-token decode step. `tokens` is the one new token
         (B, 1); its K/V are written into `static_cache` at absolute `position` and the full buffer is
-        read under a causal mask. Pre-norm, RoPE-self only (XSA not yet supported here).
+        read under a causal mask. Pre-norm, RoPE-self only.
         Cross-attn K/V must already be seeded (from a dynamic prefill) or are computed once here.
         In prefix mode ``position`` is the CACHE slot (the token's index plus ``prefix_len``); the
         prefix itself entered the cache with the dynamic prefill."""

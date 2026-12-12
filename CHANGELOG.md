@@ -82,21 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The `v25.0-T8.3-120M` configs are rebuilt for the T8.3 training run.** They take the T8.3 recipe on simplipy
   0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `uint_frac_masked` format, a decoder
   window of 256 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant learning rate
-  after warm-up. Gating and QK-norm are off, the number-predicting blocks are gone, and the complexity prompt is a
+  after warm-up. The number-predicting blocks are gone, and the complexity prompt is a
   control only (`p_hypothesize: 0`). `erfc` and `harmonic` are drawn at weight 0.01 each.
   - The vocabulary holds exactly the tokens the training stream can write, 170 in all: the numbers, `<constant>`,
     the complexity control, the expression wrappers, `<pad>`, `<bos>` and `<eos>`, the tagged dialect's delimiters
     and the engine's operators other than `+ - * / inv max min`, which the tagged dialect writes as bags.
-- **QK-norm has an inference-time fused form.** `set_fused_qk_norm(model)` (in
-  `flash_ansr.model.common.components`) switches every `QKNorm` to one float32 `F.rms_norm` call in place of the
-  elementwise float32 chain; `set_fused_qk_norm(model, False)` switches back. The fused form runs only with gradients
-  off, so training is unchanged, and it is a plain attribute, so checkpoints are unchanged and a loaded model starts
-  unfused. Models without QK-norm are unaffected.
-- **The fused QK-norm is an explicit inference option.** `compute={'fused_qk_norm': True}` (default `False`) switches
-  the whole model when the estimator is built, and the estimator re-applies its declared setting to a model switched by
-  hand. A model without QK-norm refuses `True` rather than ignoring it, and the option takes only `True` or `False`.
-  `FlashANSR.fused_qk_norm` reports the setting in force (`None` without QK-norm). Under bf16 autocast, seeded draws
-  differ across the switch, so record it with every result, as with `compute.precision`.
 - **Absent inputs can be read as zeros, and training data can carry missing values.** `encoder_absent_inputs: zero`
   in model.yaml builds an encoder that reads every input number it is not given (an unused column, an absent error
   bar, a missing value) as all of its bits at 0, and every known number as all of its bits at +-1. The dataset's
@@ -128,6 +118,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `grad_norm/<module>` (module paths cut to `module_grad_norm_depth` components, default 3). Off by default.
 - A checkpoint whose optimizer state does not fit the run's groups now fails with a message that names
   `input_projections` and `regroup_adamuon_state`.
+
+### Removed
+- **Attention options that no model uses.** Exclusive self-attention (`decoder_use_xsa_self_attn`) and the decoder's
+  attention output gates (`decoder_self_attn_gate`, `decoder_cross_attn_gate`) are removed. A model config that sets
+  one of them to true is refused with a message that names it; a model built with one runs on flash-ansr 0.20.2. Set
+  to false, as older configs write them, the keys are ignored.
 
 ### Fixed
 - **A data worker's own error reaches the training loop.** A worker that failed reported its exception on the result

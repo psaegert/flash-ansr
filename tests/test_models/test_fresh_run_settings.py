@@ -14,17 +14,14 @@ import torch
 import yaml
 
 from flash_ansr import FlashANSRModel, get_path
-from flash_ansr.model.flash_ansr_model import FRESH_RUN_SETTINGS
+from flash_ansr.model.flash_ansr_model import FRESH_RUN_SETTINGS, REMOVED_MODEL_KEYS
 from flash_ansr.utils.config_io import load_config
 
 # Keys from_config reads with a default that is a real default, not a setting kept for old checkpoints.
 PLAIN_DEFAULTS = {
     "decoder_data_mode", "decoder_block_cross_attn_norm", "decoder_cross_attn_kv_norm", "decoder_use_rope_cross_attn",
-    "decoder_use_xsa_self_attn", "decoder_block_norm_position", "encoder_block_norm_position", "optional_condition",
+    "decoder_block_norm_position", "encoder_block_norm_position", "optional_condition",
     "null_memory_init_seed", "outlier_head", "head_pre_logits_norm", "decoder_data_norm",
-    "decoder_self_attn_gate", "decoder_cross_attn_gate",
-    # the T8.3 rehearsal's attention fix (owner 2026-12-05): an architecture under test, not an enforced fix
-    "decoder_attn_qk_norm", "encoder_attn_gate", "encoder_attn_qk_norm",
     # error bars on x and y (owner 2026-12-05): a feature of the data, not a fix
     "encoder_error_bars",
     # a record of the training data written by the trainer, not a setting
@@ -173,3 +170,22 @@ def test_a_resumed_run_keeps_the_settings_it_started_with(tmp_path):
     trainer = _trainer(tmp_path, pop=("encoder_mask_query_norms", "sanitize_input_num"))
     with mock.patch.object(type(trainer), "_load_checkpoint", return_value=1):
         _run(trainer, resume_from=str(tmp_path / "checkpoint_1"))
+
+
+@pytest.mark.parametrize("key", sorted(REMOVED_MODEL_KEYS))
+def test_a_removed_attention_option_is_refused_by_name_when_on(key):
+    config = load_config(get_path("configs", "v25.0-T8.1-3M", "model.yaml"))
+    config["simplipy_engine"] = "acj-4-llm_0.16"
+    config[key] = True
+    with pytest.raises(ValueError, match=key):
+        FlashANSRModel.from_config(config)
+
+
+def test_a_removed_attention_option_set_false_is_ignored():
+    # older configs write the options as false; such a config builds the model it always built
+    config = load_config(get_path("configs", "v25.0-T8.1-3M", "model.yaml"))
+    config["simplipy_engine"] = "acj-4-llm_0.16"
+    plain = FlashANSRModel.from_config(dict(config))
+    config.update({key: False for key in REMOVED_MODEL_KEYS})
+    model = FlashANSRModel.from_config(config)
+    assert set(model.state_dict()) == set(plain.state_dict())

@@ -1,6 +1,6 @@
 # v25.0-T8.3-120M: the T8.3 vocabulary, exactly the tokens the training stream can write. Targets are the engine's
-# tagged canonical form (n-ary bags delimited by <add>/</add> and <mul>/</mul>, <sub>/<div> marking inverted members),
-# as in the rehearsal, with every literal written by role:
+# tagged canonical form (n-ary bags delimited by <add>/</add> and <mul>/</mul>, <sub>/<div> marking inverted members)
+# with every literal written by role:
 #   - a fittable literal (SimpliPy's masking.mask_fittable: coefficients, additive constants, bessely/besselk orders,
 #     mod divisors) is <constant>;
 #   - a structural integer n in [0, 100] (pow exponent, rootn index, besselj/besseli order) is the token <n>;

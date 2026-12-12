@@ -100,6 +100,19 @@ FRESH_RUN_SETTINGS: dict[str, Any] = {
     "encoder_absent_inputs": "zero",
 }
 
+_PIN_0202 = "a model trained with it runs on flash-ansr 0.20.2."
+_NEVER_RELEASED = "no released model uses it, and this version cannot build it."
+#: Architecture options that were removed, each with where a model that used it still runs. A config that sets one
+#: to true is refused (from_config); false, as older configs write it, is ignored.
+REMOVED_MODEL_KEYS: dict[str, str] = {
+    "decoder_use_xsa_self_attn": "exclusive self-attention was removed; " + _PIN_0202,
+    "decoder_self_attn_gate": "attention output gates were removed; " + _PIN_0202,
+    "decoder_cross_attn_gate": "attention output gates were removed; " + _PIN_0202,
+    "decoder_attn_qk_norm": "QK-norm was removed; " + _NEVER_RELEASED,
+    "encoder_attn_gate": "attention output gates were removed; " + _NEVER_RELEASED,
+    "encoder_attn_qk_norm": "QK-norm was removed; " + _NEVER_RELEASED,
+}
+
 # Per-row pad the spill-guard uses, DELIBERATELY LARGER than suggest_batch_size_dims's cap overhead (1.6)
 # so the guard is an INDEPENDENT backstop: a guard self-consistent with the cap could never catch a cap
 # under-estimate. At 2.0 the guard passes the validated static b256 but trips b384+ (the measured spill
@@ -153,12 +166,6 @@ class FlashANSRModel(nn.Module):
         decoder_output_norm: str = "rms",
         decoder_use_rope_self_attn: bool = False,
         decoder_use_rope_cross_attn: bool = False,
-        decoder_use_xsa_self_attn: bool = False,
-        decoder_self_attn_gate: bool = False,
-        decoder_cross_attn_gate: bool = False,
-        decoder_attn_qk_norm: bool = False,
-        encoder_attn_gate: bool = False,
-        encoder_attn_qk_norm: bool = False,
 
         decoder_block_norm_position: str = "pre",
         encoder_block_norm_position: str = "pre",
@@ -252,8 +259,6 @@ class FlashANSRModel(nn.Module):
             norm_position=encoder_block_norm_position,
             use_checkpointing=use_checkpointing,
             mask_query_norms=encoder_mask_query_norms,
-            attn_gate=encoder_attn_gate,
-            attn_qk_norm=encoder_attn_qk_norm,
         )
 
         if self.encoder.output_dim != decoder_model_dim:
@@ -277,11 +282,6 @@ class FlashANSRModel(nn.Module):
             output_norm_type=decoder_output_norm,
             use_rope_self_attn=decoder_use_rope_self_attn,
             use_rope_cross_attn=decoder_use_rope_cross_attn,
-            use_xsa_self_attn=decoder_use_xsa_self_attn,
-            gate_self_attn=decoder_self_attn_gate,
-            gate_cross_attn=decoder_cross_attn_gate,
-            qk_norm_self_attn=decoder_attn_qk_norm,
-            qk_norm_cross_attn=decoder_attn_qk_norm,
             block_norm_position=decoder_block_norm_position,
             use_checkpointing=use_checkpointing,
             data_mode=decoder_data_mode,
@@ -374,8 +374,7 @@ class FlashANSRModel(nn.Module):
 
         Returns ``(ok, reason)``; ``reason`` names the first failing precondition (empty when ok). The
         static path was VALIDATED (greedy bit-identical + stochastic-logit gate) ONLY for the deployed
-        config: every decoder layer pre-norm, RoPE-self / no-cross-RoPE. XSA is supported (its
-        own-value orthogonalization is bit-identical static-vs-dynamic; see test_xsa_static.py).
+        config: every decoder layer pre-norm, RoPE-self / no-cross-RoPE.
         The static forward enforces some of these (cross-RoPE raises inside ``forward_static_*``;
         self-RoPE is applied conditionally on ``use_rope``), but a post-norm or otherwise-untested config
         could diverge with NO error. So this is a POSITIVE, every-layer capability gate -- only run the path
@@ -495,7 +494,7 @@ class FlashANSRModel(nn.Module):
         # Validate the required keys up front so a missing/renamed field yields one clear, actionable
         # error instead of an opaque bare KeyError from deep inside the constructor call below. Keys
         # read via .get(...) with a default (optional_condition, pre_encoder_bits, the *_norm_position
-        # and xsa/rope-optional flags, ...) are intentionally NOT required here.
+        # and rope-optional flags, ...) are intentionally NOT required here.
         required_keys: tuple[str, ...] = (
             "simplipy_engine", "tokenizer", "pre_encoder_noise_scale",
             "encoder_max_n_variables", "encoder_dim", "encoder_n_heads", "encoder_n_isab",
@@ -510,6 +509,12 @@ class FlashANSRModel(nn.Module):
         data_mode = config_.get("decoder_data_mode", "cross_attention")
         if data_mode == "cross_attention":
             required_keys += ("decoder_block_cross_attn_norm", "decoder_cross_attn_kv_norm", "decoder_use_rope_cross_attn")
+        # A removed architecture option is refused by name when a config turns it on: building the model without it
+        # would silently be a different model. Set to false (as older configs write it), the key is ignored.
+        enabled_removed = [key for key in REMOVED_MODEL_KEYS if config_.get(key, False)]
+        if enabled_removed:
+            raise ValueError("; ".join(f"model config sets {key}: true, but {REMOVED_MODEL_KEYS[key]}"
+                                       for key in enabled_removed))
         missing_keys = [key for key in required_keys if key not in config_]
         if missing_keys:
             raise KeyError(
@@ -561,14 +566,6 @@ class FlashANSRModel(nn.Module):
             decoder_output_norm=config_["decoder_output_norm"],
             decoder_use_rope_self_attn=config_["decoder_use_rope_self_attn"],
             decoder_use_rope_cross_attn=config_.get("decoder_use_rope_cross_attn", False),
-            decoder_use_xsa_self_attn=config_.get("decoder_use_xsa_self_attn", False),
-            decoder_self_attn_gate=config_.get("decoder_self_attn_gate", False),
-            decoder_cross_attn_gate=config_.get("decoder_cross_attn_gate", False),
-            # The attention-stability fix (owner 2026-12-05): QK-norm in the decoder's self- and cross-attention, and
-            # the output gate plus QK-norm in every encoder attention block. Off by default: older checkpoints load.
-            decoder_attn_qk_norm=config_.get("decoder_attn_qk_norm", False),
-            encoder_attn_gate=config_.get("encoder_attn_gate", False),
-            encoder_attn_qk_norm=config_.get("encoder_attn_qk_norm", False),
 
             decoder_block_norm_position=config_.get("decoder_block_norm_position", "pre"),
             encoder_block_norm_position=config_.get("encoder_block_norm_position", "pre"),
@@ -1353,7 +1350,7 @@ class FlashANSRModel(nn.Module):
         Quality bar = the ``gate_overlap`` pinned-seed FLOOR, NOT bit-identity: full-width + active-subset
         sampling shifts the RNG trajectory vs serial's shrinking batch (greedy/top_k=1 IS bit-identical --
         argmax of per-row-independent logits -- which is the cheapest loop-wiring falsifier). Deployed
-        Deployed configuration only: pre-norm, RoPE-self (XSA supported; cross-RoPE still asserted off).
+        Deployed configuration only: pre-norm, RoPE-self (cross-RoPE still asserted off).
 
         ``early_stop_every``: check ``all-finished`` every K steps (K=1 mirrors the dynamic path's
         per-step sync for an apples-to-apples Stage-1b measurement; Stage 2 bumps it for the graph).

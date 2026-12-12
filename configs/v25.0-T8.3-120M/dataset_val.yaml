@@ -1,5 +1,5 @@
-# v25.0-T8.3-120M: the T8.3 recipe. The rehearsal's data recipe (v25.0-T8.3-rehearsal-120M: noise model with error bars,
-# distractor columns, the stated complexity in three forms, the 13 new operators) with these changes:
+# v25.0-T8.3-120M: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
+# complexity in three forms, the 13 new operators) with:
 #   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
 #     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
 #     fraction <frac> <p> <q> (lowest terms, 2 <= q <= 100); any other structural number is a <constant> too.
