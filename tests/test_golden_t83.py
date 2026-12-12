@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import warnings
 from typing import Any
 
 import pytest
@@ -97,11 +98,43 @@ class TestModel:
         assert names == set(golden["train"]["delta"]) - set(kit.DROPPED)
 
 
+def _report_float_drift(first: dict[str, Any], stored: dict[str, Any]) -> None:
+    """Warn (not fail) when this machine's stream rounds the stored batch's floating data differently. The stream
+    record gates data generation; the message counts, per tensor, the 64-bit values that differ, their differing
+    bits, and the largest distance in units in the last place."""
+    parts = []
+    for key, value in stored.items():
+        if not (isinstance(value, torch.Tensor) and value.dtype == torch.float64) or key not in first:
+            continue
+        current = first[key][:value.shape[0]]
+        if current.shape != value.shape:
+            continue
+        a = current.contiguous().view(torch.int64)
+        b = value.contiguous().view(torch.int64)
+        differ = a != b
+        if not bool(differ.any()):
+            continue
+        xor = (a ^ b)[differ].tolist()
+        bits = sum(bin(word & 0xFFFFFFFFFFFFFFFF).count("1") for word in xor)
+        same_sign = (a[differ] >= 0) == (b[differ] >= 0)
+        ulps = (a[differ] - b[differ]).abs()[same_sign]
+        largest = f"{int(ulps.max())} ulp" if ulps.numel() else "-"
+        if not bool(same_sign.all()):
+            largest += f", {int((~same_sign).sum())} sign changes"
+        parts.append(f"{key} {int(differ.sum())}/{value.numel()} values, {bits} bits, max {largest}")
+    if parts:
+        warnings.warn("golden T8.3 train batch differs from the stored batch on this machine (the train record uses "
+                      "the stored one): " + "; ".join(parts), stacklevel=2)
+
+
 class TestTrainStep:
     def test_one_step_is_unchanged(self, golden: dict[str, Any],
                                    stream_run: tuple[dict[str, Any], dict[str, Any], str]) -> None:
         _, first, config_dir = stream_run
-        record = kit.train_record(config_dir, first)
+        stored = golden["train_batch"]
+        _report_float_drift(first, stored)
+        record = kit.train_record(config_dir, {key: value for key, value in stored.items()
+                                               if key not in kit.DROPPED_BATCH_KEYS})
         expected = golden["train"]
         assert set(record["logged"]) == set(expected["logged"])
         for key, value in record["logged"].items():
