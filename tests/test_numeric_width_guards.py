@@ -41,13 +41,6 @@ def test_pre_encoder_reports_its_own_width():
     assert enc.encoding_size == 32 and enc.output_size == 18 * 32
 
 
-def test_is_constant_token_uses_a_set_not_a_scan():
-    from flash_ansr import scoring
-    assert isinstance(scoring._BYTE_TOKEN_SET, frozenset)
-    from flash_ansr.utils.ieee754 import BYTE_TOKENS
-    assert scoring._BYTE_TOKEN_SET == frozenset(BYTE_TOKENS)
-
-
 # ---------------------------------------------------------------------------
 # The end-to-end guard: one dtype on every numeric surface the model reads.
 #
@@ -79,13 +72,14 @@ def test_collate_normalizes_every_numeric_surface():
     """
     from flash_ansr.data import FlashANSRDataset
     from flash_ansr.model.tokenizer import Tokenizer
-    from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
+    from flash_ansr.data.serialization import TAGGED_DELIMITER_TOKENS
+    from flash_ansr.utils.numerals import NUMERAL_SPECIAL_TOKENS
     from flash_ansr.utils.numeric import NUMERIC_DTYPE
 
     tokenizer = Tokenizer(
-        vocab=["x1", "x2"],
-        special_tokens=["<pad>", "<bos>", "<eos>", "<expression>", "</expression>",
-                        *IEEE754_SPECIAL_TOKENS, "<float>"],
+        vocab=["x1", "x2", *TAGGED_DELIMITER_TOKENS],
+        special_tokens=["<pad>", "<bos>", "<eos>", "<constant>", "<expression>", "</expression>",
+                        *NUMERAL_SPECIAL_TOKENS, "<float>"],
     )
     with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero") as dataset:
         batch = {

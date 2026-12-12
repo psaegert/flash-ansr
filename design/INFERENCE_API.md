@@ -79,6 +79,8 @@ These belonged to earlier model generations. Models of that era run on **flash-a
 
 - **`predict_constants`, `predict_y`, `predict_complexity`**, and the value distributions they returned.
 - **The `emission` option** and the mask modes it selected (`<mask_all>`, `<mask_fittable>`).
+- **The IEEE-754 constants format** (`constants_format: ieee754_bytes_f64`, `<ieee754>` spans of `<b00>`..`<bff>`
+  byte tokens). A checkpoint whose vocabulary carries `<ieee754>` is refused at load, naming the token.
 - **`constrain_ieee754`**, the decode-time grammar over `<ieee754>` spans.
 - **A hypothesized complexity** (`<hypothesize>`); the stated complexity stays.
 - **The training stream's `predict_y`, residual, mask and noise blocks.**

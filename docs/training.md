@@ -192,7 +192,7 @@ long before it costs loss.
 - Training uses [automatic mixed precision (AMP)](https://docs.pytorch.org/docs/stable/amp.html) and [torch.compile](https://huggingface.co/docs/transformers/en/perf_torch_compile)
 
 ## Adding a new config
-- Start from `configs/v24-template/` for the tokenizer, or copy a full run bundle (e.g. `configs/v25.0-T8.1-20M/`).
+- Copy a full run bundle (e.g. `configs/v25.0-T8.3-120M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
 - A fresh run (no `--resume-from`) refuses a model built without the fixes in
   `flash_ansr.model.flash_ansr_model.FRESH_RUN_SETTINGS`: `encoder_mask_query_norms: true`,
   `sanitize_input_num: true`, `head_fp32: true` and `pre_encoder_bits: 64` in `model.yaml`. Their code defaults

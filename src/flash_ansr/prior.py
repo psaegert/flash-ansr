@@ -5,8 +5,8 @@ The control for "what is the posterior worth". ``method: prior_sampling`` swaps 
 draws from the catalog (``catalog_train.yaml`` beside the checkpoint by default) and leaves every
 later stage -- fittable-constant refinement, the ranking, the candidate ledger -- exactly as it is
 for a decoded beam. A draw goes through the training stream's own steps: positional literal
-masking, the fittable-slot policy, ieee754 serialization of the kept structural literals, and the
-tokenizer, so a prior candidate is what the target for that draw would have been. The data never
+masking, the fittable-slot policy, the structural literals spelled as integer and fraction tokens, and
+the tokenizer, so a prior candidate is what the target for that draw would have been. The data never
 reaches the sampler; it reaches the refiner, which fits the constants, and the ranking, which
 scores the fits: "propose from the prior, fit to the data".
 
@@ -31,8 +31,7 @@ from symbolic_data.generative import GenerativeCatalog, build_catalog
 from symbolic_data.token_ops import substitute_constants
 
 from flash_ansr.data.holdout_family import check_holdout_family
-from flash_ansr.data.serialization import serialize_constant_tokens, serialize_numeral_tokens
-from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
+from flash_ansr.data.serialization import serialize_numeral_tokens
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import (NonFiniteExpressionError, fittable_slots, literal_numerals,
                                        mask_literals_positional)
@@ -53,10 +52,10 @@ def encode_candidate(expression: list[str], *, engine: Any, tokenizer: Any,
     expression)``, or ``None`` when it cannot be one (a non-finite literal, a slot/value mismatch, a token
     the vocabulary cannot spell).
 
-    The emission format under the fittable flag, through the training stream's own steps: positional
-    literal masking, the fittable-slot policy, ieee754 serialization of the kept literals, the tokenizer.
-    A fittable literal becomes the model's ``<constant>`` placeholder, a structural literal (pow exponent,
-    rootn index) is spelled."""
+    The model's output format, through the training stream's own steps: positional literal masking, the
+    fittable-slot policy, the structural literals spelled from SimpliPy's numerals, the tokenizer. A
+    fittable literal becomes the model's ``<constant>`` placeholder, a structural literal (pow exponent,
+    rootn index) is spelled as an integer or fraction."""
     try:
         masked, values = mask_literals_positional(engine, expression)
         placeheld = fittable_slots(engine, expression)
@@ -64,16 +63,11 @@ def encode_candidate(expression: list[str], *, engine: Any, tokenizer: Any,
         return None
     if len(placeheld) != len(values) or any(not math.isfinite(v) for v in values):
         return None
-    if getattr(tokenizer, "constants_format", None) == NUMERALS_FORMAT:
-        # The integer-fraction format: structural numbers as integer tokens, spelled from SimpliPy's numeral.
-        site_numerals = literal_numerals(engine, expression)
-        if len(site_numerals) != len(values):
-            return None
-        tokens, _numeric, _n_out_of_set = serialize_numeral_tokens(
-            masked, [None if kept else numeral for numeral, kept in zip(site_numerals, placeheld)])
-    else:
-        tokens, _numeric = serialize_constant_tokens(
-            masked, [None if kept else value for value, kept in zip(values, placeheld)])
+    site_numerals = literal_numerals(engine, expression)
+    if len(site_numerals) != len(values):
+        return None
+    tokens, _numeric, _n_out_of_set = serialize_numeral_tokens(
+        masked, [None if kept else numeral for numeral, kept in zip(site_numerals, placeheld)])
     body = ["<expression>", *tokens, "</expression>"] if wrap else tokens
     try:
         ids = tokenizer.encode(body, oov="raise")

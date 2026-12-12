@@ -40,6 +40,7 @@ from flash_ansr._refine_pool import RecoverableForkPool
 from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
 from flash_ansr.preprocessing import CapabilityUnavailable, PromptPrefix, prepare_prompt_prefix
+from flash_ansr.removed import IEEE754_SPAN_TOKEN, ieee754_vocabulary_refusal
 from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
                                TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY,
@@ -64,8 +65,7 @@ from flash_ansr.utils.generation import GenerationConfig, SoftmaxSamplingConfig,
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import NonFiniteExpressionError, numeral_value, record_non_finite_drop, simplify_and_mask, simplify_realized
 from flash_ansr.data.serialization import TAGGED_DIALECT_TOKENS
-from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
-from flash_ansr.utils.numerals import FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
+from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT, FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
 from flash_ansr.utils.tensor_ops import pad_input_set
 from flash_ansr.inference import Candidate, FitResult, build_candidate_ledger, _best_constants
 from flash_ansr.estimator_config import RefineConfig, ComputeConfig, ranking_from
@@ -1100,23 +1100,8 @@ class FlashANSR(BaseEstimator):
         for i, seq in enumerate(full_sequences):
             input_tokens[i, :len(seq)] = torch.tensor(seq, device=device, dtype=torch.long)
 
-        # The numeric channel must be PRESENT, not None. A mixed-representation checkpoint was
-        # trained with input_num at full sequence length on every instance -- NaN at every
-        # non-payload position -- so the model added a learned constant vector there throughout.
-        # Passing None takes the `numeric_embeddings = None` branch and skips that addition at
-        # EVERY position, which scores a rescored candidate under a different model than the one
-        # that generated it. The prefix's own numeric payload (_base_num) was also being discarded.
-        input_num = None
-        if self.flash_ansr_model._has_numeric_channel():
-            input_num = torch.full((batch_size, max_len), float('nan'),
-                                   device=device, dtype=NUMERIC_DTYPE)
-            if _base_num is not None:
-                prefix_numeric = torch.tensor(
-                    [float(value) for value in _base_num], device=device, dtype=NUMERIC_DTYPE)
-                input_num[:, :prefix_numeric.shape[0]] = prefix_numeric
-
         with torch.no_grad(), self._inference_autocast():   # the numerics the candidates were drawn in
-            logits = self.flash_ansr_model.forward(input_tokens=input_tokens, data=None, input_num=input_num, memory=memory)
+            logits = self.flash_ansr_model.forward(input_tokens=input_tokens, data=None, input_num=None, memory=memory)
             log_probs = torch.log_softmax(logits, dim=-1)
 
         # Sum from the first generated position (mirrors generation, which never scores the prompt prefix).
@@ -1662,20 +1647,19 @@ class FlashANSR(BaseEstimator):
         return self.result_
 
     def _validate_checkpoint(self) -> None:
-        """Refuse a checkpoint this harness does not serve, at LOAD time, before any compute is spent."""
-        # This harness serves two constants formats, read from the vocabulary: mixed-representation
-        # (v24+, <ieee754> spans) and integer-fraction (integer tokens and <frac>). A vocabulary with
-        # neither is an earlier generation, which needs a 0.14.x release.
-        constants_format = self.tokenizer.constants_format
-        if constants_format is None:
-            if IEEE754_START_TOKEN in self.tokenizer:
-                raise ValueError(
-                    f"This checkpoint's vocabulary carries both {IEEE754_START_TOKEN} and "
-                    f"{NUMERAL_FRACTION_TOKEN}, so its numbers could be read either way.")
+        """Refuse a checkpoint this harness does not serve, at LOAD time, before any compute is spent.
+
+        This harness serves one constants format, read from the vocabulary: integer tokens and ``<frac>``
+        (:mod:`flash_ansr.utils.numerals`). A vocabulary in the IEEE-754 constants format is refused with the
+        release that runs it.
+        """
+        if IEEE754_SPAN_TOKEN in self.tokenizer:
+            raise ValueError(ieee754_vocabulary_refusal("This checkpoint's vocabulary"))
+        if self.tokenizer.constants_format != NUMERALS_FORMAT:
             raise ValueError(
-                f"This checkpoint's vocabulary has neither {IEEE754_START_TOKEN} nor "
-                f"{NUMERAL_FRACTION_TOKEN}, so it is not a v24 (mixed-representation) or "
-                f"integer-fraction model. Use a 0.14.x release to run an earlier checkpoint.")
+                f"This checkpoint's vocabulary has no {NUMERAL_FRACTION_TOKEN}, so it is not a {NUMERALS_FORMAT!r} "
+                f"model, the one constants format this version serves. A checkpoint from before the IEEE-754 "
+                f"constants format runs on a 0.14.x release.")
         guidance_weight = getattr(self.generation_config, 'guidance_weight', None)
         if guidance_weight is not None and not getattr(self.flash_ansr_model, 'optional_condition', False):
             raise CapabilityUnavailable(
@@ -2709,8 +2693,8 @@ class FlashANSR(BaseEstimator):
 
         beams = [self.flash_ansr_model.tokenizer.extract_expression_from_beam(raw_beam)[0] for raw_beam in gs.raw_beams]
 
-        # The candidate as the model STATED it (owner ruling 2026-09-12): an <ieee754> span becomes
-        # the LITERAL it spells, a bare '<constant>' stays a placeholder. So the expression itself
+        # The candidate as the model STATED it (owner ruling 2026-09-12): an integer or fraction token
+        # becomes the LITERAL it spells, a bare '<constant>' stays a placeholder. So the expression itself
         # says which sites are the model's prediction and which are the refiner's, and there is no
         # side-channel of values to keep aligned -- `refinement_slots` under refine_scope='fittable'
         # keeps a spelled exponent verbatim and frees a spelled coefficient, by construction.

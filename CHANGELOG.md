@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Golden fixtures for the T8.3 recipe** (`tests/test_golden_t83.py`, written by `tests/data/make_golden_t83.py`).
   They freeze the training stream, a small model's forward pass and greedy decode, and one training step, so code that
   is removed later can be shown to leave all three unchanged.
-- **A second constants format, `uint_frac_masked`, for new models.** The decoder writes no constant values: every
+- **A new constants format, `uint_frac_masked`, replaces the IEEE-754 format.** The decoder writes no constant values: every
   free parameter is `<constant>`, and only the structural numbers are written, from a fixed vocabulary.
   - Free parameters are the literals SimpliPy's `masking.mask_fittable` masks: coefficients, the orders of
     `bessely` and `besselk`, and the divisor of `mod`.
@@ -71,12 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the tokens become SimpliPy numerals again (`2`, `3/2`); a malformed number (a fraction not in lowest terms, or a
     denominator outside [2, 100]) makes the beam invalid.
   - The tokenizer reads the format from its vocabulary (`Tokenizer.constants_format`); `constants_format` in
-    tokenizer.yaml declares it and is checked against it. A vocabulary that carries both formats is refused.
+    tokenizer.yaml declares it and is checked against it.
   - Under this format the stream never truncates a sequence: one longer than `max_seq_len` stops the stream with an
     error. The format requires the tagged dialect.
-  - `FlashANSR` serves both formats, read from the checkpoint's vocabulary.
-  - Existing models and configs keep the IEEE-754 format and are unchanged. Helpers: `flash_ansr.utils.numerals`,
-    `serialize_numeral_tokens`, `literal_numerals`.
+  - Helpers: `flash_ansr.utils.numerals`, `serialize_numeral_tokens`, `literal_numerals`.
 - **The `v25.0-T8.3-120M` configs are rebuilt for the T8.3 training run.** They take the T8.3 recipe on simplipy
   0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `uint_frac_masked` format, a decoder
   window of 256 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant learning rate
@@ -126,6 +124,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   distributions they returned (`ValueDistribution`, `ComplexityDistribution`).
 - **The `emission` option** of the sampling configs and `HybridConfig`, and **the mask modes** it selected
   (`<mask_all>`, `<mask_fittable>`). A model writes one output format: every free parameter a `<constant>`.
+- **The IEEE-754 constants format** (`ieee754_bytes_f64`): the `<ieee754>` spans of byte tokens `<b00>`..`<bff>`,
+  their codec `flash_ansr.utils.ieee754`, and the stream's `n_dropped_truncation` counter (the remaining format never
+  truncates). A tokenizer config that declares the format is refused by name; a vocabulary that carries `<ieee754>`
+  is refused when the tokenizer is built and at `FlashANSR.load`, with a message that names the token. The encoder's
+  IEEE-754 input bits (`pre_encoder_bits`) are unchanged.
 - **`constrain_ieee754`**, the decode-time grammar over `<ieee754>` spans (`flash_ansr.decoding.constrained`).
 - **Hypothesized complexity**: `complexity_block.p_hypothesize`, the `<hypothesize>` boundary and
   `complexity_prefix(hypothesize=...)`. The stated complexity stays.

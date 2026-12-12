@@ -20,28 +20,19 @@ from flash_ansr.data.serialization import MASKED_CONSTANT_TOKEN, serialize_numer
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils import numerals
 from flash_ansr.utils.config_io import load_config
-from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
 from flash_ansr.utils.skeleton import fittable_slots, literal_numerals, mask_literals_positional
 
 
 def _numeral_tokenizer_config() -> dict:
-    """The v24 template vocabulary in the integer-fraction format: IEEE tokens out, numeral tokens in."""
-    config = copy.deepcopy(load_config(get_path("configs", "v24-template", "tokenizer.yaml")))
-    ieee = set(IEEE754_SPECIAL_TOKENS)
-    config["special_tokens"] = [token for token in config["special_tokens"] if token not in ieee]
-    config["special_tokens"] += list(numerals.NUMERAL_SPECIAL_TOKENS)
-    config["constants_format"] = numerals.CONSTANTS_FORMAT
+    """The test vocabulary (the integer-fraction format, tagged delimiters, the 'base' engine's operators)."""
+    config = copy.deepcopy(load_config(get_path("configs", "test", "tokenizer.yaml")))
+    assert config["constants_format"] == numerals.CONSTANTS_FORMAT
     return config
 
 
 @pytest.fixture(scope="module")
 def numeral_tokenizer() -> Tokenizer:
     return Tokenizer.from_config(_numeral_tokenizer_config())
-
-
-@pytest.fixture(scope="module")
-def ieee_tokenizer() -> Tokenizer:
-    return Tokenizer.from_config(load_config(get_path("configs", "v24-template", "tokenizer.yaml")))
 
 
 @pytest.fixture(scope="module")
@@ -176,10 +167,9 @@ class TestTargetsFromTheEngine:
 
 
 class TestTokenizer:
-    def test_the_format_is_read_from_the_alphabet(self, numeral_tokenizer: Tokenizer,
-                                                  ieee_tokenizer: Tokenizer) -> None:
+    def test_the_format_is_read_from_the_alphabet(self, numeral_tokenizer: Tokenizer) -> None:
         assert numeral_tokenizer.constants_format == numerals.CONSTANTS_FORMAT
-        assert ieee_tokenizer.constants_format == "ieee754_bytes_f64"
+        assert Tokenizer(vocab=["x1"], special_tokens=["<pad>", "<constant>"]).constants_format is None
 
     def test_a_missing_numeral_token_refuses(self) -> None:
         config = _numeral_tokenizer_config()
@@ -187,10 +177,10 @@ class TestTokenizer:
         with pytest.raises(ValueError, match="<37>"):
             Tokenizer.from_config(config)
 
-    def test_a_vocabulary_with_both_formats_refuses(self) -> None:
+    def test_a_vocabulary_with_ieee_span_tokens_refuses(self) -> None:
         config = _numeral_tokenizer_config()
-        config["special_tokens"] += list(IEEE754_SPECIAL_TOKENS)
-        with pytest.raises(ValueError, match="either way"):
+        config["special_tokens"] += ["<ieee754>", "</ieee754>"]
+        with pytest.raises(ValueError, match="<ieee754>"):
             Tokenizer.from_config(config)
 
     def test_an_unknown_format_refuses_by_name(self) -> None:

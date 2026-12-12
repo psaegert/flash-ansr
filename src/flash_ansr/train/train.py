@@ -901,10 +901,8 @@ class Trainer:
     def _apply_float_target_mask(self, batch: dict[str, torch.Tensor]) -> None:
         """Mask the loss terms whose TARGET token is ``<float>``, wherever they occur.
 
-        In prompt spans ``<float>`` is already covered by the prompt mask; under the v24
-        ``ieee754_mixed`` constants representation it also appears as the compact-constant
-        form inside expression spans and must never become a training target (the model
-        emits bits; the pipeline compacts them into ``<float>``). Same shifted-label
+        ``<float>`` carries a number the caller supplies and must never become a training
+        target, wherever it occurs. Same shifted-label
         discipline as :meth:`_apply_prompt_mask`; a no-op when the vocabulary has no
         ``<float>`` token.
         """

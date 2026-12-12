@@ -257,7 +257,7 @@ def test_operator_outside_the_rules_keeps_identity_units(engine, monkeypatch) ->
 
 @pytest.fixture(scope="module")
 def v24_tokenizer() -> Tokenizer:
-    return Tokenizer.from_config(load_config(get_path("configs", "v24-template", "tokenizer.yaml")))
+    return Tokenizer.from_config(load_config(get_path("configs", "test", "tokenizer.yaml")))
 
 
 def _source():  # type: ignore[no-untyped-def]
@@ -293,7 +293,8 @@ def _source():  # type: ignore[no-untyped-def]
 
 def test_units_block_requires_the_tagged_dialect(v24_tokenizer: Tokenizer) -> None:
     with pytest.raises(ValueError, match="tagged"):
-        FlashANSRDataset(source=_source(), tokenizer=v24_tokenizer, padding="zero", units_block=dict(CFG))
+        FlashANSRDataset(source=_source(), tokenizer=v24_tokenizer, padding="zero", target_dialect="explicit",
+                         units_block=dict(CFG))
 
 
 def test_stream_scales_data_and_literals_consistently(v24_tokenizer: Tokenizer) -> None:

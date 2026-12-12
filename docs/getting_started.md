@@ -27,7 +27,7 @@ The reference checkpoint for this release is [`psaegert/flash-ansr-v25.0-T8-20M`
 By default models are cached under `./models/` relative to the package root and can be uninstalled with `flash_ansr remove <repo>`.
 Models can also be managed with the Python API via `flash_ansr.model.manage.install_model` and `flash_ansr.model.manage.remove_model`, and `flash_ansr.get_path('models', repo)` resolves the cached directory.
 
-`FlashANSR.load` requires a checkpoint whose vocabulary carries the `<ieee754>` constant spans and the `<b00>`..`<bff>` byte tokens they are built from; anything else is refused at load, naming what is missing.
+`FlashANSR.load` requires a checkpoint whose vocabulary is in the `uint_frac_masked` constants format: `<constant>` for every free parameter, the integer tokens `<0>`..`<100>` and `<frac>` for the structural numbers (a fraction is `<frac> <p> <q>`). A vocabulary of the earlier IEEE-754 constants format, which carries `<ieee754>`, is refused at load with a message naming that token; T8-era models run on flash-ansr 0.19.1 with simplipy 0.14.8.
 
 ## Minimal inference Example
 ```python

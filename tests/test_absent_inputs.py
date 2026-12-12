@@ -28,7 +28,7 @@ MISSING = {"p_instance": 1.0, "rate_min": 0.2, "rate_max": 0.4}
 
 @pytest.fixture(scope="module")
 def tokenizer() -> Tokenizer:
-    return Tokenizer.from_config(load_config(get_path("configs", "v24-template", "tokenizer.yaml")))
+    return Tokenizer.from_config(load_config(get_path("configs", "test", "tokenizer.yaml")))
 
 
 def _source():  # type: ignore[no-untyped-def]

@@ -251,10 +251,10 @@ _SPECIAL_CONSTANT_TOKENS = ("np.pi", "np.e")
 
 
 def _mask_numeric_keep_specials(value: str, role: "masking.Role") -> str | None:
-    """The v24 target policy: every NUMERIC literal is extracted for ieee754
-    serialization; the symbolic constants stay as written (contract A3: the AC engine
-    keeps ``np.pi``/``np.e`` symbolic -- they have no decimal spelling to serialize and
-    remain vocabulary tokens in the tagged canonical dialect)."""
+    """The target policy: every NUMERIC literal is extracted to be spelled by its role;
+    the symbolic constants stay as written (contract A3: the AC engine keeps
+    ``np.pi``/``np.e`` symbolic -- they have no numeral spelling and remain vocabulary
+    tokens in the tagged canonical dialect)."""
     if value in _SPECIAL_CONSTANT_TOKENS:
         return None
     return "<constant>"
@@ -333,7 +333,7 @@ def mask_literals_positional(engine: "SimpliPyEngine", expression: list[str],
 
     ``keep_specials=True`` is the v24 target-path policy (contract A3): ``np.pi`` and
     ``np.e`` stay as written -- they are symbolic in the tagged canonical dialect and
-    never serialize to an ieee754 span -- and are correspondingly EXCLUDED from the
+    never become a literal site -- and are correspondingly EXCLUDED from the
     returned values, keeping the 1:1 site<->``<constant>`` alignment.
     """
     tokens = list(expression)

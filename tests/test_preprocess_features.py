@@ -72,10 +72,9 @@ def test_serialize_prompt_prefix(
 
     serialized = preprocessor.serialize_prompt_prefix(complexity=5)
 
-    # This fixture is a v24 vocabulary (it carries <ieee754>), and v24 training emitted the
-    # complexity block BARE -- `<complexity> <float> </complexity>` as a prefix element, never
-    # inside a `<prompt>` wrapper. The wrapper costs two token ids that carry no training signal
-    # for such a checkpoint. The term sections are withdrawn from the surface and emit nothing.
+    # Training emits the complexity block BARE -- `<complexity> <float> </complexity>` as a prefix
+    # element, never inside a `<prompt>` wrapper, whose two token ids would carry no training signal.
+    # The term sections are withdrawn from the surface and emit nothing.
     tokens = [tokenizer[idx] for idx in serialized['input_ids']]
     assert tokens == ['<bos>', '<complexity>', '<float>', '</complexity>', '<expression>']
     assert '<prompt>' not in tokens

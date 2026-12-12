@@ -24,7 +24,6 @@ from flash_ansr.data.serialization import (
     COMPLEXITY_TOKENS,
     COMPACT_CONSTANT_TOKEN,
     TAGGED_DELIMITER_TOKENS,
-    TARGET_DIALECT_EXPLICIT,
     TARGET_DIALECT_TAGGED,
     TARGET_DIALECTS,
     tagged_target_tokens,
@@ -34,7 +33,6 @@ from flash_ansr.data.streaming import SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
 from flash_ansr.data.missing_values import ABSENT_INPUTS, MISSING_COUNTER_KEYS, validate_missing_values
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
-from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
 from flash_ansr.utils import numerals
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from symbolic_data import LampleChartonCatalog, ProblemSource
@@ -159,7 +157,7 @@ class FlashANSRDataset:
         preprocessor: FlashANSRPreprocessor | None = None,
         unconditional_prob: float = 0.0,
         condition_dropout: float | None = None,
-        target_dialect: str = TARGET_DIALECT_EXPLICIT,
+        target_dialect: str = TARGET_DIALECT_TAGGED,
         complexity_block: "dict[str, Any] | None" = None,
         units_block: "dict[str, Any] | None" = None,
         distractor_block: "dict[str, Any] | None" = None,
@@ -197,17 +195,14 @@ class FlashANSRDataset:
             self.unconditional_prob = condition_dropout
         else:
             self.unconditional_prob = float(unconditional_prob)
-        # Expression constants ride <ieee754> spans, or, in the integer-fraction format, structural numbers
-        # ride integer tokens and every free parameter is <constant>; <float> carries the numbers the CALLER
-        # supplies (a stated complexity). The format's tokens and <float> are required.
-        self.numeral_format = tokenizer.constants_format == numerals.CONSTANTS_FORMAT
-        format_tokens = (("<constant>", *numerals.NUMERAL_SPECIAL_TOKENS) if self.numeral_format
-                         else IEEE754_SPECIAL_TOKENS)
-        required_tokens = (*format_tokens, COMPACT_CONSTANT_TOKEN)
+        # Targets are written in the integer-fraction format: structural numbers ride integer tokens and every
+        # free parameter is <constant>; <float> carries the numbers the CALLER supplies (a stated complexity).
+        # The format's tokens and <float> are required.
+        required_tokens = ("<constant>", *numerals.NUMERAL_SPECIAL_TOKENS, COMPACT_CONSTANT_TOKEN)
         missing_tokens = [token for token in required_tokens if token not in tokenizer]
         if missing_tokens:
             raise ValueError(
-                f"the v24 numeric format requires the special tokens "
+                f"the {numerals.CONSTANTS_FORMAT!r} constants format requires the special tokens "
                 f"{list(required_tokens)}, but the tokenizer is missing {missing_tokens}."
             )
         # Target-dialect gate: 'explicit' (default) targets the binary-prefix expression;
@@ -312,10 +307,9 @@ class FlashANSRDataset:
             missing_tokens = [t for t in COMPLEXITY_TOKENS if t not in tokenizer]
             if missing_tokens:
                 raise ValueError(f"complexity_block requires tokens {list(COMPLEXITY_TOKENS)}, missing {missing_tokens}.")
-        if self.numeral_format:
-            if target_dialect != TARGET_DIALECT_TAGGED:
-                raise ValueError(f"the {numerals.CONSTANTS_FORMAT!r} constants format requires target_dialect="
-                                 f"'tagged': its fittable-slot walk is defined on the tagged canonical.")
+        if target_dialect != TARGET_DIALECT_TAGGED:
+            raise ValueError(f"the {numerals.CONSTANTS_FORMAT!r} constants format requires target_dialect="
+                             f"'tagged': its fittable-slot walk is defined on the tagged canonical.")
         self.data = None
         #: Monotone worker-counter sums (skipped blocks, restructure gate, drops).
         self.stream_counters: dict[str, int] = {}
@@ -460,7 +454,7 @@ class FlashANSRDataset:
             unconditional_prob=config_.get("unconditional_prob", 0.0),
             # v24 canonical key for the same probability; the constructor rejects a conflict.
             condition_dropout=config_.get("condition_dropout"),
-            target_dialect=config_.get("target_dialect", TARGET_DIALECT_EXPLICIT),
+            target_dialect=config_.get("target_dialect", TARGET_DIALECT_TAGGED),
             complexity_block=config_.get("complexity_block"),
             units_block=config_.get("units_block"),
             distractor_block=config_.get("distractor_block"),
@@ -903,7 +897,7 @@ class FlashANSRDataset:
                 # they were shipped in the payload and read by nobody). Monotone sums
                 # over the run, logged by the trainer.
                 for counter_key in ("n_skipped_task_blocks",
-                                    "n_dropped_nonfinite", "n_dropped_truncation", "n_numerals_out_of_set",
+                                    "n_dropped_nonfinite", "n_numerals_out_of_set",
                                     *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
                                     *MISSING_COUNTER_KEYS):
                     value = metadata_and_constants.get(counter_key)

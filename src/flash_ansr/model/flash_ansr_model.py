@@ -19,7 +19,6 @@ from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, record_non_finite_drop, simplify_realized)
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, refuse_removed
-from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 from flash_ansr.model.pre_encoder import IEEE754PreEncoder
 from flash_ansr.preprocessing import FlashANSRPreprocessor, PromptPrefix
 from flash_ansr.model.encoders import SetTransformer
@@ -893,19 +892,6 @@ class FlashANSRModel(nn.Module):
             numeric.append(float("nan"))
         return tokens, numeric
 
-    def _has_numeric_channel(self) -> bool:
-        """True when this checkpoint's vocabulary carries the ieee754 mixed representation.
-
-        Cached: it is asked once per generation call and the tokenizer never changes under a
-        loaded model.
-        """
-        cached = getattr(self, '_numeric_channel_flag', None)
-        if cached is None:
-            from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
-            cached = IEEE754_START_TOKEN in self.tokenizer
-            self._numeric_channel_flag = cached
-        return bool(cached)
-
     def _resolve_generation_prefix(
         self,
         *,
@@ -920,21 +906,7 @@ class FlashANSRModel(nn.Module):
 
         if initial_tokens is not None:
             tokens = list(initial_tokens)
-            if input_num is not None:
-                numeric = [float(value) for value in input_num]
-            elif self._has_numeric_channel():
-                # A mixed-representation checkpoint was trained with input_num on EVERY instance,
-                # NaN-filled at non-payload positions, so the constant vector W*bits(NaN)+b was added
-                # at every position of every training sequence. Passing None instead skips the numeric
-                # embedding entirely and silently changes the model: measured on T16 with the prefix
-                # [<bos>, <expression>], the numeric channel present gave a well-formed 8-content span
-                # at log-prob -5.45, absent gave a span that ran past 8 positions and never closed, at
-                # -15.64 (max |logit diff| 5.43 after a single step). T16 is a NIBBLE-lane
-                # checkpoint, so those two numbers illustrate the failure mode rather than
-                # measuring v25; the reason to default to what training emitted is unchanged.
-                numeric = [float('nan')] * len(tokens)
-            else:
-                numeric = None
+            numeric = [float(value) for value in input_num] if input_num is not None else None
             return tokens, numeric
 
         if self.preprocessor is None:
@@ -1513,76 +1485,11 @@ class FlashANSRModel(nn.Module):
             eos_token=eos_token, verbose=verbose,
         )
 
-    def _map_ieee754_spans(self, encoded_expression: list[int]) -> tuple[list[int], list[float] | None]:
-        """Span-mapped view of an encoded expression for post-processing (contract T11).
-
-        Expanded ``<ieee754>`` spans collapse to ``'<constant>'`` ids so simplipy
-        validity/simplify/dedup judge the SKELETON the spans spell; the values are
-        non-None only for a sound constant carrier (see
-        :func:`flash_ansr.data.serialization.replace_ieee754_spans_with_constants`).
-        A vocabulary without span tokens takes the identity path.
-        """
-        span_ids = self._span_ids()
-        if span_ids is None or span_ids[0] not in encoded_expression:
-            return list(encoded_expression), None
-        from flash_ansr.data.serialization import replace_ieee754_spans_with_constants
-        start_id, end_id, byte_ids, constant_id = span_ids
-        return replace_ieee754_spans_with_constants(
-            list(encoded_expression), start_id=start_id, end_id=end_id,
-            byte_ids=list(byte_ids), constant_id=constant_id)
-
-    def _span_ids(self) -> "tuple[int, int, tuple[int, ...], int] | None":
-        """``(<ieee754>, </ieee754>, the 256 byte ids in byte-value order, <constant>)`` for this
-        vocabulary, or ``None`` for a vocabulary without span tokens. Built once, read by both the
-        mapping and the realizing span readers."""
-        if not hasattr(self, '_ieee754_span_ids'):
-            from flash_ansr.utils.ieee754 import IEEE754_END_TOKEN, IEEE754_START_TOKEN, BYTE_TOKENS
-            if IEEE754_START_TOKEN in self.tokenizer:
-                self._ieee754_span_ids: tuple[int, int, tuple[int, ...], int] | None = (
-                    int(self.tokenizer[IEEE754_START_TOKEN]),
-                    int(self.tokenizer[IEEE754_END_TOKEN]),
-                    tuple(int(self.tokenizer[token]) for token in BYTE_TOKENS),
-                    int(self.tokenizer['<constant>']),
-                )
-            else:
-                self._ieee754_span_ids = None
-        return self._ieee754_span_ids
-
-    def _realize_ieee754_spans(self, encoded_expression: list[int]) -> list[str] | None:
-        """The emitted expression as the model STATED it: a literal wherever it spelled a number,
-        a ``<constant>`` wherever it masked one. ``None`` for a malformed carrier.
-
-        This is the one representation post-processing and refinement should both read. simplipy
-        cannot parse raw byte tokens, which is why spans have to be rewritten at all -- but it reads
-        ``2.0`` perfectly well, so rewriting them to ``<constant>`` (and thereby deleting the model's
-        prediction) was never necessary. A vocabulary without span tokens takes the identity path.
-        """
-        from flash_ansr.data.serialization import map_ieee754_spans, realize_slot_values
-
-        span_ids = self._span_ids()
-        if span_ids is None or span_ids[0] not in encoded_expression:
-            return self.tokenizer.decode_expression(list(encoded_expression))
-        start_id, end_id, byte_ids, constant_id = span_ids
-        mapping = map_ieee754_spans(list(encoded_expression), start_id=start_id, end_id=end_id,
-                                    byte_ids=list(byte_ids), constant_id=constant_id)
-        if mapping is None:
-            return None
-        mapped, values = mapping
-        try:
-            return realize_slot_values(self.tokenizer.decode_expression(mapped), values)
-        except ValueError:
-            # decode dropped or added a token, so the slots no longer line up: refuse rather than
-            # attach one site's prediction to another.
-            return None
-
     def _realize_emission(self, encoded_expression: list[int]) -> list[str] | None:
-        """The emitted expression as the model STATED it, in this vocabulary's constants format; ``None`` for a
-        malformed number. ``<ieee754>`` spans become literals (:meth:`_realize_ieee754_spans`); in the
-        integer-fraction format every ``<n>`` / ``<frac> <p> <q>`` becomes the SimpliPy numeral it states
-        (``2``, ``3/2``) and ``<constant>`` stays a free parameter (:meth:`_realize_numerals`)."""
-        if self.tokenizer.constants_format == NUMERALS_FORMAT:
-            return self._realize_numerals(encoded_expression)
-        return self._realize_ieee754_spans(encoded_expression)
+        """The emitted expression as the model STATED it; ``None`` for a malformed number. Every ``<n>`` /
+        ``<frac> <p> <q>`` becomes the SimpliPy numeral it states (``2``, ``3/2``) and ``<constant>`` stays a
+        free parameter (:meth:`_realize_numerals`)."""
+        return self._realize_numerals(encoded_expression)
 
     def _realize_numerals(self, encoded_expression: list[int]) -> list[str] | None:
         """Integer-fraction format: spelled numbers become SimpliPy numerals, then the expression decode's own
@@ -1636,15 +1543,11 @@ class FlashANSRModel(nn.Module):
             except (ValueError, IndexError):
                 continue
 
-            # v24 emissions carry expanded <ieee754> spans that simplipy validity rejects
-            # as raw tokens: judge validity/simplify/dedup on the span-MAPPED skeleton,
-            # and emit the ORIGINAL sequence for sound carriers so the constants survive
-            # to the refiner's verbatim init (contract T11).
-            # THE KEY MAY BE LOSSY, THE PAYLOAD MAY NOT (owner ruling 2026-09-12). The canonical
-            # form below is a DEDUP KEY and nothing else; the sequence handed on is always the one
-            # the model emitted. Conflating the two is what silently rewrote a `<mask_fittable>`
-            # emission -- a bare `<constant>` beside a spelled span -- into an all-masked skeleton,
-            # deleting the predicted exponent on 72 % of valid candidates.
+            # Validity, simplification and dedup judge the REALIZED expression (numbers as the
+            # numerals they spell); the sequence handed on is always the one the model emitted.
+            # THE KEY MAY BE LOSSY, THE PAYLOAD MAY NOT (owner ruling 2026-09-12): the canonical
+            # form below is a DEDUP KEY and nothing else, so a spelled exponent beside a bare
+            # `<constant>` reaches the refiner as spelled.
             raw_expression = list(encoded_expression)
             realized = self._realize_emission(encoded_expression)
             if realized is None:

@@ -1,8 +1,4 @@
-"""Acceptance test T5 for the v24 constants DECODER pathway: the decoder numeric pathway.
-
-T8/T9 (compaction equivalence) are GONE: under the owner's 2026-08-27 ruling every
-model-predicted number stays an `<ieee754>` span everywhere, so no compact view of an
-emitted constant exists to be equivalent to.
+"""Acceptance test T5 for the decoder numeric pathway: a caller-supplied `<float>` value reaches the decoder.
 
 NOTE on the test engine: the configs/test bundle references the generation-1 'dev_7-3'
 simplipy asset, refused at load by the simplipy generation gate this repo now targets (a

@@ -22,18 +22,13 @@ from flash_ansr.data.serialization import (
     COMPLEXITY_END_TOKEN,
     COMPLEXITY_RANGE_TOKEN,
     COMPLEXITY_START_TOKEN,
-    TARGET_DIALECT_EXPLICIT,
     TARGET_DIALECT_TAGGED,
-    serialize_constant_tokens,
     serialize_numeral_tokens,
-    truncation_cuts_ieee754_span,
 )
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils.cpus import available_cores
 from flash_ansr.utils.numeric import NUMERIC_DTYPE_NP
 from flash_ansr.preprocessing import FlashANSRPreprocessor
-from flash_ansr.utils.ieee754 import IEEE754_END_TOKEN, IEEE754_START_TOKEN
-from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, fittable_slots, literal_numerals, mask_literals_positional, numeral_value)
 from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
@@ -86,7 +81,7 @@ class WorkerConfig:
     max_seq_len: int
     preprocessor_prompt_config: dict[str, Any] | None
     unconditional_prob: float = 0.0
-    target_dialect: str = TARGET_DIALECT_EXPLICIT
+    target_dialect: str = TARGET_DIALECT_TAGGED
     complexity_block: dict[str, Any] | None = None
     units_block: dict[str, Any] | None = None
     distractor_block: dict[str, Any] | None = None
@@ -115,7 +110,7 @@ class SharedMemoryWorkerPool:
         source: ProblemSource,
         tokenizer: Tokenizer,
         padding: Literal["random", "zero"],
-        target_dialect: str = TARGET_DIALECT_EXPLICIT,
+        target_dialect: str = TARGET_DIALECT_TAGGED,
         complexity_block: dict[str, Any] | None = None,
         units_block: dict[str, Any] | None = None,
         distractor_block: dict[str, Any] | None = None,
@@ -415,15 +410,10 @@ def _producer_worker(
     eos_token_id = tokenizer["<eos>"]
     has_expression_wrappers = "<expression>" in tokenizer and "</expression>" in tokenizer
 
-    # ieee754_mixed constants representation: serialize each <constant> occurrence per-constant
-    # as an <ieee754> byte span, or -- for a CALLER-supplied number -- a compact <float> (value on the
-    # numeric channel), driven by this worker's rng.
-    # The integer-fraction format (flash_ansr.utils.numerals) has no spans: every target is the masked form,
-    # fittable literals as <constant> and structural numbers as integer tokens, and a sequence must fit
-    # max_seq_len whole (no truncation of any kind; an overlong one is an error, not a filter).
-    numeral_format = tokenizer.constants_format == NUMERALS_FORMAT
-    ieee754_start_id = -1 if numeral_format else int(tokenizer[IEEE754_START_TOKEN])
-    ieee754_end_id = -1 if numeral_format else int(tokenizer[IEEE754_END_TOKEN])
+    # Targets are written in the integer-fraction format (flash_ansr.utils.numerals): every target is the masked
+    # form, fittable literals as <constant> and structural numbers as integer tokens; a CALLER-supplied number is a
+    # compact <float> (value on the numeric channel). A sequence must fit max_seq_len whole (no truncation of any
+    # kind; an overlong one is an error, not a filter).
     # Target dialect (contract A3): targets are the engine's TAGGED CANONICAL output,
     # produced by simplify IN the tagged dialect per problem (literals fold canonically, so
     # it cannot be cached per skeleton). 'explicit' (default) keeps today's prefix targets.
@@ -514,7 +504,6 @@ def _producer_worker(
             constants_batch = []
             metadata_batch = []
             preprocessed_batch: list[dict[str, Any]] | None = [] if preprocessor is not None else None
-            n_dropped_truncation = 0
             n_dropped_nonfinite = 0
             n_numerals_out_of_set = 0
             n_skipped_task_blocks = 0
@@ -560,18 +549,17 @@ def _producer_worker(
                     # (rational literal spellings, negative exponents absorbed into pow,
                     # negation distributed into <sub> sections) -- see
                     # symbolic_data.token_ops.tagged_canonical. np.pi/np.e stay symbolic
-                    # tokens; every NUMERIC literal is extracted for ieee754 serialization.
+                    # tokens; every NUMERIC literal is extracted and spelled by its role.
                     try:
                         target_expression = tagged_canonical(
                             simplipy_engine, expression, mode=tagged_canon_mode)
                         skeleton, literal_values = mask_literals_positional(
                             simplipy_engine, target_expression, keep_specials=True)
-                        site_numerals = (literal_numerals(simplipy_engine, target_expression, keep_specials=True)
-                                         if numeral_format else None)
+                        site_numerals = literal_numerals(simplipy_engine, target_expression, keep_specials=True)
                     except NonFiniteExpressionError:
                         # Minted by OUR tagged simplify call (the producer validated the
                         # prefix form finite), so this is candidate-direction semantics:
-                        # drop the instance and count it, like a span-cutting truncation.
+                        # drop the instance and count it.
                         n_dropped_nonfinite += 1
                         continue
                 else:
@@ -663,33 +651,28 @@ def _producer_worker(
 
                 n_slots = len(literals)
 
-                if numeral_format:
-                    # The one target format: simplipy's mask_fittable per slot, structural numbers spelled from
-                    # the numeral SimpliPy wrote (exact; a float would not tell 1/3 from 0.3333...).
-                    assert site_numerals is not None   # the numeral format is tagged-only (FlashANSRDataset)
-                    fittable = fittable_slots(simplipy_engine, target_expression)
-                    if not len(fittable) == len(site_numerals) == n_slots:
-                        raise ValueError(f"literal slots misaligned: {len(fittable)} fittable flags, "
-                                         f"{len(site_numerals)} numerals, {n_slots} values in {target_expression!r}")
-                    spelled_numerals: list[str | None] = []
-                    for numeral, is_fittable, value in zip(site_numerals, fittable, literals):
-                        if is_fittable:
-                            spelled_numerals.append(None)
-                            continue
-                        # A structural literal is a pure number: the units change never re-values it. If it did,
-                        # the spelled numeral would state a value the data does not follow.
-                        stated = numeral_value(numeral)
-                        if stated is None or stated != float(value):
-                            raise ValueError(f"structural literal {numeral!r} now holds {float(value)!r}: a change "
-                                             f"of units re-valued a pure number in {target_expression!r}")
-                        spelled_numerals.append(numeral)
-                    serialized_tokens, body_numeric, n_out_of_set = serialize_numeral_tokens(
-                        skeleton, spelled_numerals)
-                    n_numerals_out_of_set += n_out_of_set
-                else:
-                    # Raises on non-finite constants: the generator must never emit them.
-                    serialized_tokens, body_numeric = serialize_constant_tokens(
-                        skeleton, literals)
+                # The one target format: simplipy's mask_fittable per slot, structural numbers spelled from
+                # the numeral SimpliPy wrote (exact; a float would not tell 1/3 from 0.3333...).
+                assert site_numerals is not None   # the numeral format is tagged-only (FlashANSRDataset)
+                fittable = fittable_slots(simplipy_engine, target_expression)
+                if not len(fittable) == len(site_numerals) == n_slots:
+                    raise ValueError(f"literal slots misaligned: {len(fittable)} fittable flags, "
+                                     f"{len(site_numerals)} numerals, {n_slots} values in {target_expression!r}")
+                spelled_numerals: list[str | None] = []
+                for numeral, is_fittable, value in zip(site_numerals, fittable, literals):
+                    if is_fittable:
+                        spelled_numerals.append(None)
+                        continue
+                    # A structural literal is a pure number: the units change never re-values it. If it did,
+                    # the spelled numeral would state a value the data does not follow.
+                    stated = numeral_value(numeral)
+                    if stated is None or stated != float(value):
+                        raise ValueError(f"structural literal {numeral!r} now holds {float(value)!r}: a change "
+                                         f"of units re-valued a pure number in {target_expression!r}")
+                    spelled_numerals.append(numeral)
+                serialized_tokens, body_numeric, n_out_of_set = serialize_numeral_tokens(
+                    skeleton, spelled_numerals)
+                n_numerals_out_of_set += n_out_of_set
                 tokens_to_encode = serialized_tokens
                 if has_expression_wrappers:
                     tokens_to_encode = ["<expression>", *tokens_to_encode, "</expression>"]
@@ -805,30 +788,10 @@ def _producer_worker(
 
                 body_ids = tokenizer.encode(tokens_to_encode, oov=tokenizer_oov)
                 input_ids = [bos_token_id, *body_ids, eos_token_id]
-                if len(input_ids) > max_seq_len and numeral_format:
+                if len(input_ids) > max_seq_len:
                     raise ValueError(
                         f"a training sequence of {len(input_ids)} tokens exceeds max_seq_len {max_seq_len}; the "
                         f"integer-fraction format never truncates (raise decoder_max_seq_len): {tokens_to_encode!r}")
-                if len(input_ids) > max_seq_len:
-                    if truncation_cuts_ieee754_span(
-                            input_ids, max_seq_len, ieee754_start_id, ieee754_end_id):
-                        # Truncation must never cut inside an <ieee754> span: drop the
-                        # instance (like other rejected samples) and count it.
-                        n_dropped_truncation += 1
-                        continue
-                    input_ids = input_ids[:max_seq_len]
-                    input_ids[-1] = eos_token_id
-                    if input_num is not None:
-                        input_num = input_num[:max_seq_len]
-                        input_num[-1] = float("nan")
-                    # The task channels track input_ids (audit 2026-08-24: they were
-                    # stored at pre-truncation length and silently clipped downstream).
-                    if task_mask is not None:
-                        task_mask = task_mask[:max_seq_len]
-                        task_mask[-1] = False
-                    if task_segments is not None:
-                        task_segments = task_segments[:max_seq_len]
-                        task_segments[-1] = 0
 
                 metadata = {
                     "skeleton": skeleton,
@@ -926,9 +889,6 @@ def _producer_worker(
                 payload["n_skipped_task_blocks"] = n_skipped_task_blocks
             if preprocessed_batch is not None:
                 payload["preprocessed"] = preprocessed_batch
-            # Instances dropped because truncation would have cut inside an <ieee754> span
-            # while filling THIS batch.
-            payload["n_dropped_truncation"] = n_dropped_truncation
             if units_cfg is not None:
                 for status, count in units_counts.items():
                     payload[f"n_units_{status}"] = count
@@ -937,9 +897,8 @@ def _producer_worker(
                 payload.update(distractor_counts)
             if missing_cfg is not None:
                 payload.update(missing_counts)
-            if numeral_format:
-                # Structural numbers the format has no exact spelling for, written <constant> in THIS batch.
-                payload["n_numerals_out_of_set"] = n_numerals_out_of_set
+            # Structural numbers the format has no exact spelling for, written <constant> in THIS batch.
+            payload["n_numerals_out_of_set"] = n_numerals_out_of_set
             if tagged_targets:
                 # Instances whose tagged canonicalization folded a degenerate sub-expression
                 # to a non-finite spelling while filling THIS batch (tagged targets only).

@@ -13,6 +13,18 @@ from typing import Any
 T8_ERA_PIN = "a model that needs it runs on flash-ansr 0.19.1 with simplipy 0.14.8."
 #: For an option no released model was trained with.
 NEVER_RELEASED = "no released model uses it, and this version cannot build it."
+#: The same release, said of a model rather than of an option.
+T8_ERA_MODELS_PIN = "T8-era models run on flash-ansr 0.19.1 with simplipy 0.14.8."
+#: The removed IEEE-754 constants format: its name in tokenizer.yaml and its span opener.
+IEEE754_FORMAT_NAME = "ieee754_bytes_f64"
+IEEE754_SPAN_TOKEN = "<ieee754>"
+
+
+def ieee754_vocabulary_refusal(what: str) -> str:
+    """The message refusing a vocabulary that carries the IEEE-754 span opener (``what``: e.g. "This checkpoint's
+    vocabulary")."""
+    return (f"{what} carries {IEEE754_SPAN_TOKEN}: it writes numbers in the IEEE-754 constants format, which was "
+            f"removed. {T8_ERA_MODELS_PIN}")
 
 
 def is_off(value: Any) -> bool:

@@ -14,7 +14,10 @@ COMPLEXITY_FLOAT = {"p_present": 1.0}
 
 @pytest.fixture(scope="module")
 def tokenizer() -> Tokenizer:
-    return Tokenizer.from_config(load_config(get_path("configs", "v24-template", "tokenizer.yaml")))
+    """The test vocabulary without <range>, the token only a complexity range needs."""
+    config = load_config(get_path("configs", "test", "tokenizer.yaml"))
+    config["special_tokens"] = [token for token in config["special_tokens"] if token != "<range>"]
+    return Tokenizer.from_config(config)
 
 
 @pytest.fixture(scope="module")
@@ -265,9 +268,7 @@ COMPLEXITY_FORMS = {"p_present": 1.0, "forms": {"exact": 1, "spread": 1, "bounds
 
 @pytest.fixture(scope="module")
 def range_tokenizer() -> Tokenizer:
-    config = load_config(get_path("configs", "v24-template", "tokenizer.yaml"))
-    config["special_tokens"] = list(config["special_tokens"]) + ["<range>"]
-    return Tokenizer.from_config(config)
+    return Tokenizer.from_config(load_config(get_path("configs", "test", "tokenizer.yaml")))
 
 
 def test_a_stated_complexity_comes_in_three_forms_and_a_range_contains_mu(range_tokenizer) -> None:  # type: ignore[no-untyped-def]

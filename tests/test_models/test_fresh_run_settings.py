@@ -54,10 +54,16 @@ def test_every_defaulted_model_key_is_classified():
     assert set(FRESH_RUN_SETTINGS) <= keys, "every registered fix is read by from_config"
 
 
+#: The vocabulary the models here are built with: the T8 and T8.1 configs' own is of the removed IEEE-754 constants
+#: format, and the encoder checked here does not read the vocabulary.
+TOKENIZER = get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml")
+
+
 def _model(config_dir: str, engine: str = "acj-4-llm_0.16") -> FlashANSRModel:
     # The engine is irrelevant to what is checked here; the suite's small one keeps the test fast.
     config = load_config(get_path("configs", config_dir, "model.yaml"))
     config["simplipy_engine"] = engine
+    config["tokenizer"] = TOKENIZER
     return FlashANSRModel.from_config(config).eval()
 
 
@@ -185,6 +191,7 @@ def test_a_removed_attention_option_set_false_is_ignored():
     # older configs write the options as false; such a config builds the model it always built
     config = load_config(get_path("configs", "v25.0-T8.1-3M", "model.yaml"))
     config["simplipy_engine"] = "acj-4-llm_0.16"
+    config["tokenizer"] = TOKENIZER
     plain = FlashANSRModel.from_config(dict(config))
     config.update({key: False for key in REMOVED_MODEL_KEYS})
     model = FlashANSRModel.from_config(config)
