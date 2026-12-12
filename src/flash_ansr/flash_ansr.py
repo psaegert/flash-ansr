@@ -45,9 +45,7 @@ from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
                                TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY,
                                typed_literal_sites, thaw_typed_literals, typed_thaw_subsets)
-from flash_ansr.tasks import (
-    DEFAULT_SAMPLES, ComplexityDistribution, ValueDistribution, predict_complexity,
-    predict_constants, predict_y, score_outliers)
+from flash_ansr.tasks import score_outliers
 from flash_ansr.spelling import ConstantLadderConfig, ladder_floor, respell_fitted_candidate
 from flash_ansr.scoring import (
     PARETO_RANK_NOT_COMPUTED,
@@ -3063,130 +3061,6 @@ class FlashANSR(BaseEstimator):
         >>> suspicious = np.argsort(p)[-3:]        # doctest: +SKIP
         """
         return score_outliers(self, X, y)
-
-    def _predict_constants(self, X: Any, y: Any, expression: Sequence[str] | str, *,
-                           conditioned: bool = True, n_samples: int = DEFAULT_SAMPLES,
-                           temperature: float = 1.0,
-                           seed: int | None = None) -> list[ValueDistribution]:
-        """Fill the ``'<constant>'`` slots of ``expression`` with the model's own predictions.
-
-        The trained ``<predict_constants>`` block: the harness force-feeds the block openers and the
-        model emits the 8 IEEE-754 bytes of each float64, exactly as in training.
-
-        Parameters
-        ----------
-        X : array-like
-            Support-set features the constants should explain.
-        y : array-like
-            Support-set targets.
-        expression : sequence of str or str
-            Prefix tokens or an infix string, with ``'<constant>'`` at each slot to fill.
-            ``v1..vn`` variable names are mapped to ``x1..xN`` at the boundary.
-        conditioned : bool, optional
-            ``False`` selects the trained unconditioned mode: the constants the model finds typical
-            for this SHAPE, with the data ignored. ``X``/``y`` may then be ``None``.
-
-        Returns
-        -------
-        list[ValueDistribution]
-            One DISTRIBUTION per slot, in slot order -- not a float. Every byte is a softmax
-            sample, so a single decode is a single draw; quote ``.median`` with ``.q05``/``.q95``,
-            and read ``.agreement`` to see whether any single number represents the draws at all.
-
-        Raises
-        ------
-        CapabilityUnavailable
-            If this checkpoint lacks the ``<predict_constants>`` block or the ieee754 vocabulary.
-        ValueError
-            If the expression has no ``'<constant>'`` slots or names an unknown token.
-
-        Examples
-        --------
-        >>> pred = ansr.predict_constants(X, y, ['+', '*', '<constant>', 'x1', '<constant>'])
-        ... # doctest: +SKIP
-        >>> pred.values                                       # doctest: +SKIP
-        [2.5, 1.0]
-
-        See Also
-        --------
-        fit : refines constants numerically; this verb predicts them directly.
-        """
-        return predict_constants(self, X, y, expression, conditioned=conditioned,
-                                 n_samples=n_samples, temperature=temperature, seed=seed)
-
-    def _predict_y(self, X: Any, y: Any, x_query: Any, *,
-                   expression: Sequence[str] | str | None = None, conditioned: bool = True,
-                   n_samples: int = DEFAULT_SAMPLES, temperature: float = 1.0,
-                   seed: int | None = None) -> list[ValueDistribution]:
-        """Predict the target at held-out points using the trained ``<predict_y>`` block.
-
-        Training writes the block in two placements and both are reachable. Without ``expression``
-        the model interpolates the point set it was given; with one, the expression is in scope.
-        ``expression`` plus ``conditioned=False`` is FUNCTION EVALUATION -- the data is replaced by
-        the learned ``null_memory``, so the expression and the query point are all there is.
-        The query coordinates ride the numeric channel exactly as training wrote them.
-
-        Parameters
-        ----------
-        X : array-like or None
-            Support-set features the model conditions on; ``None`` only if ``conditioned=False``.
-        y : array-like or None
-            Support-set targets; ``None`` only if ``conditioned=False``.
-        x_query : array-like
-            Query coordinates, ``(n_queries, n_variables)`` or one ``(n_variables,)`` point.
-        expression : sequence of str or str, optional
-            Prefix tokens or an infix string. Places the block AFTER the expression.
-        conditioned : bool, optional
-            ``False`` selects the trained unconditioned mode, by default ``True``.
-
-        Returns
-        -------
-        list[ValueDistribution]
-            One distribution per query point. A decode is a draw, not the model's answer.
-
-        Raises
-        ------
-        CapabilityUnavailable
-            If this checkpoint lacks the ``<predict_y>`` block.
-        ValueError
-            If a query point's dimensionality does not match ``X``.
-
-        See Also
-        --------
-        predict : evaluates a FITTED expression; this verb never forms one.
-        """
-        return predict_y(self, X, y, x_query, expression=expression, conditioned=conditioned,
-                         n_samples=n_samples, temperature=temperature, seed=seed)
-
-    def _predict_complexity(self, X: Any, y: Any, *, conditioned: bool = True,
-                            n_samples: int = DEFAULT_SAMPLES, temperature: float = 1.0,
-                            seed: int | None = None) -> ComplexityDistribution:
-        """Ask the model how complex it thinks the generating expression is.
-
-        Uses the trained hypothesis circumstance: the harness utters ``<hypothesize>`` and
-        everything after it is the model's own.
-
-        Parameters
-        ----------
-        X : array-like
-            Support-set features.
-        y : array-like
-            Support-set targets.
-
-        Returns
-        -------
-        ComplexityDistribution
-            Draws in simplipy complexity units -- the unit ``fit(complexity=...)`` consumes, NOT a
-            token count. ``.self_initiated_fraction`` reports how often the model would have opened
-            the block unprompted.
-
-        Raises
-        ------
-        CapabilityUnavailable
-            If this checkpoint lacks the ``<hypothesize>`` or ``<complexity>`` tokens.
-        """
-        return predict_complexity(self, X, y, conditioned=conditioned, n_samples=n_samples,
-                                  temperature=temperature, seed=seed)
 
     def _skeleton_mu(self, skeleton: Sequence[str] | None) -> float | None:
         """simplipy complexity of a skeleton, or None when the engine cannot price it.

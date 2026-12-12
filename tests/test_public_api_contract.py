@@ -273,6 +273,15 @@ class TestFlashANSREstimator:
                      "predict_y", "predict_constants", "predict_complexity", "score_outliers"):
             assert not hasattr(FlashANSR, name), f"FlashANSR.{name} was retired in 0.17"
 
+    def test_removed_task_verbs_are_gone(self):
+        import flash_ansr.tasks as tasks
+        from flash_ansr.flash_ansr import FlashANSR
+
+        for name in ("predict_y", "predict_constants", "predict_complexity"):
+            assert not hasattr(tasks, name), f"flash_ansr.tasks.{name} was removed"
+            assert not hasattr(FlashANSR, "_" + name), f"FlashANSR._{name} was removed"
+        assert not hasattr(tasks, "ValueDistribution") and not hasattr(tasks, "ComplexityDistribution")
+
     def test_result_surface(self):
         from flash_ansr.inference import FitResult, Candidate, CandidateLedger
 

@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from flash_ansr.model.pre_encoder import IEEE75432PreEncoder, float32_to_ieee754_bits
-from flash_ansr.utils.ieee754 import IEEE754_N_BYTES
 
 
 def test_bit_decomposition_refuses_a_non_float32_tensor():
@@ -40,13 +39,6 @@ def test_the_scrambling_shape_coincidence_is_real():
 def test_pre_encoder_reports_its_own_width():
     enc = IEEE75432PreEncoder(input_size=18)
     assert enc.encoding_size == 32 and enc.output_size == 18 * 32
-
-
-def test_tasks_uses_the_shared_span_constant():
-    """tasks.py carried its own NIBBLES_PER_SPAN = 8 ten lines after importing the real one."""
-    import flash_ansr.tasks as tasks
-    assert not hasattr(tasks, "NIBBLES_PER_SPAN")
-    assert tasks.IEEE754_N_BYTES == IEEE754_N_BYTES
 
 
 def test_is_constant_token_uses_a_set_not_a_scan():
