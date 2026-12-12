@@ -244,11 +244,11 @@ _FIXTURE = os.path.join(os.path.dirname(__file__), "data", "emitted_skeletons_t7
 
 @pytest.fixture(scope="module")
 def engine() -> SimpliPyEngine:
-    return SimpliPyEngine.load("acj-4-llm_0.15", install=True)
+    return SimpliPyEngine.load("acj-4-llm_0.16", install=True)
 
 
 def _mu(engine: SimpliPyEngine, tokens: list[str]) -> float:
-    return float(engine.complexity(tokens, certified=True, mode=Mode.f64))
+    return float(engine.complexity(tokens, certified=True, mode=Mode.strict))
 
 
 class TestModeOneVersusModeTwo:

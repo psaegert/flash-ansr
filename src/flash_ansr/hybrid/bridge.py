@@ -13,6 +13,7 @@ import simplipy.operators  # noqa: F401 - operator realizations reference it by 
 from simplipy.utils import codify, safe_f
 
 from flash_ansr.hybrid.pysr_model import UNARY_OPERATORS
+from flash_ansr.utils.skeleton import numeral_value
 
 __all__ = ["PYSR_UNARY", "PYSR_BINARY", "PYSR_OPERATORS", "SPECIAL_LITERALS", "julia_literal", "literal_value",
            "prefix_to_julia", "evaluate_prefix", "data_fingerprint"]
@@ -26,31 +27,25 @@ SPECIAL_LITERALS = {"np.pi": math.pi, "np.e": math.e, "pi": math.pi, "e": math.e
 
 
 def literal_value(token: str) -> float | None:
-    """The float a prefix leaf spells (``np.pi`` and friends included); None for a non-literal."""
+    """The float a prefix leaf spells (``np.pi`` and friends included, one-token fractions such as
+    ``4/9`` and ``1/1.01`` at their nearest float); None for a non-literal."""
     if token in SPECIAL_LITERALS:
         return float(SPECIAL_LITERALS[token])
-    try:
-        return float(token)
-    except ValueError:
-        return None
+    return numeral_value(token)
 
 
 def julia_literal(token: str) -> str | None:
-    """A prefix leaf as a Julia literal: floats as ``repr``, rationals ``p/q`` evaluated, negatives in
-    parentheses; None for a non-literal or a non-finite value."""
+    """A prefix leaf as a Julia literal: floats as ``repr``, one-token fractions ``p/q`` as their nearest
+    float (rounded once, :func:`~flash_ansr.utils.skeleton.numeral_value`), negatives in parentheses;
+    None for a non-literal or a non-finite value."""
     if token in SPECIAL_LITERALS:
         return repr(float(SPECIAL_LITERALS[token]))
     try:
-        value = float(token)
-    except ValueError:
-        if "/" in token:
-            num, _, den = token.partition("/")
-            try:
-                value = float(num) / float(den)
-            except (ValueError, ZeroDivisionError):
-                return None
-        else:
-            return None
+        value = numeral_value(token)
+    except ZeroDivisionError:
+        return None
+    if value is None:
+        return None
     if not math.isfinite(value):
         return None
     text = repr(value)
