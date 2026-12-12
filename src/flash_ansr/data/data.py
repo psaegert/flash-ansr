@@ -107,7 +107,7 @@ REMOVED_COMPLEXITY_KEYS: dict[str, str] = {
 
 
 def _validate_complexity_forms(raw: Any) -> dict[str, float]:
-    """``complexity_block.forms``: the mixture over the three STATED forms (owner 2026-12-05) -- ``exact`` (one value),
+    """``complexity_block.forms``: the mixture over the three STATED forms -- ``exact`` (one value),
     ``spread`` (a mean and a spread) and ``bounds`` (a lower and an upper bound). Non-negative weights over a subset of
     the three, normalized here; at least one positive."""
     if not isinstance(raw, dict) or not raw or not set(raw) <= set(COMPLEXITY_FORMS):
@@ -121,7 +121,7 @@ def _validate_complexity_forms(raw: Any) -> dict[str, float]:
 
 def _validate_complexity_spread(raw: Any) -> dict[str, float]:
     """``complexity_block.spread``: the log-normal prior of the stated spread sigma, in simplipy complexity units --
-    exactly ``median`` and ``log_sd``, both positive (no bounds on sigma itself; owner 2026-11-13)."""
+    exactly ``median`` and ``log_sd``, both positive (no bounds on sigma itself)."""
     if not isinstance(raw, dict) or set(raw) != {"median", "log_sd"}:
         raise ValueError(f"complexity_block.spread must carry exactly ['log_sd', 'median'], got {raw!r}")
     out = {key: float(raw[key]) for key in ("median", "log_sd")}
@@ -189,10 +189,10 @@ class FlashANSRDataset:
         # condition (CFG). 0.0 = every example conditioned (original behavior). Set only on the TRAIN
         # dataset; keep 0.0 on val so validation CE stays a pure conditioned metric.
         #
-        # `condition_dropout` is the v24 canonical name for the same probability (owner ruling:
-        # "10% condition dropout ... the model has to learn to predict unconditionally"). In this
+        # `condition_dropout` is the v24 canonical name for the same probability (10% condition
+        # dropout: the model has to learn to predict unconditionally). In this
         # cross-attention architecture a dropped instance routes to the model's learned null_memory
-        # (see streaming.draw_condition_mask); under the planned v24 self-attn-only decoder it
+        # (see streaming.draw_condition_mask); under a self-attn-only decoder it
         # becomes span omission -- the data tokens omitted from the sequence -- the cleaner
         # formulation. Both spellings accepted; giving both with different values is an error.
         if condition_dropout is not None:
@@ -242,9 +242,9 @@ class FlashANSRDataset:
                 )
         # The task block: the optional stated <complexity>, compact on the numeric channel, requiring the expression
         # wrappers and its block tokens up front.
-        # An optional `spread` (owner rulings 2026-11-13) turns the stated complexity into a mean and a spread:
+        # An optional `spread` turns the stated complexity into a mean and a spread:
         # the block carries (mu + sigma * eps, sigma), sigma log-normal in complexity units, eps standard normal.
-        # Optional `forms` and `bounds` (owner 2026-12-05, T8.3 rehearsal): a stated complexity comes in one of three
+        # Optional `forms` and `bounds`: a stated complexity comes in one of three
         # forms -- exact, (mean, spread), or a [lower, upper] range drawn uniformly around the true value, its half-width
         # log-normal like the spread -- mixed by `forms`. Without `forms`, a config with `spread` states the spread form
         # and one without states the exact form, as before.
@@ -277,13 +277,13 @@ class FlashANSRDataset:
                 raise ValueError(f"complexity_block.forms 'bounds' requires the {COMPLEXITY_RANGE_TOKEN} token "
                                  f"in the tokenizer")
             self.complexity_block["forms"] = forms
-        # Units augmentation (owner rulings 2026-10-08/09; flash_ansr.data.units): a change of units along
+        # Units augmentation (flash_ansr.data.units): a change of units along
         # the law's own dimensional symmetry. The dimension inference reads the TAGGED canonical target.
         self.units_block = validate_units_block(units_block)
-        # Distractors (owner rulings 2026-11-13; flash_ansr.data.distractors): some unused input columns keep their
+        # Distractors (flash_ansr.data.distractors): some unused input columns keep their
         # drawn values. They only exist where unused columns are zeroed at all.
         self.distractor_block = validate_distractor_block(distractor_block)
-        # Error bars (owner 2026-12-05): emit each point's lower/upper bars ("err_tensors"), for a model built with
+        # Error bars: emit each point's lower/upper bars ("err_tensors"), for a model built with
         # encoder_error_bars. The bars come from the source's structure x shape noise model (symbolic-data).
         self.error_bars = bool(error_bars)
         if self.distractor_block is not None and padding != "zero":
@@ -412,7 +412,7 @@ class FlashANSRDataset:
 
         # The catalog's `simplify` is symbolic-data's parameter, which flash-ansr only passes
         # through -- and symbolic-data still offers its own `simplify='sympy'` skeleton path.
-        # flash-ansr removed SymPy simplification (owner ruling, 2026-08-18: it is an ablation of
+        # flash-ansr removed SymPy simplification (2026-08-18: it is an ablation of
         # the product simplifier, and ablations do not live in production code), so the removal on
         # this side is a REFUSAL at the boundary: flash-ansr will not build a data source that
         # routes into it. Checked on the constructed catalog rather than the raw config so every

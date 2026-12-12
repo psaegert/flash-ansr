@@ -169,7 +169,7 @@ def simplify_and_mask(engine: "SimpliPyEngine", expression: list[str]) -> list[s
 def simplify_realized(engine: "SimpliPyEngine", expression: list[str]) -> list[str]:
     """Simplify ``expression`` and keep its literals: the canonical form of what was PROPOSED.
 
-    The dedup half of post-processing (owner ruling 2026-09-12). :func:`simplify_and_mask` exists
+    The dedup half of post-processing. :func:`simplify_and_mask` exists
     because the old pipeline used one representation for two jobs -- a lossy dedup key and the
     candidate itself -- and a token round-trip through a vocabulary with no numeral tokens forced the
     key's masking onto the candidate. With the two separated, the key is simply the canonical form of
@@ -262,7 +262,7 @@ def _mask_numeric_keep_specials(value: str, role: "masking.Role") -> str | None:
 
 def mask_promptable(engine: "SimpliPyEngine", expression: "list[str]",
                     mode: str) -> "list[str]":
-    """The promptable-mask target (owner ruling 2026-08-24): simplipy's policy
+    """The promptable-mask target: simplipy's policy
     semantics under the v24 dialect's specials doctrine.
 
     ``mode`` is ``'all'`` (every numeric literal masked, simplipy ``mask_all``) or
@@ -271,7 +271,7 @@ def mask_promptable(engine: "SimpliPyEngine", expression: "list[str]",
     symbolic in the tagged canonical dialect (contract A3), exactly as the unmasked
     target path treats them. Runs with ``collect=True``: the degree-of-freedom
     collection is a ``simplify`` call and may restructure (``2*x0/3`` collects to
-    ``<constant>*x0``) -- ruled fine, it is the canonical skeleton.
+    ``<constant>*x0``) -- which is intended, it is the canonical skeleton.
     """
     if mode not in ("all", "fittable"):
         raise ValueError(f"mask mode must be 'all' or 'fittable', got {mode!r}")

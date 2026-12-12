@@ -99,7 +99,7 @@ FRESH_RUN_SETTINGS: dict[str, Any] = {
     "encoder_mask_query_norms": True,
     # The numeric embedding is zero where input_num is NaN (no payload), not the embedding of NaN's bits.
     "sanitize_input_num": True,
-    # The head runs in float32 under mixed precision (owner ruling 2026-09-08).
+    # The head runs in float32 under mixed precision.
     "head_fp32": True,
     # Binary64 support rows: 32 bits overflow or flush a fraction of the training support to zero.
     "pre_encoder_bits": 64,
@@ -216,14 +216,14 @@ class FlashANSRModel(nn.Module):
         # position and must keep receiving it.
         self.sanitize_input_num = sanitize_input_num
 
-        # 64 joins 16 and 32 (v25). The DEFAULT stays 32: `runs/v24.0-T16/checkpoint_*/model.yaml`
-        # omits the key entirely and relies on it, so flipping the default would silently rebuild
+        # 64 joins 16 and 32 (v25). The DEFAULT stays 32: a v24 checkpoint's `model.yaml` omits the
+        # key entirely and relies on it, so flipping the default would silently rebuild
         # those checkpoints at the wrong width. Every new config pins the value explicitly.
         if pre_encoder_bits not in (16, 32, 64):
             raise ValueError(f"pre_encoder_bits must be 16, 32 or 64, got {pre_encoder_bits}")
         self.pre_encoder_bits = pre_encoder_bits
 
-        # Error bars (owner 2026-12-05; flash_ansr.data.error_bars): each point carries [x, y, lower bars, upper bars],
+        # Error bars (flash_ansr.data.error_bars): each point carries [x, y, lower bars, upper bars],
         # three columns per coordinate, NaN where no bar is given. Off by default: older checkpoints load unchanged.
         self.encoder_error_bars = bool(encoder_error_bars)
         self.encoder_data_columns = encoder_max_n_variables * (3 if self.encoder_error_bars else 1)
@@ -1545,7 +1545,7 @@ class FlashANSRModel(nn.Module):
 
             # Validity, simplification and dedup judge the REALIZED expression (numbers as the
             # numerals they spell); the sequence handed on is always the one the model emitted.
-            # THE KEY MAY BE LOSSY, THE PAYLOAD MAY NOT (owner ruling 2026-09-12): the canonical
+            # THE KEY MAY BE LOSSY, THE PAYLOAD MAY NOT: the canonical
             # form below is a DEDUP KEY and nothing else, so a spelled exponent beside a bare
             # `<constant>` reaches the refiner as spelled.
             raw_expression = list(encoded_expression)

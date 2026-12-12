@@ -1,13 +1,12 @@
 """Units augmentation of training instances: a change of units along the law's own dimensional symmetry.
 
-Owner rulings 2026-10-08/09 (units augmentation, "route B"): the model must work at every scale without an
-inference-time rescaling, so the TRAINING DATA carry changes of units. A physical law does not depend on the units
-its quantities are measured in; changing units multiplies each input column and the output by a constant, and a
-dimensionally consistent law keeps its form with its constants absorbing the factors (``sin(omega * t)``,
-``exp(-E / (k * T))``). The generator's laws are mostly NOT dimensionally homogeneous (bare variables inside
-``sin``, sums mixing degrees), so an arbitrary change of units is not a symmetry of the law and re-writing the
-target for it adds constants everywhere. This module therefore only applies changes of units the law itself
-admits:
+The model must work at every scale without an inference-time rescaling, so the TRAINING DATA carry changes of
+units. A physical law does not depend on the units its quantities are measured in; changing units multiplies each
+input column and the output by a constant, and a dimensionally consistent law keeps its form with its constants
+absorbing the factors (``sin(omega * t)``, ``exp(-E / (k * T))``). The generator's laws are mostly NOT dimensionally
+homogeneous (bare variables inside ``sin``, sums mixing degrees), so an arbitrary change of units is not a symmetry
+of the law and re-writing the target for it adds constants everywhere. This module therefore only applies changes of
+units the law itself admits:
 
 * **Dimensions are inferred, never sampled.** Every used variable carries a log2 scale ``z_v``, the output
   ``z_y``, every fittable literal a free log2 shift ``w``. Summands share a dimension, arguments of transcendental

@@ -51,15 +51,15 @@ TASK_SEGMENT_COMPLEXITY = 1
 
 
 def draw_condition_mask(rng: np.random.Generator, condition_dropout: float) -> bool:
-    """One per-instance condition-dropout draw (owner ruling: 10% condition dropout).
+    """One per-instance condition-dropout draw (e.g. 10% condition dropout).
 
     Returns ``True`` (conditioned: keep the (X, y) data) with probability
     ``1 - condition_dropout`` and ``False`` (dropped: the model must predict
     unconditionally) with probability ``condition_dropout``. In the current
     cross-attention architecture a ``False`` routes the example to the learned
-    ``null_memory`` (see FlashANSRModel.forward's condition_mask); under the planned
-    v24 self-attn-only decoder this becomes SPAN OMISSION -- the data tokens are
-    literally omitted from the sequence -- the cleaner formulation of the same ruling.
+    ``null_memory`` (see FlashANSRModel.forward's condition_mask); under a
+    self-attn-only decoder this becomes SPAN OMISSION -- the data tokens are
+    literally omitted from the sequence -- the cleaner formulation of the same dropout.
 
     Extracted as a seam so the draw is unit-testable with a seeded ``rng`` (rate and
     determinism); the streaming worker drives it with its own per-worker rng.
@@ -121,7 +121,7 @@ class SharedMemoryWorkerPool:
         self.complexity_block = complexity_block
         self.units_block = units_block
         self.distractor_block = distractor_block
-        # Error bars (owner 2026-12-05): per point, the lower and upper bar of every input column and of y, NaN where a
+        # Error bars: per point, the lower and upper bar of every input column and of y, NaN where a
         # coordinate carries none (flash_ansr.data.error_bars). Emitted only when on: the buffer doubles the data's.
         self.error_bars = bool(error_bars)
         # Absent inputs and the missing-value prior (flash_ansr.data.missing_values): applied to the encoder's copy
@@ -411,20 +411,19 @@ def _producer_worker(
     # kind; an overlong one is an error, not a filter).
     # Targets are the engine's TAGGED CANONICAL output (contract A3), produced by simplify IN the tagged dialect per
     # problem (literals fold canonically, so it cannot be cached per skeleton).
-    # The tagged canonicalization runs in the catalog's CONFIGURED target canon
-    # (owner ruling 2026-08-31): a corpus whose prefix targets are permissive-canonical
-    # is permissive-canonical in the tagged dialect too. Catalogs without the knob
+    # The tagged canonicalization runs in the catalog's CONFIGURED target canon: a corpus whose prefix targets are
+    # permissive-canonical is permissive-canonical in the tagged dialect too. Catalogs without the knob
     # (curated pools) resolve to None = the engine's default mode, the historical call.
     tagged_canon_mode = _tagged_canonical_mode(catalog)
     # The task block: the stated <complexity> (validated at dataset init: wrapper and block tokens present).
     # It is given, not predicted: every position of it is loss-masked (task_mask True).
     complexity_cfg = worker_config.complexity_block
-    # Units augmentation (owner rulings 2026-10-08/09): a change of units along the law's own dimensional
+    # Units augmentation (flash_ansr.data.units): a change of units along the law's own dimensional
     # symmetry, applied to the data and the target's literal VALUES after the u-space draw (noise and
     # outliers included) and before unused columns are zeroed; the target's tokens never change. A re-valued
     # target is re-checked against the catalog's holdout pools (see flash_ansr.data.units).
     units_cfg = worker_config.units_block
-    # Distractors (owner rulings 2026-11-13; flash_ansr.data.distractors): some unused columns keep their drawn
+    # Distractors (flash_ansr.data.distractors): some unused columns keep their drawn
     # values instead of being zeroed; on a unit-changed instance each borrows a used variable's power of two.
     distractor_cfg = worker_config.distractor_block if worker_config.padding == "zero" else None
     # Absent inputs and missing values (flash_ansr.data.missing_values): only the encoder's copy changes.
@@ -710,7 +709,7 @@ def _producer_worker(
                             block_masked = [True, True, True]
                             variant = "float"
                         elif form == "spread":
-                            # A mean and a spread (owner rulings 2026-11-13): the caller states roughly
+                            # A mean and a spread: the caller states roughly
                             # where the complexity lies, sigma log-normal in complexity units, the stated
                             # mean mu + sigma * eps. sigma -> 0 is the exact statement.
                             spread_cfg = complexity_cfg["spread"]
@@ -723,7 +722,7 @@ def _producer_worker(
                             block_masked = [True, True, True, True]
                             variant = "spread"
                         else:
-                            # A range (owner 2026-12-05): the true complexity lies uniformly inside
+                            # A range: the true complexity lies uniformly inside
                             # [lower, upper]; the half-width is log-normal like the spread. The lower bound is
                             # clipped at 0 (no complexity is negative), so "at most upper" is a range too.
                             bounds_cfg = complexity_cfg["bounds"]

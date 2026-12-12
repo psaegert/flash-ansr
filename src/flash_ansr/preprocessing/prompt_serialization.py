@@ -15,7 +15,7 @@ from flash_ansr.preprocessing.schemas import PromptPrefix
 
 
 def complexity_form(complexity: Any) -> tuple[str, tuple[float, ...]]:
-    """Classify a requested complexity (owner 2026-12-05): a real is ``exact``; a ``(mu, sigma)`` pair or a mapping
+    """Classify a requested complexity: a real is ``exact``; a ``(mu, sigma)`` pair or a mapping
     ``{"mean": mu, "std": sigma}`` is ``spread``; a mapping ``{"low": a, "high": b}`` with ``a <= b`` is ``bounds``.
     All values in simplipy complexity units. Raises ``TypeError`` for anything else."""
     if isinstance(complexity, Mapping):

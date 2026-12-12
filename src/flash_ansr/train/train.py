@@ -99,7 +99,7 @@ _enable_tf32_precision()
 # value a run started from now on must carry (Trainer._check_fresh_run_settings; override per key under
 # legacy_train_settings, with the reason).
 FRESH_RUN_TRAIN_SETTINGS: dict[str, Any] = {
-    # Exact target gradients at any margin (margin_cross_entropy; owner request 2026-11-03 for T8.3).
+    # Exact target gradients at any margin (margin_cross_entropy; since T8.3).
     "cross_entropy": "margin",
     # AdaMuon groups by the role rule (optimizers.ROLE_RULE): the dense input projections are AdaMuon matrices, not
     # AdamW "embeddings". Set as optimizer.kwargs.input_projections; None (not checked) for other optimizers.
@@ -162,7 +162,7 @@ def _ce_split_metrics(batch: "dict[str, Any]", logits: torch.Tensor,
     if segments is None:
         # A base-shaped run (no task blocks): every position is expression. Splits are
         # still emitted so the ANCHOR key below exists in every arm -- it is the common
-        # ground the ablation comparisons read (owner request 2026-08-24).
+        # ground the ablation comparisons read.
         seg = torch.zeros_like(labels)
     else:
         seg = segments[..., 1:]
@@ -405,7 +405,7 @@ class Trainer:
         self._module_grad_norm_layout: "tuple[list[tuple[torch.nn.Parameter, int]], list[str]] | None" = None
 
         # Outlier-head auxiliary loss (noise mixture). weight 0.0 <=> off. pos_weight
-        # rebalances the BCE positive class; the ruling starts at 1.0 (calibrated suspicion
+        # rebalances the BCE positive class; the default is 1.0 (calibrated suspicion
         # scores) -- raise only if the head under-fires.
         self.outlier_loss_weight = float(self.config.get('outlier_loss_weight', 0.0))
         self.outlier_pos_weight = float(self.config.get('outlier_pos_weight', 1.0))
@@ -415,7 +415,7 @@ class Trainer:
         self.outlier_metrics_interval = int(self.config.get('outlier_metrics_interval', 50))
         # z-loss (log^2 Z) weight, 0.0 <=> off (the term is only ever added when positive). The
         # restoring force on the loss-flat shared logit offset (see _z_loss); the T8 recipe runs
-        # PaLM's 1e-4 (owner ruling 2026-09-07).
+        # PaLM's 1e-4.
         self.z_loss_weight = float(self.config.get('z_loss_weight', 0.0))
         # The cross-entropy's form: "softmax" (PyTorch's fused log-softmax, the legacy default every run before
         # T8.3 trained with) or "margin" (margin_cross_entropy, exact target gradients at any margin). A fresh

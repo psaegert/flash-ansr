@@ -61,8 +61,8 @@ class ConstantLadderConfig:
     # in score order, the running best tightens as variants land). Measured on the stored 3M pools:
     # 23% of the candidates are tried, the returned answer differs on 1.6% of problems (a warm
     # re-fit that improved its parent by more than ``max_decades``), vNRR moves by 0.04 pp. It
-    # prunes the fit-quality / MDL Pareto front below rank 0, which the owner wants intact and evenly
-    # populated (2026-09-09), so the default re-spells EVERY candidate; True is for time-budgeted
+    # prunes the fit-quality / MDL Pareto front below rank 0, which is meant to stay intact and evenly
+    # populated, so the default re-spells EVERY candidate; True is for time-budgeted
     # runs where only the returned answer matters.
     pool_bound: bool = False
     confirm_decades: float = 0.1         # a verified score within this of its prediction ends the search

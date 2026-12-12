@@ -89,7 +89,7 @@ class Result(TypedDict):
     pruned_variant: bool
     #: simplipy mu of the REALIZED expression in milli-bits, or None when the candidate could not be
     #: priced. Distinct from `Candidate.mu`, which is the masked-SKELETON unit `fit(complexity=)`
-    #: consumes -- see RANKING_SPEC.md section 3.
+    #: consumes -- both are described under "The result" in docs/getting_started.md.
     mdl: float | None
     #: The model's own decoded constants, before refinement. Carried since the v24 constants lane but
     #: never declared here.
@@ -226,8 +226,8 @@ def _score_or_inf(result: Mapping[str, Any]) -> float:
 
 def price_realized(simplipy_engine: Any, refiner: Refiner, expression_tokens: Sequence[str]) -> float | None:
     """The MDL price (milli-bits) of the REALIZED expression: the fitted constants substituted into
-    the skeleton, priced certified / f64 / canon default -- the ranking currency (see
-    RANKING_SPEC.md section 2: mode= and canon= written out, never inherited). ``None`` for an
+    the skeleton, priced certified / f64 / canon default -- the ranking currency
+    (mode= and canon= written out, never inherited). ``None`` for an
     unpriceable candidate: it keeps its fvu and its place in the scalar ranking, the scorer decides
     what a missing price means. A partially substituted expression (a leftover ``<constant>``,
     which `transform` leaves in place when there are fewer fitted values than sites) is refused
@@ -764,7 +764,7 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
             raise ConvergenceError("The optimization did not converge")
         return None, warning
 
-    # The fitted candidate in canonical form (owner 2026-09-11): the constants the refiner chose can make
+    # The fitted candidate in canonical form: the constants the refiner chose can make
     # a spelling collapsible that the skeleton was not, and the certified price already prices that
     # collapsed form -- so it is the collapsed form that gets emitted (and that the ladder starts from).
     # A collapse that merges constants is fitted again as itself (canonicalize_fitted with `y`): the carried
@@ -790,8 +790,8 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
         constant_count = sum(1 for tok in expression_tokens if FlashANSR._is_constant_token(tok))
         payload['constant_count'] = constant_count
 
-    # `mdl` is priced on the REALIZED expression -- the fitted constants substituted in -- per the
-    # owner's ruling of 2026-09-04 (RANKING_SPEC.md section 2). The emitted spelling carries only
+    # `mdl` is priced on the REALIZED expression -- the fitted constants substituted in
+    # (README, "Candidate ranking"). The emitted spelling carries only
     # <constant> placeholders at a flat 67,000 mB each, which makes mu a re-parameterisation of
     # (n_nodes, n_constants) to 99% of within-problem pairs; the realized spelling additionally
     # prices constant PRECISION, which no count can express and which a future coarse-graining of
@@ -980,7 +980,7 @@ class FlashANSR(BaseEstimator):
     numpy_errors : {'ignore', 'warn', 'raise', 'call', 'print', 'log'} or None, optional
         Desired NumPy error handling strategy applied during constant refinement.
     ranking_mode : {'mdl', 'weighted', 'pareto'}, optional
-        How refined candidates are ordered (RANKING_SPEC.md). ``'mdl'`` (default): the two-part
+        How refined candidates are ordered (README, "Candidate ranking"). ``'mdl'`` (default): the two-part
         code ``(n/2) * log2(fvu) + bits`` -- the data coded under the candidate's residual variance
         plus the description length, in bits, of the REALIZED expression, ``n`` the finite support
         points of the fit; an explicit ``mdl_strength`` replaces its n-scaled weight by a fixed one.
@@ -1323,7 +1323,7 @@ class FlashANSR(BaseEstimator):
             ranking: RankingConfig | Mapping[str, Any] | str | None = None,
             compute: ComputeConfig | Mapping[str, Any] | None = None,
             model_directory: str | None = None):
-        """The estimator's POLICY, in four config objects (owner design 2026-09-14): the sampler
+        """The estimator's POLICY, in four config objects: the sampler
         (``generation_config``), the refiner (``refine``), the candidate ranking (``ranking``) and
         where it runs (``compute``). A call to :meth:`fit` describes the problem and the question;
         nothing here changes per problem except the search budget, which ``fit(draws=)`` overrides.
@@ -1367,8 +1367,8 @@ class FlashANSR(BaseEstimator):
         # decoding option this vocabulary cannot serve is refused HERE, not after an encoder pass.
         self._validate_checkpoint()
 
-        # Set True by ``OverlappedEvaluationEngine`` for the duration of an overlapped run (inference-
-        # speed Step 4). While True a GPU-owner thread runs generation concurrently with refinement, so
+        # Set True by ``OverlappedEvaluationEngine`` for the duration of an overlapped run. While True the
+        # thread that holds the GPU runs generation concurrently with refinement, so
         # ``_fit_refine`` MUST keep all per-candidate work in forked pool workers (whose global-RNG
         # reseed is process-isolated) and MUST NOT fork a fresh pool on the calling thread (that would
         # be a fork-after-CUDA-while-another-thread-is-live hazard). See ``_run_refinement_jobs``.
@@ -2693,7 +2693,7 @@ class FlashANSR(BaseEstimator):
 
         beams = [self.flash_ansr_model.tokenizer.extract_expression_from_beam(raw_beam)[0] for raw_beam in gs.raw_beams]
 
-        # The candidate as the model STATED it (owner ruling 2026-09-12): an integer or fraction token
+        # The candidate as the model STATED it: an integer or fraction token
         # becomes the LITERAL it spells, a bare '<constant>' stays a placeholder. So the expression itself
         # says which sites are the model's prediction and which are the refiner's, and there is no
         # side-channel of values to keep aligned -- `refinement_slots` under refine_scope='fittable'
@@ -2791,7 +2791,7 @@ class FlashANSR(BaseEstimator):
                 # ``use_parallel`` is False because ``max_workers = min(workers, len(jobs)) == 1``) onto
                 # the persistent pool: the per-candidate global-RNG reseed in ``_refine_candidate_worker``
                 # then happens only in forked worker processes (isolated copies), never on the consumer
-                # thread where it would race the GPU-owner thread's ``torch.multinomial`` draws.
+                # thread where it would race the ``torch.multinomial`` draws of the thread that holds the GPU.
                 if self._refine_pool is not None and (use_parallel or self._overlap_mode):
                     # Persistent pre-CUDA pool: the engine is already in the worker globals (pool
                     # initializer); per-problem X/y travel in each job payload (no _RefinementContext
@@ -2811,7 +2811,7 @@ class FlashANSR(BaseEstimator):
                         )
                     except BrokenProcessPool:
                         if self._overlap_mode:
-                            # A GPU-owner thread is live; we must NOT fork a fresh pool here. Surface the
+                            # The thread that holds the GPU is live; we must NOT fork a fresh pool here. Surface the
                             # break so OverlappedEvaluationEngine quiesces the producer and degrades.
                             raise
                         warnings.warn("Persistent refine pool broke (worker death); disabling it and "

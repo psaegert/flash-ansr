@@ -10,7 +10,7 @@ def validate_simplify(value: Any) -> bool:
     ``simplify`` is a two-state switch: ``True`` canonicalizes with SimpliPy (the product
     simplifier), ``False`` leaves the decoded expression alone. It used to accept the string
     ``'sympy'`` as a third state; that path was an ablation of the product simplifier and was
-    removed (owner ruling, 2026-08-18) under the rule that ablations do not live in production
+    removed (2026-08-18) under the rule that ablations do not live in production
     code.
 
     A removed selector is REFUSED, never quietly mapped onto another one: silently answering

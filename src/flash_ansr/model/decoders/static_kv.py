@@ -9,12 +9,11 @@ This module replaces that with a FULL-WIDTH, POSITION-INDEXED cache: per-layer s
 in a preallocated `(batch, n_heads, max_len, head_dim)` buffer, the new token's K/V are written
 IN-PLACE at slot `position`, and attention reads the full buffer under an explicit causal mask (slots
 > position masked). Cross-attention K/V (from the static encoder memory) are computed once and reused.
-Shapes are then identical every step -> one CUDA graph captures the per-step forward (Stage 2).
+Shapes are then identical every step -> one CUDA graph captures the per-step forward.
 
 Scope: the deployed decoder configuration only -- pre-norm, RoPE on self-attention. The
-static decode is gated by the model-config capability check (see the build
-plan `experimental/eval/quantization/DECODE_STATIC_GRAPH_PLAN.md`). Quality bar = logits-allclose to
-the dynamic cat-grow path at atol 1e-5 (Stage-1 gate).
+static decode is gated by the model-config capability check. Quality bar = logits-allclose to
+the dynamic cat-grow path at atol 1e-5.
 """
 from __future__ import annotations
 

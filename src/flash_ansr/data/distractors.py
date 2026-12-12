@@ -1,4 +1,4 @@
-"""Real-valued unused input columns -- distractors -- in the training stream (owner rulings 2026-11-13).
+"""Real-valued unused input columns -- distractors -- in the training stream.
 
 The catalog draws every one of the pool's input columns from the same support prior, and the stream zeroes the
 columns the expression does not use (``padding: 'zero'``). The model therefore never trains on an irrelevant column
@@ -6,8 +6,8 @@ that carries values, while real data has them (srsd-dummy's dummies, Korns' unus
 features). The distractor block keeps some of those columns as drawn:
 
 * how many: none with probability ``1 - p_instance``; otherwise one, and each further one with probability
-  ``p_continue`` -- a geometric chain whose only limit is the number of zeroed columns (owner: "more distractors
-  get more unlikely but there is no cap"; ruled 20 % of instances, then a fair coin);
+  ``p_continue`` -- a geometric chain whose only limit is the number of zeroed columns (more distractors get more
+  unlikely, but there is no cap; the T8.3 config uses 20 % of instances, then a fair coin);
 * which: uniformly among the zeroed columns (the expression's own variables are already scattered over the pool);
 * values: the column's own draw from the support prior, so before any change of units a distractor looks exactly
   like a used column;

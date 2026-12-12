@@ -61,7 +61,7 @@ from flash_ansr.utils.generation import REMOVED_SAMPLING_KEYS
 __all__ = ["HybridConfig", "HybridRegressor"]
 
 
-#: The r* = 0.5 pairing (owner ruling 2026-09-23): each Flash-ANSR draw count with the PySR iteration count whose
+#: The r* = 0.5 pairing: each Flash-ANSR draw count with the PySR iteration count whose
 #: times on the reference machine are nearest in log space, so both stages take half of the hybrid's time. Measured
 #: for Flash-ANSR T8-20M; re-checked 2026-09-26 against the measured times, every pair is the nearest (512 draws sits
 #: between 16 and 32 iterations, equally near both).
