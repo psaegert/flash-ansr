@@ -21,7 +21,7 @@ N_VARIABLES = 3
 
 @pytest.fixture(scope="module")
 def engine() -> SimpliPyEngine:
-    return SimpliPyEngine.load("acj-4-llm_0.15", install=True)
+    return SimpliPyEngine.load("acj-4-llm_0.16", install=True)
 
 
 class TestConfig:
@@ -51,15 +51,15 @@ class TestMenu:
     def test_menu_offers_the_simple_spellings(self):
         cfg = ConstantLadderConfig()
         labels = {s.label for s in spelling_menu(0.5000000001, cfg)}
-        assert "/ 1 2" in labels
+        assert "1/2" in labels
         labels = {s.label for s in spelling_menu(1 / 137 + 3e-12, cfg)}
-        assert "/ 1 137" in labels
+        assert "1/137" in labels
         labels = {s.label for s in spelling_menu(2.00000004, cfg)}
         assert "2" in labels
         labels = {s.label for s in spelling_menu(math.pi / 2 + 1e-9, cfg)}
         assert "/ np.pi 2" in labels
         labels = {s.label for s in spelling_menu(1 / (2 * math.pi), cfg)}
-        assert "/ 1 * 2 np.pi" in labels
+        assert "/ 1/2 np.pi" in labels
         labels = {s.label for s in spelling_menu(-3.7e-9, cfg)}
         assert "0" in labels
 
@@ -84,17 +84,17 @@ class TestMenu:
         assert fraction_surprise(0.5, Fraction(1, 2)) == math.inf
         off = ConstantLadderConfig(fraction_surprise=None)
         rule = ConstantLadderConfig(fraction_surprise="denominator")
-        assert "/ 769 404" in {s.label for s in spelling_menu(arbitrary, off, tolerance=1e-3)}
-        assert "/ 769 404" not in {s.label for s in spelling_menu(arbitrary, rule, tolerance=1e-3)}
+        assert "769/404" in {s.label for s in spelling_menu(arbitrary, off, tolerance=1e-3)}
+        assert "769/404" not in {s.label for s in spelling_menu(arbitrary, rule, tolerance=1e-3)}
         kept = {s.label for s in spelling_menu(1 / 137 + 3e-12, rule)}
-        assert "/ 1 137" in kept
-        assert "/ 1 2" in {s.label for s in spelling_menu(0.5000000001, rule)}
-        assert "/ 3 2" in {s.label for s in spelling_menu(1.5 + 2e-9, rule)}
+        assert "1/137" in kept
+        assert "1/2" in {s.label for s in spelling_menu(0.5000000001, rule)}
+        assert "3/2" in {s.label for s in spelling_menu(1.5 + 2e-9, rule)}
         assert "2" in {s.label for s in spelling_menu(2.0004, rule, tolerance=1e-3)}   # integers are never filtered
         # the special families go through the same test on x / s
         assert "/ np.pi 2" in {s.label for s in spelling_menu(math.pi / 2 + 1e-9, rule)}
         fixed = ConstantLadderConfig(fraction_surprise=32)
-        assert "/ 769 404" not in {s.label for s in spelling_menu(arbitrary, fixed, tolerance=1e-3)}
+        assert "769/404" not in {s.label for s in spelling_menu(arbitrary, fixed, tolerance=1e-3)}
         assert ConstantLadderConfig.from_mapping({"fraction_surprise": "denominator"}).fraction_surprise == "denominator"
         assert ConstantLadderConfig.from_mapping({"fraction_surprise": 32}).to_dict()["fraction_surprise"] == 32
         with pytest.raises(ValueError):

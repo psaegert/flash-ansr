@@ -36,7 +36,7 @@ simplipy_engine: 'acj-5-4-llm_0.15'  # SimpliPy 0.15 (confirm the engine name at
 # the holdout family key (HOLDOUT_SIMPLIFY_MODE). The real tier is never touched on this
 # arm's data path, and would lazily load on first use if it ever were -- the profile moves
 # worker memory (~100 MB each) and startup, never an output.
-simplipy_engine_modes: ['f64', 'permissive']
+simplipy_engine_modes: ['strict', 'permissive']
 # The holdout family key (symbolic-data catalog key `holdout_family`, read in LampleChartonCatalog.from_config): precise
 # (owner 2026-11-28: "I'd like to use precise matching from now on"), named explicitly so the config states its key. A
 # symbolic-data without the key ignores it and holds out by the legacy key: T8.3 needs a symbolic-data that has it.

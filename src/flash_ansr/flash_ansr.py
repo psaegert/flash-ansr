@@ -63,7 +63,7 @@ from flash_ansr.scoring import (
 from flash_ansr.model.flash_ansr_model import _VRAM_GUARD_FRACTION
 from flash_ansr.utils.generation import GenerationConfig, SoftmaxSamplingConfig, suggest_batch_size, suggest_batch_size_dims, _FULL_CAP_MIN_VRAM_GB, _spill_over_budget
 from flash_ansr.utils.paths import substitute_root_path
-from flash_ansr.utils.skeleton import NonFiniteExpressionError, record_non_finite_drop, simplify_and_mask, simplify_realized
+from flash_ansr.utils.skeleton import NonFiniteExpressionError, numeral_value, record_non_finite_drop, simplify_and_mask, simplify_realized
 from flash_ansr.data.serialization import TAGGED_DELIMITER_TOKENS
 from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
 from flash_ansr.utils.tensor_ops import pad_input_set
@@ -231,7 +231,7 @@ def price_realized(simplipy_engine: Any, refiner: Refiner, expression_tokens: Se
         if any(tok == '<constant>' for tok in realized_tokens):
             raise ValueError("realized expression still carries a <constant> placeholder")
         return float(simplipy_engine.complexity(
-            realized_tokens, certified=True, mode=Mode.f64))
+            realized_tokens, certified=True, mode=Mode.strict))
     except Exception:
         return None
 
@@ -274,17 +274,20 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     except Exception:  # noqa: BLE001 - an expression the engine cannot read or simplify stays as fitted
         return refiner, tokens, False, True
     # Only a STRICTLY SHORTER canonical form is taken: the canon also re-spells exact rationals
-    # (``* 1.5 sin x1`` -> ``/ * 3 sin x1 2``), which is not a collapse, changes the slot structure
-    # and is the ladder's business (its surprise test decides whether a fraction is worth it).
+    # (``* 1.5 sin x1`` -> ``* 3/2 sin x1``), which is not a collapse and is the ladder's business
+    # (its surprise test decides whether a fraction is worth it).
     if len(simplified) >= len(realized) or not simplipy_engine.is_valid(simplified):
         return refiner, tokens, False, True
     slots = refinement_slots(simplified, simplipy_engine, refine_scope)
     slot_set = set(slots)
     canonical = ['<constant>' if i in slot_set else tok for i, tok in enumerate(simplified)]
-    try:
-        values = np.asarray([float(simplified[i]) for i in slots], dtype=float)
-    except (TypeError, ValueError):   # a slot spelled by a symbol (np.pi): keep the fitted spelling
+    # A merged slot is read with the shared numeral reader: simplipy >= 0.16 folds a fitted
+    # ``c1 * x1 / c2`` into ONE literal that may be a fraction token (``* 4/9 x1``), which ``float()``
+    # refuses -- reading it that way skipped exactly the merge this step exists for.
+    slot_values = [numeral_value(simplified[i]) for i in slots]
+    if any(value is None for value in slot_values):   # a slot spelled by a symbol (np.pi): keep the fitted spelling
         return refiner, tokens, False, True
+    values = np.asarray(slot_values, dtype=float)
     best = refiner._all_constants_values[0]
     old_values = np.asarray(best[0], dtype=float).ravel()
     loss = float(best[2])

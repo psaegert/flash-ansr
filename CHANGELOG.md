@@ -6,6 +6,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Requires simplipy 0.16, which writes every number as one token.** The spelling first shipped in simplipy 0.15.2,
+  which was yanked on 2026-12-08 and returns as the 0.16 minor release.
+  - Examples: `* 4/9 x1`, `pow x1 3/2`, `+ x1 1/1.01`. Before, a numeric ratio in a product stayed split
+    (`/ * 4 x1 9`), so it held two literals for one degree of freedom.
+  - The fraction numeral `p/q` has a numerator that is an integer and a denominator that is an integer or a
+    terminating decimal. It is one exact number: `1/1.01` is 100/101.
+- **Requires symbolic-data 0.20**, the release built on simplipy 0.16. symbolic-data 0.19 requires simplipy below
+  0.16, so the two pins could not be installed together.
+- **The default engine is `acj-4-llm_0.16`, and the mode formerly named `f64` is written `Mode.strict`.** simplipy
+  0.16 refuses the 0.15 engine and the old mode names `f64` and `default`.
+  - The description length is now `complexity(e, certified=True, mode=Mode.strict)`.
+  - The training configs list `simplipy_engine_modes: ['strict', 'permissive']`.
+  - The rename alone changes no output: `f64` was the old name of the same mode.
+
+### Fixed
+- **A fitted ratio of constants is refitted as one constant again:** a candidate whose fit folds to a fraction is
+  refined with one parameter for it.
+  - Under the one-token spelling, a fitted `c1 * x1 / c2` folds to one fraction literal (`* 4/9 x1`).
+  - `canonicalize_fitted` read that literal with `float()`, which refuses `4/9`. It treated the failure as a
+    symbol slot and kept the two-constant fit, skipping the merge this step exists for. Slots are now read as
+    numbers, so the candidate is refitted with one constant.
+- **One-token fractions are read as numbers everywhere a number token is read:**
+  - the refinement seed;
+  - masking;
+  - the hybrid's PySR bridge: `literal_value`, and `julia_literal` (`4/9` was a non-literal there);
+  - `convert_data.is_number`, which would have taken `3/2` for a variable;
+  - the constant count behind `constants_penalty`. `is_constant_token` did not count `4/9`, so a candidate with
+    fraction constants was ranked as having fewer constants;
+  - the units module.
+
+  All of them use one reader, `flash_ansr.utils.skeleton.numeral_value`. A spelling that `float()` accepts reads as
+  before. A fraction reads at its nearest float, rounded once from its exact value. `fraction_float` reads a
+  decimal denominator exactly: `1/1.001` was one ulp off as `float(1) / float(1.001)`.
+- **The constant ladder spells a rational as one token** (`4/9`, `* 4/9 np.pi`, `/ 7/2 np.pi`), as simplipy now
+  writes it. Prices are unchanged, because the certified price canonicalizes either spelling.
+
 ## [0.20.2] - 2026-12-06
 
 ### Fixed
