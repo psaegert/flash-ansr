@@ -99,7 +99,7 @@ def test_the_encoder_input_is_three_times_as_wide_and_bars_need_the_flag():
 
 def _model(error_bars: bool) -> FlashANSRModel:
     config = load_config(get_path("configs", "test", "model.yaml"))
-    config["simplipy_engine"] = "acj-4-llm_0.15"
+    config["simplipy_engine"] = "acj-4-llm_0.16"
     config["encoder_error_bars"] = error_bars
     return FlashANSRModel.from_config(config).eval()
 

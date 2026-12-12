@@ -33,7 +33,7 @@ def _checkpoint(tmp_path, absent="zero", missing_values=None):  # type: ignore[n
 
 def _built(directory) -> FlashANSRModel:  # type: ignore[no-untyped-def]
     config = yaml.safe_load((directory / "model.yaml").read_text())
-    config["simplipy_engine"] = "acj-4-llm_0.15"
+    config["simplipy_engine"] = "acj-4-llm_0.16"
     config["tokenizer"] = str(directory / "tokenizer.yaml")
     return FlashANSRModel.from_config(config)
 
@@ -68,7 +68,7 @@ def test_only_the_zero_encoding_can_have_been_trained_with_missing_values(tmp_pa
     with pytest.raises(ValueError, match="encoder_absent_inputs: zero"):
         record_trained_with_missing_values(str(directory), trained=True)
     config = yaml.safe_load((directory / "model.yaml").read_text())
-    config.update(simplipy_engine="acj-4-llm_0.15", tokenizer=str(directory / "tokenizer.yaml"),
+    config.update(simplipy_engine="acj-4-llm_0.16", tokenizer=str(directory / "tokenizer.yaml"),
                   trained_with_missing_values=True)
     with pytest.raises(ValueError, match="encoder_absent_inputs: zero"):
         FlashANSRModel.from_config(config)
