@@ -294,7 +294,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.18.0] - 2026-09-16
 
-The default ranking is the two-part code (owner ruling 2026-09-16, from the n-scaled score study:
+The default ranking is the two-part code (chosen from the n-scaled score study:
 92 cells on a disjoint validation substrate, 804 laws, T8 models; recovery up at every noisy
 support size, +4 pp at 512 points with 5 % noise, fit within a fraction of a decade elsewhere).
 
@@ -316,7 +316,7 @@ support size, +4 pp at 512 points with 5 % noise, fit within a fraction of a dec
 
 ## [0.17.0] - 2026-09-14
 
-One verb, one result, one place for every knob (owner design 2026-09-14). The estimator's
+One verb, one result, one place for every knob. The estimator's
 policy -- the sampler, the refiner, the ranking, the compute -- is fixed at construction in four
 config objects; a call to `fit` carries only the problem and the question; `fit` returns the
 result and keeps it. Every heavy consumer already spoke the functional API, so the stateful
@@ -454,8 +454,8 @@ surface became sugar over the result object and the second result representation
   tuple -- arbitrary with respect to quality. On `(x - 0.3)**2` the pool held `pow - x1 0.3 2`
   (5 tokens, FVU 0) and `pow - x1 / 1.9715e16 6.5718e16 2` (7 tokens, FVU 2e-33) at the identical
   score -15.457710, and the ratio was printed because `'/'` is chr(47) against `'0'` at chr(48).
-  Length now comes before the token tuple: structural and parameter-free (owner ruling 2026-09-09
-  against arbitrary tie-break constants), and it is this project's own thesis applied to its output.
+  Length now comes before the token tuple: structural and parameter-free (no arbitrary tie-break
+  constants), and it is this project's own thesis applied to its output.
   It can only reorder EXACT ties -- verified across all 12 cells of the frozen penalty grid that no
   row moves past a better-scoring one -- so no fit, recovery or exactness metric can move; only which
   spelling is surfaced. The frozen 0.13.0 golden now compares order UP TO ties (everything it
@@ -983,7 +983,7 @@ byte-identical behavior.
 - **Constrained decoding** (`constrain_ieee754`, default off): a decode-time grammar mask at the
   sampling, beam, and static logit sites guaranteeing every opened `<ieee754>` span emits exactly
   8 hex nibbles and closes within the length budget.
-- **v24.0 target format** (owner ruling 2026-08-18). Expanded constants are HEX NIBBLE spans:
+- **v24.0 target format**. Expanded constants are HEX NIBBLE spans:
   `<ieee754>` + 8 tokens over the 16-symbol `<h0>`..`<hf>` alphabet + `</ieee754>` = **10 tokens**
   (was 34 with the now-retired `<b0>`/`<b1>` bit tokens). Same float32 value semantics, 4x fewer
   autoregressive steps per constant; nibble order is big-endian (most-significant first). A new
