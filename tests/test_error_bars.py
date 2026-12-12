@@ -63,10 +63,10 @@ def _source(noise):  # type: ignore[no-untyped-def]
     return ProblemSource({"catalog": catalog, "sampling": {"n_support": "prior", "n_validation": 0, "noise": noise}})
 
 
-def _batches(tokenizer, noise, steps=2, batch_size=8, **kw):  # type: ignore[no-untyped-def]
+def _batches(tokenizer, noise, steps=2, batch_size=8, seed=None, **kw):  # type: ignore[no-untyped-def]
     with FlashANSRDataset(source=_source(noise), tokenizer=tokenizer, padding="zero", target_dialect="tagged",
                           **kw) as dataset:
-        for batch in dataset.iterate(steps=steps, batch_size=batch_size):
+        for batch in dataset.iterate(steps=steps, batch_size=batch_size, seed=seed):
             yield dataset.collate(batch, device=torch.device("cpu"))
 
 
@@ -145,13 +145,14 @@ def test_the_observed_inputs_differ_from_the_clean_ones(tokenizer):
     clean["x"] = {"p_instance": 0.0, "columns": {"mean": 0.5, "concentration": 1.0}, "level": [1.0e-3, 0.1],
                   "level_log_sd": 0.5, "p_shared_model": 0.5}
     # With x noise off the encoder reads exactly the support grid: every used value lies in [1, 5].
-    for batch in _batches(tokenizer, clean, steps=1, error_bars=True):
+    for batch in _batches(tokenizer, clean, steps=1, seed=0, error_bars=True):
         x = batch["x_tensors"][batch["data_attn_mask"]]
         nz = x[x != 0]
         assert ((nz >= 1) & (nz <= 5)).all()
         assert torch.isnan(batch["err_tensors"][..., :-1, :]).all(), "no x noise, no x bars"
     moved = 0
-    for batch in _batches(tokenizer, NOISE, steps=1, error_bars=True):
+    # Seeded: an unseeded batch of 8 moves no value past the bounds 3.5 % of the time (14 of 400 measured).
+    for batch in _batches(tokenizer, NOISE, steps=1, seed=0, error_bars=True):
         x = batch["x_tensors"][batch["data_attn_mask"]]
         nz = x[x != 0]
         moved += int(((nz < 1) | (nz > 5)).sum())
