@@ -42,7 +42,7 @@ import math
 import pickle
 import time
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -52,9 +52,11 @@ from symbolic_data.token_ops import apply_variable_mapping, normalize_expression
 from flash_ansr.hybrid.bridge import data_fingerprint, evaluate_prefix, literal_value, prefix_to_julia
 from flash_ansr.hybrid.candidates import pick_prediction, pysr_candidates, refine_settings, score_key
 from flash_ansr.inference import RESULT_FORMAT_VERSION, Candidate, CandidateLedger, FitResult
+from flash_ansr.removed import refuse_removed
 from flash_ansr.scoring import RankingConfig
 from flash_ansr.hybrid.clock import ClockState
 from flash_ansr.hybrid.pysr_model import PySRSettings, run_pysr, warmup
+from flash_ansr.utils.generation import REMOVED_SAMPLING_KEYS
 
 __all__ = ["HybridConfig", "HybridRegressor"]
 
@@ -110,8 +112,11 @@ class HybridConfig:
     pysr_niterations_ceiling: int = 1_000_000
     min_search_s: float = 0.5
     pysr: PySRSettings = field(default_factory=PySRSettings)
+    #: Removed (see :mod:`flash_ansr.removed`): refused by name when set, ignored when ``None``.
+    emission: InitVar[Any] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, emission: Any = None) -> None:
+        refuse_removed({"emission": emission}, {"emission": REMOVED_SAMPLING_KEYS["emission"]}, where="HybridConfig")
         if all(v is None for v in (self.draws, self.niterations, self.budget_s, self.ratio)):
             # the default: the method by its work at r* = 0.5, every rung of the ladder served
             self.draws = DEFAULT_DRAWS

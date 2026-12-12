@@ -47,6 +47,17 @@ class TestSamplingConfig:
             SoftmaxSamplingConfig(no_such_option=1)
 
 
+class TestHybridConfig:
+    def test_emission_is_refused(self) -> None:
+        from flash_ansr.hybrid import HybridConfig
+        with pytest.raises(ValueError, match=f"HybridConfig sets emission='fittable', but the emission option.*{PIN}"):
+            HybridConfig(emission="fittable")
+
+    def test_emission_written_off_is_ignored(self) -> None:
+        from flash_ansr.hybrid import HybridConfig
+        assert HybridConfig(emission=None).draws == HybridConfig().draws
+
+
 class TestPromptOptions:
     # The refusal is the first thing complexity_prefix does, so it needs no model behind it.
     _model = SimpleNamespace()
