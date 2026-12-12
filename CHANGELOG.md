@@ -116,6 +116,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `input_projections` and `regroup_adamuon_state`.
 
 ### Removed
+- **The fresh-run check**: `FRESH_RUN_SETTINGS`, `FRESH_RUN_TRAIN_SETTINGS`, the trainer's refusal of a fresh
+  run built without them, and the `legacy_model_settings` / `legacy_train_settings` overrides. Every option it
+  covered now has one value (below), so there is nothing left to check. A train config that sets one of the two
+  override keys is refused by name.
 - **The configuration bundles of earlier releases**: `configs/v24.0-T13`..`T16`, `configs/v25.0-T1`..`T7`,
   `T7-20M`, `T8-{3M,20M,120M,1B}`, `T8.1-{3M,20M,120M}`, `configs/v26.0-3M` and `configs/test_set`, and six test
   configs nothing read (`configs/test/{model,train}_{no_numeric_head,numeric_head,numeric_head_deterministic}.yaml`).

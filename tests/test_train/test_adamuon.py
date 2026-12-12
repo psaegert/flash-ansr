@@ -398,23 +398,6 @@ class TestRoleRule:
             regroup_adamuon_state(saved, trained, saved_input_projections=INPUT_PROJECTIONS_RULE,
                                   input_projections=INPUT_PROJECTIONS_RULE, weight_decay=0.1, adam_weight_decay=0.01)
 
-    def test_a_fresh_adamuon_run_must_use_the_rule(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
-        import shutil
-        import yaml
-        from flash_ansr.train import Trainer
-        cfg_dir = tmp_path / "cfg"
-        shutil.copytree(get_path("configs", "test"), cfg_dir)
-        train_yaml = cfg_dir / "train.yaml"
-        cfg = yaml.safe_load(train_yaml.read_text())
-        cfg["optimizer"] = {"name": "AdaMuon", "kwargs": {"lr": 1, "weight_decay": 0.1, "adam_weight_decay": 0.01}}
-        train_yaml.write_text(yaml.safe_dump(cfg))
-        trainer = Trainer.from_config(str(train_yaml))
-        with pytest.raises(ValueError, match="optimizer.kwargs.input_projections: 'adamuon'"):
-            trainer._check_fresh_run_settings()
-        cfg["legacy_train_settings"] = {"optimizer_input_projections": "reproduces a run trained before the rule"}
-        train_yaml.write_text(yaml.safe_dump(cfg))
-        Trainer.from_config(str(train_yaml))._check_fresh_run_settings()
-
 
 class TestTrainerIntegration:
     """The T8 recipe end to end on the test config: AdaMuon + z-loss through Trainer.from_config,

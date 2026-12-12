@@ -14,9 +14,8 @@ from flash_ansr import get_path
 from flash_ansr.data.data import _validate_complexity_forms
 from flash_ansr.data.serialization import TAGGED_BAG_OPERATORS, TAGGED_LATTICE_BAGS
 from flash_ansr.data.units import validate_units_block
-from flash_ansr.model.flash_ansr_model import FRESH_RUN_SETTINGS, REMOVED_MODEL_KEYS
+from flash_ansr.model.flash_ansr_model import REMOVED_MODEL_KEYS
 from flash_ansr.preprocessing.prompt_serialization import complexity_form
-from flash_ansr.train.train import FRESH_RUN_TRAIN_SETTINGS
 from symbolic_data.noise import NoiseSpec
 
 NEW_OPERATORS = {"floor", "ceil", "erf", "erfc", "harmonic", "max", "min", "mod", "atan2", "besselj", "bessely",
@@ -38,18 +37,16 @@ def test_the_model_has_no_gates_or_qk_norm_and_carries_every_fix():
     model = _load("model.yaml")
     # the removed attention options are not even written as false: the config names only what the model has
     assert not set(model) & set(REMOVED_MODEL_KEYS)
-    for key, value in FRESH_RUN_SETTINGS.items():
-        assert model[key] == value, key
+    fixes = {"encoder_mask_query_norms": True, "sanitize_input_num": True, "head_fp32": True, "pre_encoder_bits": 64,
+             "encoder_absent_inputs": "zero"}
+    assert {key: model[key] for key in fixes} == fixes
     assert model["simplipy_engine"] == ENGINE
 
 
 def test_training_uses_the_margin_cross_entropy():
     train = _load("train.yaml")
-    for key, value in FRESH_RUN_TRAIN_SETTINGS.items():
-        if key == "optimizer_input_projections":
-            assert train["optimizer"]["kwargs"]["input_projections"] == value
-        else:
-            assert train[key] == value, key
+    assert train["cross_entropy"] == "margin"
+    assert train["optimizer"]["kwargs"]["input_projections"] == "adamuon"
     assert "legacy_train_settings" not in train and "legacy_model_settings" not in train
 
 

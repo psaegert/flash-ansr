@@ -26,6 +26,7 @@ from flash_ansr.data.error_bars import assemble_data
 from flash_ansr.data.missing_values import record_trained_with_missing_values, shows_missing_values
 from flash_ansr.utils.config_io import load_config, save_config, unfold_config
 from flash_ansr.utils.paths import substitute_root_path
+from flash_ansr.removed import PIN_0202, refuse_removed
 from flash_ansr.train.optimizers import build_optimizer
 from flash_ansr.train.schedules import pw_linear_schedule
 
@@ -95,19 +96,13 @@ def _enable_tf32_precision() -> None:
 _enable_tf32_precision()
 
 
-# The trainer's counterpart of FRESH_RUN_SETTINGS: train.yaml keys whose default reproduces old runs, and the
-# value a run started from now on must carry (Trainer._check_fresh_run_settings; override per key under
-# legacy_train_settings, with the reason).
-FRESH_RUN_TRAIN_SETTINGS: dict[str, Any] = {
-    # Exact target gradients at any margin (margin_cross_entropy; since T8.3).
-    "cross_entropy": "margin",
-    # AdaMuon groups by the role rule (optimizers.ROLE_RULE): the dense input projections are AdaMuon matrices, not
-    # AdamW "embeddings". Set as optimizer.kwargs.input_projections; None (not checked) for other optimizers.
-    "optimizer_input_projections": "adamuon",
+#: Trainer options that were removed, refused by name when set (see :mod:`flash_ansr.removed`).
+REMOVED_TRAIN_KEYS: dict[str, str] = {
+    "legacy_model_settings": "the fresh-run check it overrode was removed: every option it covered has one value; "
+                             + PIN_0202,
+    "legacy_train_settings": "the fresh-run check it overrode was removed: every option it covered has one value; "
+                             + PIN_0202,
 }
-
-#: Where in train.yaml a FRESH_RUN_TRAIN_SETTINGS key is set, for the keys that are not top-level.
-TRAIN_SETTING_LOCATIONS: dict[str, str] = {"optimizer_input_projections": "optimizer.kwargs.input_projections"}
 
 TASK_SEGMENT_NAMES = {0: "expression", 1: "complexity"}
 
@@ -361,7 +356,7 @@ class Trainer:
 
         self.model = model
         self.optimizer = optimizer
-        # The AdaMuon grouping (see FRESH_RUN_TRAIN_SETTINGS); None for an optimizer without roles.
+        # The AdaMuon grouping (optimizers.INPUT_PROJECTIONS); None for an optimizer without roles.
         self.optimizer_input_projections = getattr(optimizer, "input_projections", None)
         self.amp_dtype = amp_dtype
         self.scaler = scaler
@@ -418,8 +413,8 @@ class Trainer:
         # PaLM's 1e-4.
         self.z_loss_weight = float(self.config.get('z_loss_weight', 0.0))
         # The cross-entropy's form: "softmax" (PyTorch's fused log-softmax, the legacy default every run before
-        # T8.3 trained with) or "margin" (margin_cross_entropy, exact target gradients at any margin). A fresh
-        # run must use "margin" (FRESH_RUN_TRAIN_SETTINGS). Validation metrics stay on the fused form.
+        # T8.3 trained with) or "margin" (margin_cross_entropy, exact target gradients at any margin). Validation
+        # metrics stay on the fused form.
         self.cross_entropy = str(self.config.get('cross_entropy', 'softmax'))
         if self.cross_entropy not in ('softmax', 'margin'):
             raise ValueError(f"cross_entropy must be 'softmax' or 'margin', got {self.cross_entropy!r}")
@@ -462,6 +457,7 @@ class Trainer:
 
         if "trainer" in config_.keys():
             config_ = config_["trainer"]
+        refuse_removed(config_, REMOVED_TRAIN_KEYS, where="train config")
 
         # Handle relative model paths
         if (
@@ -640,9 +636,6 @@ class Trainer:
         worker_preprocess = self.worker_preprocess if preprocess_in_worker is None else bool(preprocess_in_worker)
         if not preprocess:
             worker_preprocess = False
-
-        if resume_from is None and not resume_step:
-            self._check_fresh_run_settings()
 
         try:
             self._setup_training_state(device, verbose=verbose)
@@ -1360,48 +1353,6 @@ class Trainer:
         with open(os.path.join(save_directory, CHECKPOINT_COMPLETE_MARKER), "w") as handle:
             handle.write(f"{step}\n")
         print(f"Checkpoint saved at {save_directory}")
-
-    def _check_fresh_run_settings(self) -> None:
-        """Refuse to train a fresh model without the fixes that only default off for old checkpoints.
-
-        A resumed run (``resume_from`` or a non-zero ``resume_step``) keeps the settings it started with; a
-        fresh one must carry every value of :data:`flash_ansr.model.flash_ansr_model.FRESH_RUN_SETTINGS`, read
-        off the built model. A run that must reproduce a legacy setting (a control arm, say) names the key
-        under ``legacy_model_settings`` in the trainer config, with the reason as its value.
-        """
-        allowed = (self.config.get("legacy_model_settings") if isinstance(self.config, dict) else None) or {}
-        if not isinstance(allowed, dict):
-            raise ValueError(f"legacy_model_settings maps each key to its reason, got {allowed!r}")
-        unexplained = [key for key, reason in allowed.items() if not str(reason or "").strip()]
-        if unexplained:
-            raise ValueError(f"legacy_model_settings needs a reason for every key; none given for {unexplained}")
-        deviations = {key: pair for key, pair in self.model.fresh_run_deviations().items() if key not in allowed}
-        if deviations:
-            listed = "\n".join(f"  {key}: {wanted!r}   (the model is built with {built!r})" for key, (built, wanted) in deviations.items())
-            raise ValueError(
-                "A fresh training run must not inherit a legacy default. Set in model.yaml:\n" + listed + "\n"
-                "or, to reproduce the legacy behaviour on purpose, name the key under legacy_model_settings "
-                "in the trainer config with the reason.")
-        for key, reason in allowed.items():
-            print(f"legacy_model_settings: {key} kept at its legacy value ({reason})")
-        allowed_train = (self.config.get("legacy_train_settings") if isinstance(self.config, dict) else None) or {}
-        if not isinstance(allowed_train, dict):
-            raise ValueError(f"legacy_train_settings maps each key to its reason, got {allowed_train!r}")
-        unexplained = [key for key, reason in allowed_train.items() if not str(reason or "").strip()]
-        if unexplained:
-            raise ValueError(f"legacy_train_settings needs a reason for every key; none given for {unexplained}")
-        train_deviations = {key: (getattr(self, key), wanted) for key, wanted in FRESH_RUN_TRAIN_SETTINGS.items()
-                            if getattr(self, key) is not None and getattr(self, key) != wanted
-                            and key not in allowed_train}
-        if train_deviations:
-            listed = "\n".join(f"  {TRAIN_SETTING_LOCATIONS.get(key, key)}: {wanted!r}   (the trainer is set to {built!r})"
-                               for key, (built, wanted) in train_deviations.items())
-            raise ValueError(
-                "A fresh training run must not inherit a legacy default. Set in train.yaml:\n" + listed + "\n"
-                "or, to reproduce the legacy behaviour on purpose, name the key under legacy_train_settings "
-                "with the reason.")
-        for key, reason in allowed_train.items():
-            print(f"legacy_train_settings: {key} kept at its legacy value ({reason})")
 
     def _infer_resume_step(self, checkpoint_directory: str) -> int | None:
         """Infer the resume step from the checkpoint directory name."""

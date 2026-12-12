@@ -159,9 +159,8 @@ support rows and the decoder's projection of numeric tokens. Both are dense maps
 always-active bit vector, not lookup tables. On AdamW, a run of coherent sign-like steps there
 shifts every instance's encoding alike and can erase what the encoding says about the data.
 Models trained before the rule kept them on AdamW; `input_projections: adamw` in the optimizer
-block reproduces that (it is the default, so old configs and checkpoints resume unchanged), and
-a fresh run must set `input_projections: adamuon` (the trainer refuses otherwise, as for the
-other `FRESH_RUN_TRAIN_SETTINGS`). `regroup_adamuon_state` carries a checkpoint's optimizer state
+block reproduces that (it is the default, so old configs and checkpoints resume unchanged); the
+current recipe sets `input_projections: adamuon`. `regroup_adamuon_state` carries a checkpoint's optimizer state
 from one grouping to the other: unmoved tensors keep their moments, moved ones start fresh.
 
 `module_grad_norms: true` logs the gradient norm of every module before clipping, every step, as
@@ -193,15 +192,6 @@ long before it costs loss.
 
 ## Adding a new config
 - Copy a full run bundle (e.g. `configs/v25.0-T8.3-120M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
-- A fresh run (no `--resume-from`) refuses a model built without the fixes in
-  `flash_ansr.model.flash_ansr_model.FRESH_RUN_SETTINGS`: `encoder_mask_query_norms: true`,
-  `sanitize_input_num: true`, `head_fp32: true` and `pre_encoder_bits: 64` in `model.yaml`. Their code defaults
-  stay legacy so that older checkpoints load unchanged, which is why a copied config must state them. To
-  reproduce a legacy setting on purpose (a control arm), name the key in the trainer config with the reason:
-    ```yaml
-    legacy_model_settings:
-      encoder_mask_query_norms: "control arm: the v25.0-T8 encoder"
-    ```
 - Update paths and tokenizer/operator choices; ensure special prompt tokens exist before enabling prompt features.
 - Prefer cloning configs instead of mutating in-place to keep saved YAMLs portable.
 

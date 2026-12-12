@@ -11,6 +11,8 @@ from typing import Any
 
 #: The release that runs the models of the IEEE-754 constants format, the published v25.0-T8 models among them.
 T8_ERA_PIN = "a model that needs it runs on flash-ansr 0.19.1 with simplipy 0.14.8."
+#: For an option of the T8.3 line that has one value now: the last release that builds the others.
+PIN_0202 = "flash-ansr 0.20.2 is the last release that builds it."
 #: For an option no released model was trained with.
 NEVER_RELEASED = "no released model uses it, and this version cannot build it."
 #: The same release, said of a model rather than of an option.

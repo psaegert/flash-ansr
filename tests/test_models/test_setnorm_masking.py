@@ -159,3 +159,21 @@ class TestSanitizeInputNum:
             model.sanitize_input_num = True
             b = model(input_tokens, x, input_num=input_num_full)
         assert torch.equal(a, b)
+
+
+def test_the_test_config_encodes_a_set_independently_of_its_padding() -> None:
+    """The encoder memory of an n-point set zero-padded to 1,024 rows behind a row mask, as every training batch
+    pads it, equals that of the same set unpadded, as inference passes it."""
+    config = load_config(get_path("configs", "test", "model.yaml"))
+    config["tokenizer"] = get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml")
+    model = FlashANSRModel.from_config(config).eval()
+    n, rows, d = 16, 1024, model.encoder_max_n_variables
+    x = torch.randn(1, n, d, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
+    padded = torch.zeros(1, rows, d, dtype=torch.float64)
+    padded[:, :n] = x
+    mask = torch.zeros(1, rows, dtype=torch.bool)
+    mask[:, :n] = True
+    with torch.no_grad():
+        tight = model._create_memory(x)
+        wide = model._create_memory(padded, mask)
+    assert float((tight - wide).norm() / tight.norm()) < 1e-6

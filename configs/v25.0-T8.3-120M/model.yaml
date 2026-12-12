@@ -39,8 +39,7 @@ pre_encoder_noise_scale: 0.1
 # reaching the encoder or the numeric channel is binary64. See flash_ansr.utils.numeric.
 pre_encoder_bits: 64
 
-# The fixes a model trained from now on carries (FRESH_RUN_SETTINGS in flash_ansr_model.py; the trainer
-# refuses a fresh run without them). T8 left the first two at their legacy defaults.
+# Padding-independent set norms and a zero numeric embedding where a token carries no number.
 encoder_mask_query_norms: true
 sanitize_input_num: true
 # An input the encoder is not given (an unused column) reaches it as all-zero bits. The data configs write it as

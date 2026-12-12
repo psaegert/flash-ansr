@@ -6,9 +6,11 @@ import pytest
 from test_task_blocks import _source
 
 from flash_ansr import FlashANSRDataset, get_path
-from flash_ansr.model.flash_ansr_model import FlashANSRModel
+from flash_ansr.model.flash_ansr_model import REMOVED_MODEL_KEYS, FlashANSRModel
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.removed import is_off, refuse_removed
+from flash_ansr.train.train import REMOVED_TRAIN_KEYS, Trainer
+from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils.generation import SoftmaxSamplingConfig
 
 PIN = "flash-ansr 0.19.1 with simplipy 0.14.8"
@@ -130,3 +132,37 @@ class TestTargetDialect:
     def test_tagged_or_unset_is_the_one_dialect(self, t83_tokenizer: Tokenizer, value: "str | None") -> None:
         with FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect=value):
             pass
+
+
+#: The vocabulary the model configs here are built with.
+T83_TOKENIZER = get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml")
+
+
+def _test_model_config() -> dict:
+    config = load_config(get_path("configs", "test", "model.yaml"))
+    config["tokenizer"] = T83_TOKENIZER
+    return config
+
+
+class TestModelOptions:
+    @pytest.mark.parametrize("key", sorted(REMOVED_MODEL_KEYS))
+    def test_a_removed_option_is_refused_by_name_when_on(self, key: str) -> None:
+        config = _test_model_config()
+        config[key] = True
+        with pytest.raises(ValueError, match=key):
+            FlashANSRModel.from_config(config)
+
+    def test_a_removed_option_set_false_is_ignored(self) -> None:
+        # older configs write the options as false; such a config builds the model it always built
+        config = _test_model_config()
+        plain = FlashANSRModel.from_config(dict(config))
+        config.update({key: False for key in REMOVED_MODEL_KEYS})
+        model = FlashANSRModel.from_config(config)
+        assert set(model.state_dict()) == set(plain.state_dict())
+
+
+class TestTrainOptions:
+    @pytest.mark.parametrize("key", sorted(REMOVED_TRAIN_KEYS))
+    def test_a_removed_option_is_refused_by_name_when_set(self, key: str) -> None:
+        with pytest.raises(ValueError, match=f"train config sets {key}="):
+            Trainer.from_config({key: {"encoder_mask_query_norms": "a reason"}})

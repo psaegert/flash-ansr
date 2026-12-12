@@ -376,8 +376,7 @@ def build_optimizer(spec: dict[str, Any], model: nn.Module) -> torch.optim.Optim
 
     ``name: AdaMuon`` assigns the model's parameters by role (``adamuon_param_groups``); its
     ``input_projections`` key selects the grouping (default ``"adamw"``, the grouping every model trained before
-    ``ROLE_RULE`` used, so their configs resume and reproduce unchanged; a fresh run must set ``"adamuon"``, see
-    ``flash_ansr.train.train.FRESH_RUN_TRAIN_SETTINGS``). The built optimizer records the value as
+    ``ROLE_RULE`` used, so their configs resume and reproduce unchanged). The built optimizer records the value as
     ``input_projections``. Every other name is looked up in ``torch.optim`` and ``torch_optimizer`` and gets
     ``model.parameters()``.
     """

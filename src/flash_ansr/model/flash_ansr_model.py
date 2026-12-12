@@ -18,7 +18,7 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, record_non_finite_drop, simplify_realized)
 from flash_ansr.model.tokenizer import Tokenizer
-from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, refuse_removed
+from flash_ansr.removed import NEVER_RELEASED, PIN_0202, T8_ERA_PIN, refuse_removed
 from flash_ansr.model.pre_encoder import IEEE754PreEncoder
 from flash_ansr.preprocessing import FlashANSRPreprocessor, PromptPrefix
 from flash_ansr.model.encoders import SetTransformer
@@ -85,30 +85,7 @@ _VRAM_GUARD_FRACTION = 0.9
 #: before the option) or "zero".
 ENCODER_ABSENT_INPUTS = ("nan_bits", "zero")
 
-# Fixes that shipped behind a legacy default, so that checkpoints trained before them load and run
-# bit-identically: the model-config key and the value a model trained FROM NOW ON must carry. Loading
-# (from_config, load) keeps the legacy default; a fresh training run refuses a model that does not carry
-# the value here (Trainer.run, via FlashANSRModel.fresh_run_deviations). A default-off fix with no such
-# check stayed off: 900e20d (2026-07-13) added encoder_mask_query_norms and sanitize_input_num, and every
-# model trained after it, the v25.0-T8 series included, was trained without them because each run
-# config was copied from one written before the keys existed. A key from_config reads with a default
-# must be classified here or as a plain default (tests/test_models/test_fresh_run_settings.py).
-FRESH_RUN_SETTINGS: dict[str, Any] = {
-    # ISAB self-refinement set norms over the valid rows only: the encoding does not depend on how
-    # many zero rows the batch pads a set with (training pads, inference does not).
-    "encoder_mask_query_norms": True,
-    # The numeric embedding is zero where input_num is NaN (no payload), not the embedding of NaN's bits.
-    "sanitize_input_num": True,
-    # The head runs in float32 under mixed precision.
-    "head_fp32": True,
-    # Binary64 support rows: 32 bits overflow or flush a fraction of the training support to zero.
-    "pre_encoder_bits": 64,
-    # An input the encoder is not given (an unused column, an absent error bar, a missing value) reaches it as
-    # all-zero bits, the one spelling of "not known", instead of the bit pattern of 0.0 or of NaN.
-    "encoder_absent_inputs": "zero",
-}
-
-_PIN_0202 = "flash-ansr 0.20.2 is the last release that builds it."
+_PIN_0202 = PIN_0202
 _NEVER_RELEASED = NEVER_RELEASED
 #: Architecture options that were removed, each with where a model that used it still runs. A config that sets one
 #: to true is refused (from_config); false, as older configs write it, is ignored.
@@ -438,22 +415,6 @@ class FlashANSRModel(nn.Module):
         if draws is None or static_batch is None:   # regime undeterminable -> dynamic (validated path)
             return False
         return int(static_batch) < int(draws)        # multi-chunk -> static
-
-    def fresh_run_settings(self) -> dict[str, Any]:
-        """The value of every :data:`FRESH_RUN_SETTINGS` key, read off the BUILT modules (not the config
-        that asked for them), so a key the constructor dropped on the way still shows."""
-        return {
-            "encoder_mask_query_norms": all(isab.mab_self.mask_query_norms for isab in self.encoder.isabs),
-            "sanitize_input_num": bool(self.sanitize_input_num),
-            "head_fp32": bool(self.head_fp32),
-            "pre_encoder_bits": int(self.pre_encoder.bits),
-            "encoder_absent_inputs": "zero" if self.pre_encoder.absent_as_zero else "nan_bits",
-        }
-
-    def fresh_run_deviations(self) -> dict[str, tuple[Any, Any]]:
-        """``{key: (built value, required value)}`` for every fix this model is built without."""
-        built = self.fresh_run_settings()
-        return {key: (built[key], wanted) for key, wanted in FRESH_RUN_SETTINGS.items() if built[key] != wanted}
 
     def output_projections(self) -> list[nn.Linear]:
         """The output heads' final projections: the one exception to the optimizer role rule
