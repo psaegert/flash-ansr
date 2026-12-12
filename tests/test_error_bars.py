@@ -16,9 +16,6 @@ from flash_ansr.data.error_bars import assemble_data, bars_from_user, truncate_x
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils.config_io import load_config
 
-sd_noise = pytest.importorskip("symbolic_data.noise")
-if not hasattr(sd_noise, "apply_noise_full"):
-    pytest.skip("needs symbolic-data with the structure x shape noise model", allow_module_level=True)
 
 NOISE = {
     "p_clean": 0.0,

@@ -18,6 +18,7 @@ from flash_ansr.data.units import validate_units_block
 from flash_ansr.model.flash_ansr_model import FRESH_RUN_SETTINGS, REMOVED_MODEL_KEYS
 from flash_ansr.preprocessing.prompt_serialization import complexity_form
 from flash_ansr.train.train import FRESH_RUN_TRAIN_SETTINGS
+from symbolic_data.noise import NoiseSpec
 
 NEW_OPERATORS = {"floor", "ceil", "erf", "erfc", "harmonic", "max", "min", "mod", "atan2", "besselj", "bessely",
                  "besseli", "besselk"}
@@ -164,9 +165,6 @@ def test_the_prior_has_no_size_cap():
 def test_the_streams_simulate_the_noise_model_with_errors_in_x_and_bars():
     # owner 2026-12-05: structure x shape x level, composed structures, errors in x, bars; 2026-12-06: value-dependent
     # bars quoted from the reading, so a bar never gives the clean value away. 2026-12-12: no noise block.
-    noise_sd = pytest.importorskip("symbolic_data.noise")
-    if not hasattr(noise_sd, "apply_noise_full"):
-        pytest.skip("needs symbolic-data 0.19.0+noisebars2")
     assert _load("model.yaml")["encoder_error_bars"] is True
     for name in ("dataset_train.yaml", "dataset_val.yaml"):
         cfg = _load(name)
@@ -185,7 +183,7 @@ def test_the_streams_simulate_the_noise_model_with_errors_in_x_and_bars():
                             "level": [1.0e-4, 0.1], "level_log_sd": 0.5, "p_shared_model": 0.5}
         assert raw["error_bars"] == {"styles": {"none": 0.62, "y_only": 0.13, "all": 0.20, "ragged": 0.05},
                                      "p_ragged": 0.5}
-        spec = noise_sd.NoiseSpec.parse(raw)
+        spec = NoiseSpec.parse(raw)
         assert spec.structure is not None and spec.x is not None and spec.error_bars is not None
     from symbolic_data.noise_registry import STRUCTURES
     assert all(getattr(STRUCTURES[s], "reads_value", False) for s in ("proportional", "power"))
