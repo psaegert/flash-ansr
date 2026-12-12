@@ -8,7 +8,7 @@ from flash_ansr.data.distractors import draw_distractors, validate_distractor_bl
 from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
 
 VARIABLES = [f"x{i}" for i in range(1, 18)]
-RULED = {"p_instance": 0.2, "p_continue": 0.5}
+T83_DISTRACTORS = {"p_instance": 0.2, "p_continue": 0.5}
 
 
 def _x(rng, n=64):
@@ -17,7 +17,7 @@ def _x(rng, n=64):
 
 def test_the_block_is_pinned_explicitly():
     assert validate_distractor_block(None) is None
-    assert validate_distractor_block(dict(RULED)) == RULED
+    assert validate_distractor_block(dict(T83_DISTRACTORS)) == T83_DISTRACTORS
     with pytest.raises(ValueError):
         validate_distractor_block({"p_instance": 0.2})
     with pytest.raises(ValueError):
@@ -32,7 +32,7 @@ def test_the_count_is_a_geometric_chain_over_the_zeroed_columns():
     counts = Counter()
     n = 40_000
     for _ in range(n):
-        draw = draw_distractors(x_support=_x(rng, 4), variables=VARIABLES, used=used, rng=rng, cfg=RULED)
+        draw = draw_distractors(x_support=_x(rng, 4), variables=VARIABLES, used=used, rng=rng, cfg=T83_DISTRACTORS)
         assert not set(draw.columns) & used and len(set(draw.columns)) == len(draw.columns)
         counts[len(draw.columns)] += 1
     assert abs(1 - counts[0] / n - 0.2) < 0.01
