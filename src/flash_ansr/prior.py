@@ -35,7 +35,7 @@ from flash_ansr.data.serialization import serialize_constant_tokens, serialize_n
 from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import (NonFiniteExpressionError, fittable_slots, literal_numerals,
-                                      mask_literals_positional)
+                                       mask_literals_positional)
 
 CATALOG_FILENAME = "catalog_train.yaml"
 """The training prior's spec, shipped beside ``model.yaml`` in a model bundle."""
