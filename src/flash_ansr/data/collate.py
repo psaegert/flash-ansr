@@ -193,8 +193,6 @@ class BatchFormatter:
             max_support_length = int(attn_shape[1])
         if "outlier_mask" in batch:
             batch["outlier_mask"] = batch["outlier_mask"].to(device=device, dtype=torch.bool)
-        if "residual" in batch:
-            batch["residual"] = batch["residual"].to(device=device, dtype=NUMERIC_DTYPE)
 
         if max_support_length is None:  # the mask arrived on the device: one sync, as before
             support_lengths = batch["data_attn_mask"].sum(dim=1)
@@ -209,8 +207,6 @@ class BatchFormatter:
             batch["data_attn_mask"] = batch["data_attn_mask"][:, :support_bucket_length]
             if "outlier_mask" in batch:
                 batch["outlier_mask"] = batch["outlier_mask"][:, :support_bucket_length]
-            if "residual" in batch:
-                batch["residual"] = batch["residual"][:, :support_bucket_length]
 
         # Per-item constants stay on the host: nothing in the training step reads them on the device,
         # and 128 separate copies a step were a third of the collate's transfers.
@@ -247,7 +243,7 @@ class BatchFormatter:
                 task_mask_tensor = batch["task_mask"].to(device=device, dtype=torch.bool)
                 batch["task_mask"] = _adjust_length(task_mask_tensor, target_length, False)
 
-        # Per-position task-segment ids (0 expression / 1 complexity / 2 predict_y); pad 0.
+        # Per-position task-segment ids (0 expression / 1 complexity); pad 0.
         if "task_segments" in batch:
             target_length = token_bucket_length
             if isinstance(batch["task_segments"][0], list):

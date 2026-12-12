@@ -109,8 +109,7 @@ FRESH_RUN_TRAIN_SETTINGS: dict[str, Any] = {
 #: Where in train.yaml a FRESH_RUN_TRAIN_SETTINGS key is set, for the keys that are not top-level.
 TRAIN_SETTING_LOCATIONS: dict[str, str] = {"optimizer_input_projections": "optimizer.kwargs.input_projections"}
 
-TASK_SEGMENT_NAMES = {0: "expression", 1: "complexity", 2: "predict_y", 3: "predict_constants",
-                      4: "predict_residual", 5: "noise"}
+TASK_SEGMENT_NAMES = {0: "expression", 1: "complexity"}
 
 #: The file a checkpoint directory gets last, once every other file is written (resume picks only those).
 CHECKPOINT_COMPLETE_MARKER = "COMPLETE"
@@ -144,22 +143,17 @@ def _per_task_ce(logits: torch.Tensor, labels: torch.Tensor, segments: torch.Ten
 def _ce_split_metrics(batch: "dict[str, Any]", logits: torch.Tensor,
                       ignore_index: int) -> "dict[str, tuple[torch.Tensor, torch.Tensor]]":
     """Fine-grained CE curves: task segments crossed with per-instance conditioning
-    circumstances (owner request 2026-08-24 -- the prior mixes many tasks in many
-    circumstances, and each combination gets its own wandb curve under ``ce_split/``).
+    circumstances, each combination with its own wandb curve under ``ce_split/``.
 
     Splits that exist by construction: expression x data-conditioning (CFG mask),
-    expression x complexity-block presence, complexity bytes x data-conditioning, and
-    predict_y x variant (conditional b / unconditional a). predict_y x data-dropout does
-    not occur -- dropout instances carry no predict_y block by design. Keys are emitted
-    only for combinations present in the batch; the flat ``*_ce_*`` totals are untouched.
+    expression x complexity-block presence, and the complexity block x data-conditioning.
+    Keys are emitted only for combinations present in the batch; the flat ``*_ce_*``
+    totals are untouched.
 
     ``expression/anchor`` is the cross-arm COMMON GROUND: expression CE restricted to
-    instances with no expression-informing block (complexity absent, predict_y absent
-    or conditional, no mask flag), emitted in base-shaped runs too (where it equals
+    instances with no stated complexity, emitted in base-shaped runs too (where it equals
     the expression CE), so main-task ability is comparable across arms with different
-    task mixes; partial instances (unflagged placeholders) are excluded too. The
-    promptable-mask feature adds ``expression/mask_all|mask_fittable|unmasked|partial``,
-    ``predict_y/masked_ctx|unmasked_ctx`` and ``constants/after_flagged|partial``.
+    task mixes.
     """
     segments = batch.get('task_segments')
     labels = batch.get('labels')
@@ -201,92 +195,21 @@ def _ce_split_metrics(batch: "dict[str, Any]", logits: torch.Tensor,
         if condition_mask is not None:
             splits.append(("complexity/data_cond", 1, conditioned))
             splits.append(("complexity/data_uncond", 1, ~conditioned))
-        hypothesized = rows([v == "hypothesis" for v in complexity_variant])
         prompted = rows([v == "float" for v in complexity_variant])
-        splits.append(("complexity/hypothesized", 1, hypothesized))
         splits.append(("complexity/prompted", 1, prompted))
-    predict_y = batch.get('predict_y')
 
-    # THE ANCHOR (owner request 2026-08-24): expression CE on instances shaped exactly
-    # like the base task -- nothing that precedes the expression informs it (complexity
-    # and noise blocks absent; predict_y and predict_residual absent or in the CONDITIONAL
-    # position, which follows the expression and cannot reach its logits under causal
-    # masking). In a base arm every instance qualifies, so the anchor equals the plain expression CE; across arms it
-    # is the like-for-like main-task curve. It does NOT equalize the data distribution:
-    # arms trained under different noise configs still predict the expression from
-    # different data -- hold the noise setting constant across arms for a clean read.
+    # THE ANCHOR: expression CE on instances shaped exactly like the base task -- nothing that
+    # precedes the expression informs it (no stated complexity). In a base arm every instance
+    # qualifies, so the anchor equals the plain expression CE; across arms it is the like-for-like
+    # main-task curve. It does NOT equalize the data distribution: arms trained under different
+    # noise configs still predict the expression from different data -- hold the noise setting
+    # constant across arms for a clean read.
     complexity_variant_list = batch.get('complexity_variant')
-    mask_mode_list = batch.get('mask_mode')
-    n_placeholders_list = batch.get('n_placeholders')
-    predict_residual = batch.get('predict_residual')
-    noise_variant_list = batch.get('noise_block_variant')
     anchor = rows([
-        (complexity_variant_list is None or complexity_variant_list[i] is None)
-        # a noise block (prompted or hypothesized) precedes the expression and informs it, like complexity
-        and (noise_variant_list is None or noise_variant_list[i] is None)
-        and (predict_y is None or predict_y[i] is None or bool(predict_y[i]["conditional"]))
-        and (predict_residual is None or predict_residual[i] is None
-             or bool(predict_residual[i]["conditional"]))
-        and (mask_mode_list is None or mask_mode_list[i] is None)
-        and (n_placeholders_list is None or int(n_placeholders_list[i]) == 0)
+        complexity_variant_list is None or complexity_variant_list[i] is None
         for i in range(n_rows)
     ])
     splits.append(("expression/anchor", 0, anchor))
-
-    if mask_mode_list is not None:
-        # The promptable-mask circumstances (owner: split metrics for each case): the
-        # expression under each target format, and predict_y under a masked vs
-        # unmasked expression context (a masked context withholds the constants the
-        # conditional variant would otherwise read off the expression).
-        masked_rows = rows([v is not None for v in mask_mode_list])
-        partial_rows = rows([
-            mask_mode_list[i] is None
-            and n_placeholders_list is not None and int(n_placeholders_list[i]) > 0
-            for i in range(n_rows)
-        ])
-        splits.append(("expression/mask_all", 0, rows([v == "all" for v in mask_mode_list])))
-        splits.append(("expression/mask_fittable", 0, rows([v == "fittable" for v in mask_mode_list])))
-        # unmasked excludes partial rows: the four expression circumstances partition
-        # (audit 2026-08-24 -- partial rows counted in both unmasked and partial).
-        splits.append(("expression/unmasked", 0, ~masked_rows & ~partial_rows))
-        if predict_y is not None:
-            # Context is only the expression for the CONDITIONAL variant (the block
-            # follows it); and a partial context withholds constants exactly as a
-            # flagged one does (audit 2026-08-24 -- partial rows contaminated
-            # unmasked_ctx). Unconditional rows live in predict_y/unconditional.
-            conditional_rows = rows([draw is not None and bool(draw["conditional"])
-                                     for draw in predict_y])
-            ctx_masked = masked_rows | partial_rows
-            splits.append(("predict_y/masked_ctx", 2, ctx_masked & conditional_rows))
-            splits.append(("predict_y/unmasked_ctx", 2, ~ctx_masked & conditional_rows))
-        if predict_residual is not None:
-            residual_conditional = rows([draw is not None and bool(draw["conditional"])
-                                         for draw in predict_residual])
-            ctx_masked = masked_rows | partial_rows
-            splits.append(("predict_residual/masked_ctx", 4, ctx_masked & residual_conditional))
-            splits.append(("predict_residual/unmasked_ctx", 4, ~ctx_masked & residual_conditional))
-        if n_placeholders_list is not None:
-            splits.append(("expression/partial", 0, partial_rows))
-            # The infilling block, split by how the placeholders arose: a flagged
-            # (policy-determined) context vs an unflagged partial (random) one.
-            splits.append(("constants/after_flagged", 3, masked_rows))
-            splits.append(("constants/partial", 3, partial_rows))
-
-    if predict_y is not None:
-        conditional = rows([draw is not None and bool(draw["conditional"]) for draw in predict_y])
-        unconditional = rows([draw is not None and not draw["conditional"] for draw in predict_y])
-        splits.append(("predict_y/conditional", 2, conditional))
-        splits.append(("predict_y/unconditional", 2, unconditional))
-
-    if predict_residual is not None:
-        # Prefix and suffix residual are different tasks: the unconditional variant
-        # predicts the displacement with no expression in scope.
-        conditional = rows([draw is not None and bool(draw["conditional"])
-                            for draw in predict_residual])
-        unconditional = rows([draw is not None and not draw["conditional"]
-                              for draw in predict_residual])
-        splits.append(("predict_residual/conditional", 4, conditional))
-        splits.append(("predict_residual/unconditional", 4, unconditional))
 
     # Sums as 0-d device tensors, every split: the caller reads them back in one transfer and
     # drops the splits with no member (the keys emitted are the same as before).

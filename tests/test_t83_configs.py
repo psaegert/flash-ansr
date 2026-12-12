@@ -117,7 +117,7 @@ def test_the_streams_state_three_complexity_forms_and_training_has_distractors()
         block = stream["complexity_block"]
         assert block["forms"] == {"exact": 1, "spread": 1, "bounds": 1}
         assert block["spread"] == block["bounds"] == {"median": 20000, "log_sd": 1.0}
-        assert block["p_hypothesize"] == 0.0   # a control only
+        assert "p_hypothesize" not in block   # the complexity is stated only
     assert train["distractor_block"] == {"p_instance": 0.2, "p_continue": 0.5}
     assert "distractor_block" not in val
     assert "<range>" in _load("tokenizer.yaml")["special_tokens"]

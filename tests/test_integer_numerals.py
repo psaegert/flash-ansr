@@ -209,7 +209,7 @@ class TestTokenizer:
 
 class TestStream:
     def test_targets_carry_no_values_and_no_flags(self, numeral_tokenizer: Tokenizer) -> None:
-        complexity = {"p_present": 0.5, "p_hypothesize": 0.0}
+        complexity = {"p_present": 0.5}
         vocab = list(numeral_tokenizer.vocab)
         with FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, padding="zero",
                               target_dialect="tagged", complexity_block=complexity) as dataset:
@@ -225,18 +225,6 @@ class TestStream:
                     assert not any(token in ("<mask_all>", "<mask_fittable>", "<hypothesize>") for token in tokens)
                     assert not bool(batch["task_mask"][row][tokens.index("<expression>"):].any()), \
                         "the whole body carries loss"
-
-    @pytest.mark.parametrize("block, value", [
-        ("mask_block", {"p_mask_all": 0.0, "p_mask_fittable": 0.0, "p_partial": 0.0, "p_placeheld": 0.5,
-                        "p_predict_constants_flagged": 0.0, "p_predict_constants_partial": 0.0}),
-        ("predict_y_block", {"p_present": 0.3, "p_conditional": 0.5, "min_n_support": 8}),
-        ("complexity_block", {"p_present": 0.4, "p_hypothesize": 0.2}),
-    ])
-    def test_blocks_that_predict_a_number_refuse(self, numeral_tokenizer: Tokenizer, block: str,
-                                                 value: dict) -> None:
-        with pytest.raises(ValueError, match="predicts no number"):
-            FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, padding="zero",
-                             target_dialect="tagged", **{block: value})
 
     def test_the_vocabulary_needs_only_what_a_tagged_target_can_hold(self) -> None:
         """+ - * / are bags in the tagged dialect, so a vocabulary without them streams; one without an operator

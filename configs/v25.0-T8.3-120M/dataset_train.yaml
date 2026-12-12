@@ -75,7 +75,6 @@ target_dialect: 'tagged'
 condition_dropout: 0.1
 complexity_block:
   p_present: 0.4
-  p_hypothesize: 0.0   # stated only: the complexity is a control
   # The stated complexity comes in three forms, a third each (owner 2026-12-05): exact; a mean and a spread (staged
   # run S3: sigma log-normal in simplipy complexity units, median 20,000, log-sd 1); and a [lower, upper] range that
   # contains the true value uniformly, its half-width drawn like sigma (lower bound clipped at 0). The range form is

@@ -3,7 +3,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_task_blocks import _source
+
+from flash_ansr import FlashANSRDataset, get_path
 from flash_ansr.model.flash_ansr_model import FlashANSRModel
+from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.removed import is_off, refuse_removed
 from flash_ansr.utils.generation import SoftmaxSamplingConfig
 
@@ -55,3 +59,43 @@ class TestPromptOptions:
     def test_mask_is_refused(self, mask: str) -> None:
         with pytest.raises(ValueError, match=f"complexity_prefix sets mask='{mask}', but the mask modes.*{PIN}"):
             FlashANSRModel.complexity_prefix(self._model, 40, mask=mask)  # type: ignore[arg-type]
+
+
+@pytest.fixture(scope="module")
+def t83_tokenizer() -> Tokenizer:
+    return Tokenizer.from_config(get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml"))
+
+
+class TestDatasetOptions:
+    @pytest.mark.parametrize("key, value, removed", [
+        ("predict_y_block", {"p_present": 0.3, "p_conditional": 0.5, "min_n_support": 8}, "<predict_y> block.*" + PIN),
+        ("residual_block", {"p_present": 0.3, "p_conditional": 0.5, "min_n_support": 8},
+         "<predict_residual> block.*" + PIN),
+        ("mask_block", {"p_mask_all": 0.05, "p_mask_fittable": 0.05, "p_partial": 0.1, "p_placeheld": 0.5,
+                        "p_predict_constants_flagged": 0.5, "p_predict_constants_partial": 0.9},
+         "mask modes and the <predict_constants> block.*" + PIN),
+        ("noise_block", {"p_present": 0.1, "p_hypothesize": 0.25}, "noise block was removed; no released model"),
+    ])
+    def test_a_removed_block_is_refused(self, t83_tokenizer: Tokenizer, key: str, value: dict, removed: str) -> None:
+        with pytest.raises(ValueError, match=f"FlashANSRDataset sets {key}=.*{removed}"):
+            FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect="tagged",
+                             **{key: value})
+        # the config path refuses before it builds anything
+        with pytest.raises(ValueError, match=f"dataset config sets {key}=.*{removed}"):
+            FlashANSRDataset.from_config({"source": {}, "tokenizer": {}, "padding": "zero", key: value})
+
+    @pytest.mark.parametrize("key", ["predict_y_block", "residual_block", "mask_block", "noise_block"])
+    def test_a_removed_block_written_off_is_ignored(self, t83_tokenizer: Tokenizer, key: str) -> None:
+        with FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect="tagged",
+                              **{key: None}):
+            pass
+
+    def test_hypothesized_complexity_is_refused(self, t83_tokenizer: Tokenizer) -> None:
+        with pytest.raises(ValueError, match=f"complexity_block sets p_hypothesize=0.2, but hypothesized.*{PIN}"):
+            FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect="tagged",
+                             complexity_block={"p_present": 0.4, "p_hypothesize": 0.2})
+
+    def test_a_zero_p_hypothesize_is_ignored(self, t83_tokenizer: Tokenizer) -> None:
+        with FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, padding="zero", target_dialect="tagged",
+                              complexity_block={"p_present": 0.4, "p_hypothesize": 0.0}) as dataset:
+            assert dataset.complexity_block is not None and "p_hypothesize" not in dataset.complexity_block

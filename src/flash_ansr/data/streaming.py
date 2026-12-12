@@ -19,20 +19,9 @@ from symbolic_data.token_ops import tagged_canonical
 from flash_ansr.data.holdout_family import holdout_family_error
 from flash_ansr.data.serialization import (
     COMPACT_CONSTANT_TOKEN,
-    HYPOTHESIS_TOKEN,
-    MASK_MODE_TOKENS,
-    MASKED_CONSTANT_TOKEN,
-    PREDICT_CONSTANTS_END_TOKEN,
-    PREDICT_CONSTANTS_START_TOKEN,
-    PREDICT_RESIDUAL_END_TOKEN,
-    PREDICT_RESIDUAL_START_TOKEN,
     COMPLEXITY_END_TOKEN,
     COMPLEXITY_RANGE_TOKEN,
     COMPLEXITY_START_TOKEN,
-    POINT_END_TOKEN,
-    POINT_START_TOKEN,
-    PREDICT_Y_END_TOKEN,
-    PREDICT_Y_START_TOKEN,
     TARGET_DIALECT_EXPLICIT,
     TARGET_DIALECT_TAGGED,
     serialize_constant_tokens,
@@ -43,20 +32,13 @@ from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils.cpus import available_cores
 from flash_ansr.utils.numeric import NUMERIC_DTYPE_NP
 from flash_ansr.preprocessing import FlashANSRPreprocessor
-from flash_ansr.utils.ieee754 import (
-    IEEE754_END_TOKEN,
-    IEEE754_N_BYTES,
-    IEEE754_SPAN_LENGTH,
-    IEEE754_START_TOKEN,
-    float64_to_byte_tokens,
-)
+from flash_ansr.utils.ieee754 import IEEE754_END_TOKEN, IEEE754_START_TOKEN
 from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, fittable_slots, literal_numerals, mask_literals_positional, numeral_value)
 from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
 from flash_ansr.data.error_bars import problem_bars, rescale_bars
 from flash_ansr.data.missing_values import draw_missing, encoder_view
-from flash_ansr.data.noise_block import NOISE_END_TOKEN, NOISE_START_TOKEN, noise_items
 from flash_ansr.data.distractors import ObservedColumns, draw_distractors, scale_distractors
 from flash_ansr.data.units import UNITS_STATUSES, apply_units
 
@@ -72,10 +54,6 @@ def _tagged_canonical_mode(catalog: object) -> str | None:
 # by these so each task's learning curve is visible on wandb.
 TASK_SEGMENT_EXPRESSION = 0
 TASK_SEGMENT_COMPLEXITY = 1
-TASK_SEGMENT_PREDICT_Y = 2
-TASK_SEGMENT_PREDICT_CONSTANTS = 3
-TASK_SEGMENT_PREDICT_RESIDUAL = 4
-TASK_SEGMENT_NOISE = 5
 
 
 def draw_condition_mask(rng: np.random.Generator, condition_dropout: float) -> bool:
@@ -110,13 +88,9 @@ class WorkerConfig:
     unconditional_prob: float = 0.0
     target_dialect: str = TARGET_DIALECT_EXPLICIT
     complexity_block: dict[str, Any] | None = None
-    predict_y_block: dict[str, Any] | None = None
-    residual_block: dict[str, Any] | None = None
-    mask_block: dict[str, Any] | None = None
     units_block: dict[str, Any] | None = None
     distractor_block: dict[str, Any] | None = None
     error_bars: bool = False
-    noise_block: dict[str, Any] | None = None
     absent_inputs: str = "nan_bits"
     missing_values: dict[str, float] | None = None
     #: ``(seed, worker index)`` for a reproducible stream; ``None`` draws fresh entropy.
@@ -143,13 +117,9 @@ class SharedMemoryWorkerPool:
         padding: Literal["random", "zero"],
         target_dialect: str = TARGET_DIALECT_EXPLICIT,
         complexity_block: dict[str, Any] | None = None,
-        predict_y_block: dict[str, Any] | None = None,
-        residual_block: dict[str, Any] | None = None,
-        mask_block: dict[str, Any] | None = None,
         units_block: dict[str, Any] | None = None,
         distractor_block: dict[str, Any] | None = None,
         error_bars: bool = False,
-        noise_block: dict[str, Any] | None = None,
         absent_inputs: str = "nan_bits",
         missing_values: dict[str, float] | None = None,
     ) -> None:
@@ -158,9 +128,6 @@ class SharedMemoryWorkerPool:
         self.padding = padding
         self.target_dialect = target_dialect
         self.complexity_block = complexity_block
-        self.predict_y_block = predict_y_block
-        self.residual_block = residual_block
-        self.mask_block = mask_block
         self.units_block = units_block
         self.distractor_block = distractor_block
         # Error bars (owner 2026-12-05): per point, the lower and upper bar of every input column and of y, NaN where a
@@ -170,8 +137,6 @@ class SharedMemoryWorkerPool:
         # of the inputs only, when the buffer is written; every target is computed from the complete data.
         self.absent_inputs = absent_inputs
         self.missing_values = missing_values
-        # The noise block (owner 2026-12-05; flash_ansr.data.noise_block): prompted or hypothesized like complexity.
-        self.noise_block = noise_block
 
         self._shms: dict[str, shared_memory.SharedMemory] = {}
         self.buffers: dict[str, np.ndarray] = {}
@@ -260,15 +225,6 @@ class SharedMemoryWorkerPool:
                 "shape": (self.pool_size, batch_size, max_n_support),
                 "dtype": np.float32,
             },
-            "residual": {
-                # per-point y_observed - f(x): what the residual head predicts. Exactly zero
-                # everywhere when the source runs without a noise spec (y_noisy IS y_clean),
-                # which is the correct target, not a missing one. Stored RAW and unscaled --
-                # any ruler is a train-side choice (see Trainer.residual_scale), so the buffer
-                # never bakes one in.
-                "shape": (self.pool_size, batch_size, max_n_support),
-                "dtype": NUMERIC_DTYPE_NP,
-            },
             "data_attn_mask": {
                 "shape": (self.pool_size, batch_size, max_n_support),
                 "dtype": np.float32,
@@ -321,13 +277,9 @@ class SharedMemoryWorkerPool:
             unconditional_prob=unconditional_prob,
             target_dialect=self.target_dialect,
             complexity_block=self.complexity_block,
-            predict_y_block=self.predict_y_block,
-            residual_block=self.residual_block,
-            mask_block=self.mask_block,
             units_block=self.units_block,
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
-            noise_block=self.noise_block,
             absent_inputs=self.absent_inputs,
             missing_values=self.missing_values,
         )
@@ -459,10 +411,6 @@ def _producer_worker(
     simplipy_engine = catalog.simplipy_engine
     variables = catalog.variables
 
-    masked_constant_id = (int(tokenizer[MASKED_CONSTANT_TOKEN])
-
-                          if MASKED_CONSTANT_TOKEN in tokenizer else -1)
-
     bos_token_id = tokenizer["<bos>"]
     eos_token_id = tokenizer["<eos>"]
     has_expression_wrappers = "<expression>" in tokenizer and "</expression>" in tokenizer
@@ -485,15 +433,9 @@ def _producer_worker(
     # is permissive-canonical in the tagged dialect too. Catalogs without the knob
     # (curated pools) resolve to None = the engine's default mode, the historical call.
     tagged_canon_mode = _tagged_canonical_mode(catalog)
-    # Task blocks: <complexity> conditioning/prediction and <predict_y> auxiliary
-    # blocks (validated at dataset init: mixed constants + wrapper/block tokens present).
-    # The harness owns the grammar; the model owns the content: every opener / format
-    # selector / <float> value position is loss-masked (task_mask True), supervision
-    # lands on content bytes and closing tags only.
+    # The task block: the stated <complexity> (validated at dataset init: wrapper and block tokens present).
+    # It is given, not predicted: every position of it is loss-masked (task_mask True).
     complexity_cfg = worker_config.complexity_block
-    mask_cfg = worker_config.mask_block
-    predict_y_cfg = worker_config.predict_y_block
-    residual_cfg = worker_config.residual_block
     # Units augmentation (owner rulings 2026-10-08/09): a change of units along the law's own dimensional
     # symmetry, applied to the data and the target's literal VALUES after the u-space draw (noise and
     # outliers included) and before unused columns are zeroed; the target's tokens never change. A re-valued
@@ -512,12 +454,8 @@ def _producer_worker(
             return bool(catalog.is_held_out(list(simplipy_engine.to_prefix(list(tokens))), [],
                                             assume_canonical=False))
         held_out_fn = _held_out
-    # The residual block needs a noise mixture to have anything to predict: without one
-    # y_encoder IS y_clean and every target is exactly 0.0.
     noise_spec = getattr(source, "noise_spec", None)
-    noise_cfg = worker_config.noise_block
-    task_blocks_on = (complexity_cfg is not None or predict_y_cfg is not None
-                      or mask_cfg is not None or residual_cfg is not None or noise_cfg is not None)
+    task_blocks_on = complexity_cfg is not None
 
     if "<expression>" in tokenizer and "</expression>" not in tokenizer:
         warnings.warn(
@@ -571,7 +509,6 @@ def _producer_worker(
             data_attn_mask_batch = pools["data_attn_mask"][slot_idx]
             outlier_mask_batch = pools["outlier_mask"][slot_idx]
             err_tensors_batch = pools["err_tensors"][slot_idx] if worker_config.error_bars else None
-            residual_batch = pools["residual"][slot_idx]
             input_ids_batch = pools["input_ids"][slot_idx]
 
             constants_batch = []
@@ -601,7 +538,7 @@ def _producer_worker(
                 y_encoder = problem.y_support_noisy
                 outlier_mask = problem.outlier_mask_support
                 # Errors in x (structure x shape noise model): the encoder sees the OBSERVED inputs, while the clean
-                # x_support stays the inputs the clean y belongs to (predict_y's query, the units check). None <=> x
+                # x_support stays the inputs the clean y belongs to (the units check). None <=> x
                 # was not noised. Bars: (n, d + 1, 2), NaN where a coordinate carries none.
                 x_noisy = getattr(problem, "x_support_noisy", None)
                 x_noisy = None if x_noisy is None else np.array(x_noisy, dtype=np.float64, copy=True)
@@ -709,8 +646,7 @@ def _producer_worker(
                             bars[:, k] = np.nan
 
                 # The columns the encoder sees (the law's own and its distractors) and, with the missing-value
-                # prior, which of their values it does not see. Drawn here, on the complete rows; rows the task
-                # blocks remove below are removed from the mask too.
+                # prior, which of their values it does not see. Drawn here, on the complete rows.
                 visible_columns: list[int] = []
                 missing: np.ndarray | None = None
                 if absent_as_nan:
@@ -720,53 +656,12 @@ def _producer_worker(
                         missing = draw_missing(x_support.shape[0], x_support.shape[1], visible_columns, worker_rng,
                                                missing_cfg)
 
-                # Drawn BEFORE the task blocks: an unconditioned (condition-dropout) instance
-                # still gets a predict_y block, but pinned to the SUFFIX so the expression is in
-                # scope -- see the placement comment below. The worker rng is entropy-seeded, so
-                # moving this draw ahead of serialization changes no reproducibility contract.
+                # Drawn BEFORE the task blocks, so a seeded stream draws in the same order.
                 condition_mask_value: bool | None = None
                 if unconditional_prob > 0.0:
                     condition_mask_value = draw_condition_mask(worker_rng, unconditional_prob)
 
-                # Promptable-mask machinery. Every decision is PER SLOT over the tagged
-                # canonical's literal sites -- exactly the slots the byte serialization
-                # fills -- so the placeheld values stay recoverable for the
-                # <predict_constants> block.
-                #
-                #   flag 'all'       -> every slot placeheld (deterministic).
-                #   flag 'fittable'  -> simplipy's mask_fittable per slot (deterministic).
-                #   unflagged partial-> per-slot three-way draw (random harness choice).
-                #
-                # The flag is an EMISSION-FORMAT directive: under a flag the placeholder
-                # pattern is policy-determined and the placeholders are supervised; in a
-                # partial instance the pattern is a random draw, so the placeholders are
-                # context-only (loss-masked below). Either half without the other would
-                # train noise or unlearn masked emission.
-                mask_mode: str | None = None
-                partial_instance = False
                 n_slots = len(literals)
-                placeheld: list[bool] = [False] * n_slots
-                if mask_cfg is not None:
-                    mask_draw = worker_rng.random()
-                    if mask_draw < float(mask_cfg["p_mask_all"]):
-                        mask_mode = "all"
-                        placeheld = [True] * n_slots
-                    elif mask_draw < float(mask_cfg["p_mask_all"]) + float(mask_cfg["p_mask_fittable"]):
-                        mask_mode = "fittable"
-                        placeheld = fittable_slots(
-                            simplipy_engine,
-                            target_expression if tagged_targets else expression)
-                        assert len(placeheld) == n_slots, "slot alignment broke"
-                    elif n_slots > 0 and worker_rng.random() < float(mask_cfg["p_partial"]):
-                        partial_instance = True
-                        placeheld = [bool(worker_rng.random() < float(mask_cfg["p_placeheld"]))
-                                     for _ in range(n_slots)]
-                # Placeholders are positional and naive: each placeheld literal site
-                # becomes a <constant> for the model to predict, and that site's value is
-                # the block's ground truth. A structurally spelled rational contributes one
-                # slot per literal, so `3 / 2` masks to `<constant> / <constant>` and trains
-                # as two predictions.
-                placeheld_values = [float(v) for v, ph in zip(literals, placeheld) if ph]
 
                 if numeral_format:
                     # The one target format: simplipy's mask_fittable per slot, structural numbers spelled from
@@ -791,13 +686,6 @@ def _producer_worker(
                     serialized_tokens, body_numeric, n_out_of_set = serialize_numeral_tokens(
                         skeleton, spelled_numerals)
                     n_numerals_out_of_set += n_out_of_set
-                elif any(placeheld):
-                    # Placeholders ARE simplipy's <constant>: the serializer's
-                    # None entries keep them, value entries fill the kept slots.
-                    constants_opt: list[float | None] = [
-                        None if ph else float(v) for v, ph in zip(literals, placeheld)]
-                    serialized_tokens, body_numeric = serialize_constant_tokens(
-                        skeleton, constants_opt)
                 else:
                     # Raises on non-finite constants: the generator must never emit them.
                     serialized_tokens, body_numeric = serialize_constant_tokens(
@@ -808,137 +696,82 @@ def _producer_worker(
                     if body_numeric is not None:
                         body_numeric = [float("nan"), *body_numeric, float("nan")]
 
-                # ---- v24 task blocks ------------------------------------------------------
+                # ---- the stated complexity -------------------------------------------------
                 # Attached only within the sequence budget: an over-budget block is SKIPPED
-                # (counted, never silent) rather than dropping the instance, so the blocks
-                # add ZERO truncation pressure -- the expression prior's truncation shaping
-                # stays exactly what it is without the features.
+                # (counted, never silent) rather than dropping the instance, so the block
+                # adds ZERO truncation pressure.
                 complexity_draw: dict[str, Any] | None = None
-                noise_block_variant: str | None = None
-                noise_block_items: list | None = None
-                predict_y_draw: dict[str, Any] | None = None
-                residual_draw: dict[str, Any] | None = None
                 task_mask: list[bool] | None = None
                 task_segments: list[int] | None = None
                 block_order: dict[str, list[str]] | None = None
-                predict_constants_draw: dict[str, Any] | None = None
                 if task_blocks_on:
                     budget = max_seq_len - (len(tokens_to_encode) + 2)  # <bos> ... <eos>
-                    # Blocks are built as ELEMENTS and assembled at the end (owner
-                    # ruling 2026-08-24): truly commutative prefix elements are PERMUTED
-                    # per instance so none welds to a position; the hypothesis element is
-                    # pinned LAST (from the flag on, the pen is the model's until
-                    # <expression>); the two suffix blocks swap 50/50. The drawn order is
-                    # recorded in metadata for later splits.
-                    # element = (name, tokens, numeric, masked, segments)
+                    # Blocks are built as ELEMENTS and assembled at the end: the prefix elements are
+                    # PERMUTED per instance so none welds to a position. The drawn order is recorded in
+                    # metadata. element = (name, tokens, numeric, masked, segments)
                     prefix_elements: list[tuple] = []
-                    # every hypothesized block, in their fixed order: the noise model, then complexity
-                    hypothesis_elements: list[tuple] = []
-                    suffix_elements: list[tuple] = []
 
-                    if mask_mode is not None and budget < 1:
-                        # No room for even the flag (audit 2026-08-24): emitting the
-                        # masked body flag-less would violate flag <=> format, and
-                        # letting truncation cut the wrapper emitted broken rows.
-                        n_dropped_truncation += 1
-                        continue
-                    if mask_mode is not None:
-                        # The emission-format directive: harness-owned, never supervised.
-                        prefix_elements.append(("mask_flag", [MASK_MODE_TOKENS[mask_mode]],
-                                                [float("nan")], [True],
-                                                [TASK_SEGMENT_EXPRESSION]))
-                        budget -= 1
-
-                    complexity_mode = None
+                    with_complexity = False
                     if complexity_cfg is not None:
-                        # Three-way instance draw (priors pinned in the config): hypothesis
-                        # mode / prompted block / absent.
-                        mode_draw = worker_rng.random()
-                        if mode_draw < float(complexity_cfg["p_hypothesize"]):
-                            complexity_mode = "hypothesis"
-                        elif mode_draw < float(complexity_cfg["p_hypothesize"]) + float(complexity_cfg["p_present"]):
-                            complexity_mode = "prompted"
-                    if complexity_mode is not None:
-                        assert complexity_cfg is not None  # complexity_mode implies the config
+                        # One instance draw (prior pinned in the config): stated or absent.
+                        with_complexity = bool(worker_rng.random() < float(complexity_cfg["p_present"]))
+                    if with_complexity:
+                        assert complexity_cfg is not None  # a stated complexity implies the config
                         # mu of the MASKED target (a <constant> prices one symbol unit): the
                         # only complexity a user can state at inference without knowing the
                         # constants. complexity() measures the canonical form, so the target
                         # dialect does not matter. Exact in float64 (mu < 2**53 with room to spare).
                         mu = int(simplipy_engine.complexity(list(skeleton)))
-                        if complexity_mode == "hypothesis":
-                            # The harness-inserted flag LICENSES self-initiated property
-                            # blocks: the flag itself is never supervised (only the harness
-                            # may utter it), but everything after it -- opener, format
-                            # selector, bytes, closers -- is the model's own hypothesis
-                            # and carries loss.
-                            # The flag is NOT part of this block: it is the BOUNDARY, emitted
-                            # once (below) after every given element. Everything from it to
-                            # </expression> is the model's, so the opener carries loss too.
-                            block_tokens = [COMPLEXITY_START_TOKEN, IEEE754_START_TOKEN,
-                                            *float64_to_byte_tokens(float(mu)),
-                                            IEEE754_END_TOKEN, COMPLEXITY_END_TOKEN]
-                            block_numeric = [float("nan")] * len(block_tokens)
-                            block_masked = [False] * len(block_tokens)
-                            variant = "hypothesis"
+                        # The caller states the complexity, so it is compact and entirely harness-owned.
+                        # The stated form: exact, (mean, spread) or a [lower, upper] range,
+                        # mixed by complexity_block.forms (FlashANSRDataset fills it in for every config).
+                        forms = complexity_cfg.get("forms") or (
+                            {"spread": 1.0} if complexity_cfg.get("spread") is not None else {"exact": 1.0})
+                        form_draw, form = float(worker_rng.random()), None
+                        for form_name in ("exact", "spread", "bounds"):
+                            if form_name in forms:
+                                form = form_name
+                                form_draw -= float(forms[form_name])
+                                if form_draw < 0.0:
+                                    break
+                        if form == "exact":
+                            block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
+                            block_numeric = [float("nan"), float(mu), float("nan")]
+                            block_masked = [True, True, True]
+                            variant = "float"
+                        elif form == "spread":
+                            # A mean and a spread (owner rulings 2026-11-13): the caller states roughly
+                            # where the complexity lies, sigma log-normal in complexity units, the stated
+                            # mean mu + sigma * eps. sigma -> 0 is the exact statement.
+                            spread_cfg = complexity_cfg["spread"]
+                            complexity_sigma = float(spread_cfg["median"]) * math.exp(
+                                float(spread_cfg["log_sd"]) * float(worker_rng.standard_normal()))
+                            complexity_stated = float(mu) + complexity_sigma * float(worker_rng.standard_normal())
+                            block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPACT_CONSTANT_TOKEN,
+                                            COMPLEXITY_END_TOKEN]
+                            block_numeric = [float("nan"), complexity_stated, complexity_sigma, float("nan")]
+                            block_masked = [True, True, True, True]
+                            variant = "spread"
                         else:
-                            # PROMPTED: the caller states the complexity, so it is compact and
-                            # entirely harness-owned. The bytes spelling belongs to the
-                            # hypothesis circumstance alone (owner ruling 2026-08-27).
-                            # The stated form (owner 2026-12-05): exact, (mean, spread) or a [lower, upper] range,
-                            # mixed by complexity_block.forms (FlashANSRDataset fills it in for every config).
-                            forms = complexity_cfg.get("forms") or (
-                                {"spread": 1.0} if complexity_cfg.get("spread") is not None else {"exact": 1.0})
-                            form_draw, form = float(worker_rng.random()), None
-                            for form_name in ("exact", "spread", "bounds"):
-                                if form_name in forms:
-                                    form = form_name
-                                    form_draw -= float(forms[form_name])
-                                    if form_draw < 0.0:
-                                        break
-                            if form == "exact":
-                                block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
-                                block_numeric = [float("nan"), float(mu), float("nan")]
-                                block_masked = [True, True, True]
-                                variant = "float"
-                            elif form == "spread":
-                                # A mean and a spread (owner rulings 2026-11-13): the caller states roughly
-                                # where the complexity lies, sigma log-normal in complexity units, the stated
-                                # mean mu + sigma * eps. sigma -> 0 is the exact statement.
-                                spread_cfg = complexity_cfg["spread"]
-                                complexity_sigma = float(spread_cfg["median"]) * math.exp(
-                                    float(spread_cfg["log_sd"]) * float(worker_rng.standard_normal()))
-                                complexity_stated = float(mu) + complexity_sigma * float(worker_rng.standard_normal())
-                                block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPACT_CONSTANT_TOKEN,
-                                                COMPLEXITY_END_TOKEN]
-                                block_numeric = [float("nan"), complexity_stated, complexity_sigma, float("nan")]
-                                block_masked = [True, True, True, True]
-                                variant = "spread"
-                            else:
-                                # A range (owner 2026-12-05): the true complexity lies uniformly inside
-                                # [lower, upper]; the half-width is log-normal like the spread. The lower bound is
-                                # clipped at 0 (no complexity is negative), so "at most upper" is a range too.
-                                bounds_cfg = complexity_cfg["bounds"]
-                                half_width = float(bounds_cfg["median"]) * math.exp(
-                                    float(bounds_cfg["log_sd"]) * float(worker_rng.standard_normal()))
-                                complexity_low = float(mu) - 2.0 * half_width * float(worker_rng.random())
-                                complexity_high = complexity_low + 2.0 * half_width
-                                complexity_low = max(complexity_low, 0.0)
-                                block_tokens = [COMPLEXITY_START_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPACT_CONSTANT_TOKEN,
-                                                COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
-                                block_numeric = [float("nan"), float("nan"), complexity_low, complexity_high,
-                                                 float("nan")]
-                                block_masked = [True] * 5
-                                variant = "bounds"
-                        # +1 for the standalone <hypothesize> boundary this variant needs.
-                        need = len(block_tokens) + (1 if variant == "hypothesis" else 0)
-                        if need <= budget:
-                            budget -= need
-                            element = ("complexity", block_tokens, block_numeric, block_masked,
-                                       [TASK_SEGMENT_COMPLEXITY] * len(block_tokens))
-                            if variant == "hypothesis":
-                                hypothesis_elements.append(element)
-                            else:
-                                prefix_elements.append(element)
+                            # A range (owner 2026-12-05): the true complexity lies uniformly inside
+                            # [lower, upper]; the half-width is log-normal like the spread. The lower bound is
+                            # clipped at 0 (no complexity is negative), so "at most upper" is a range too.
+                            bounds_cfg = complexity_cfg["bounds"]
+                            half_width = float(bounds_cfg["median"]) * math.exp(
+                                float(bounds_cfg["log_sd"]) * float(worker_rng.standard_normal()))
+                            complexity_low = float(mu) - 2.0 * half_width * float(worker_rng.random())
+                            complexity_high = complexity_low + 2.0 * half_width
+                            complexity_low = max(complexity_low, 0.0)
+                            block_tokens = [COMPLEXITY_START_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPACT_CONSTANT_TOKEN,
+                                            COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
+                            block_numeric = [float("nan"), float("nan"), complexity_low, complexity_high,
+                                             float("nan")]
+                            block_masked = [True] * 5
+                            variant = "bounds"
+                        if len(block_tokens) <= budget:
+                            budget -= len(block_tokens)
+                            prefix_elements.append(("complexity", block_tokens, block_numeric, block_masked,
+                                                    [TASK_SEGMENT_COMPLEXITY] * len(block_tokens)))
                             complexity_draw = {"mu": mu, "variant": variant}
                             if variant == "spread":
                                 complexity_draw.update(stated=complexity_stated, sigma=complexity_sigma)
@@ -947,265 +780,24 @@ def _producer_worker(
                         else:
                             n_skipped_task_blocks += 1
 
-                    # The noise block (owner 2026-12-05): the noise model that generated the data, from the
-                    # problem's realized draw. Three-way draw like complexity: hypothesized (after the licence,
-                    # spelled in bytes, supervised), prompted (compact, harness-owned) or absent. Outliers are not
-                    # in it: the outlier head's pre-pass is their hypothesis.
-                    noise_mode = None
-                    if noise_cfg is not None:
-                        mode_draw = worker_rng.random()
-                        if mode_draw < float(noise_cfg["p_hypothesize"]):
-                            noise_mode = "hypothesis"
-                        elif mode_draw < float(noise_cfg["p_hypothesize"]) + float(noise_cfg["p_present"]):
-                            noise_mode = "prompted"
-                    if noise_mode is not None:
-                        items = noise_items(problem.noise, variables)
-                        if items is None:
-                            n_skipped_task_blocks += 1
-                        else:
-                            hypothesized = noise_mode == "hypothesis"
-                            block_tokens, block_numeric = [NOISE_START_TOKEN], [float("nan")]
-                            for token, value in items:
-                                if token is not None:
-                                    block_tokens.append(token)
-                                    block_numeric.append(float("nan"))
-                                elif hypothesized:
-                                    span = [IEEE754_START_TOKEN, *float64_to_byte_tokens(float(value)),
-                                            IEEE754_END_TOKEN]
-                                    block_tokens += span
-                                    block_numeric += [float("nan")] * len(span)
-                                else:
-                                    block_tokens.append(COMPACT_CONSTANT_TOKEN)
-                                    block_numeric.append(float(value))
-                            block_tokens.append(NOISE_END_TOKEN)
-                            block_numeric.append(float("nan"))
-                            # +1 for the <hypothesize> boundary unless a hypothesized complexity already paid for it
-                            need = len(block_tokens) + (1 if hypothesized and not hypothesis_elements else 0)
-                            if need <= budget:
-                                budget -= need
-                                element = ("noise", block_tokens, block_numeric,
-                                           [not hypothesized] * len(block_tokens),
-                                           [TASK_SEGMENT_NOISE] * len(block_tokens))
-                                if hypothesized:
-                                    hypothesis_elements.insert(0, element)
-                                else:
-                                    prefix_elements.append(element)
-                                noise_block_variant = noise_mode
-                                # {token, value} records: one Arrow type, so compile()/save() can store them
-                                noise_block_items = [{"token": t, "value": v} for t, v in items]
-                            else:
-                                n_skipped_task_blocks += 1
-
-                    if (predict_y_cfg is not None
-                            and x_support.shape[0] >= int(predict_y_cfg["min_n_support"])
-                            and worker_rng.random() < float(predict_y_cfg["p_present"])):
-                        n_dims = x_support.shape[1]
-                        if 4 + n_dims + IEEE754_SPAN_LENGTH <= budget:
-                            # Prior-exactness: the held-out point is one of the ALREADY-ACCEPTED
-                            # support rows (box acceptance is untouched), never an extra draw;
-                            # y* is the CLEAN value -- the task supervises the function, not the
-                            # noise. Full precision: no narrowing, no tail zeroing.
-                            j = int(worker_rng.integers(x_support.shape[0]))
-                            point = x_support[j].astype(NUMERIC_DTYPE_NP)
-                            y_star = float(y_support[j].reshape(-1)[0])
-                            # Placement decides WHAT the model may condition on:
-                            #   suffix (after </expression>) -> the data AND the expression;
-                            #   prefix (before <expression>) -> the data alone.
-                            # On an UNCONDITIONED instance the encoder memory is nulled, so the
-                            # suffix form becomes "evaluate this expression at x*" -- function
-                            # evaluation, a well-posed task that grounds the expression tokens
-                            # semantically. Only the PREFIX form would be ill-posed there (nulled
-                            # memory and no expression = nothing to condition on), so the block is
-                            # pinned to the suffix rather than dropped (owner ruling 2026-08-26,
-                            # overturning the earlier blanket exclusion).
-                            conditional = (
-                                True if condition_mask_value is False
-                                else bool(worker_rng.random() < float(predict_y_cfg["p_conditional"])))
-                            x_support = np.delete(x_support, j, axis=0)
-                            y_support = np.delete(y_support, j, axis=0)
-                            y_encoder = np.delete(y_encoder, j, axis=0)
-                            if outlier_mask is not None:
-                                outlier_mask = np.delete(outlier_mask, j, axis=0)
-                            if x_noisy is not None:
-                                x_noisy = np.delete(x_noisy, j, axis=0)
-                            if bars is not None:
-                                bars = np.delete(bars, j, axis=0)
-                            if missing is not None:
-                                missing = np.delete(missing, j, axis=0)
-                            block_tokens = [PREDICT_Y_START_TOKEN, POINT_START_TOKEN]
-                            block_numeric = [float("nan"), float("nan")]
-                            block_masked = [True, True]
-                            for value in point:
-                                block_tokens.append(COMPACT_CONSTANT_TOKEN)
-                                block_numeric.append(float(value))
-                                block_masked.append(True)
-                            block_tokens += [POINT_END_TOKEN, IEEE754_START_TOKEN,
-                                             *float64_to_byte_tokens(y_star),
-                                             IEEE754_END_TOKEN, PREDICT_Y_END_TOKEN]
-                            block_numeric += [float("nan")] * (4 + IEEE754_N_BYTES)
-                            block_masked += [True, True, *[False] * IEEE754_N_BYTES, False, False]
-                            budget -= len(block_tokens)
-                            element = ("predict_y", block_tokens, block_numeric, block_masked,
-                                       [TASK_SEGMENT_PREDICT_Y] * len(block_tokens))
-                            if conditional:
-                                suffix_elements.append(element)
-                            else:
-                                prefix_elements.append(element)
-                            predict_y_draw = {"x": point.tolist(), "y": y_star, "conditional": conditional}
-                        else:
-                            n_skipped_task_blocks += 1
-
-                    # <predict_constants> (owner rulings 2026-08-24): conditional on >= 1
-                    # placeholder, p < 1 in both circumstances so both the plain ending and
-                    # the harness-opened continuation stay in-distribution. One span per
-                    # placeholder, POSITIONAL order -- the binding needs no indices, and a
-                    # fixed constant is simply spelled inline in the expression instead.
-                    # Loss discipline as everywhere: openers force-fed, bytes and closing
-                    # tags are the model's.
-                    if (placeheld_values and mask_cfg is not None
-                            and condition_mask_value is not False):
-                        # Same doctrine as predict_y (audit 2026-08-24): supervising
-                        # constant values against a NULLED memory is a nonsense task.
-                        p_block = float(mask_cfg["p_predict_constants_flagged"]
-                                        if mask_mode is not None
-                                        else mask_cfg["p_predict_constants_partial"])
-                        if worker_rng.random() < p_block:
-                            need = 2 + len(placeheld_values) * IEEE754_SPAN_LENGTH
-                            if need <= budget:
-                                budget -= need
-                                block_tokens = [PREDICT_CONSTANTS_START_TOKEN]
-                                block_numeric = [float("nan")]
-                                block_masked = [True]
-                                for value in placeheld_values:
-                                    block_tokens += [IEEE754_START_TOKEN,
-                                                     *float64_to_byte_tokens(float(value)),
-                                                     IEEE754_END_TOKEN]
-                                    block_numeric += [float("nan")] * IEEE754_SPAN_LENGTH
-                                    block_masked += [True, *[False] * IEEE754_N_BYTES, False]
-                                block_tokens.append(PREDICT_CONSTANTS_END_TOKEN)
-                                block_numeric.append(float("nan"))
-                                block_masked.append(False)
-                                suffix_elements.append((
-                                    "predict_constants", block_tokens, block_numeric, block_masked,
-                                    [TASK_SEGMENT_PREDICT_CONSTANTS] * len(block_tokens)))
-                                predict_constants_draw = {"values": list(placeheld_values)}
-                            else:
-                                n_skipped_task_blocks += 1
-
-                    # <predict_residual>: the displacement between what was OBSERVED at a
-                    # point and what the law predicts there. Four things it must NOT copy
-                    # from predict_y, each of which silently ruins the task:
-                    #
-                    #  1. The point is NOT held out. The target is y_observed(x*) - f(x*),
-                    #     and y_observed reaches the model only through the encoder. Delete
-                    #     the row and the target becomes a single unobserved noise draw
-                    #     whose irreducible loss is the noise entropy, forever. Kept in, the
-                    #     task is "infer f from the data, report the displacement at a point
-                    #     you can observe" -- and that is not a lookup, since retrieving y*
-                    #     at a specific x* out of pooled set-encoder memory is real work.
-                    #  2. It is DROPPED on an unconditioned instance, never suffix-pinned.
-                    #     predict_y survives there because with the expression it degenerates
-                    #     to function evaluation, which is well posed. The residual has no
-                    #     such fallback: with nulled memory y_observed is unreachable in
-                    #     BOTH placements.
-                    #  3. It requires a noise mixture. Without one y_encoder IS y_clean, the
-                    #     residual is identically 0.0, and the block teaches only "emit eight
-                    #     zero bytes".
-                    #  4. It picks from what predict_y LEFT. predict_y deletes its row above;
-                    #     drawing before that would let the two race for the same point.
-                    #  5. Not under errors in the law's inputs: the point is shown as observed, x_obs, but the
-                    #     residual y_obs - f(x_true) differs from the computable y_obs - f(x_obs) by an unobservable
-                    #     f(x_true) - f(x_obs) -- the irreducible loss of 1. (Errors on distractors are harmless.)
-                    law_columns = [k for k, name in enumerate(variables[:x_support.shape[1]]) if name in set(skeleton)]
-                    x_noise_on_law = x_noisy is not None and not np.array_equal(
-                        x_noisy[:, law_columns], x_support[:, law_columns])
-                    if (residual_cfg is not None
-                            and noise_spec is not None
-                            and not x_noise_on_law
-                            and condition_mask_value is not False
-                            and x_support.shape[0] >= int(residual_cfg["min_n_support"])
-                            and worker_rng.random() < float(residual_cfg["p_present"])):
-                        n_dims = x_support.shape[1]
-                        # The point is shown in full, so it is one whose inputs the encoder sees in full too.
-                        complete_rows = (np.arange(x_support.shape[0]) if missing is None
-                                         else np.flatnonzero(~missing.any(axis=1)))
-                        if 4 + n_dims + IEEE754_SPAN_LENGTH <= budget and len(complete_rows):
-                            j = int(complete_rows[worker_rng.integers(len(complete_rows))])
-                            # the point as the model SEES it (observed inputs under errors in x)
-                            point = (x_support if x_noisy is None else x_noisy)[j].astype(NUMERIC_DTYPE_NP)
-                            # Differenced in the ENCODER's dtype, so the target is exactly
-                            # the displacement present in the data the model sees.
-                            residual_value = float(
-                                np.asarray(y_encoder[j], dtype=NUMERIC_DTYPE_NP).reshape(-1)[0]
-                                - np.asarray(y_support[j], dtype=NUMERIC_DTYPE_NP).reshape(-1)[0])
-                            if math.isfinite(residual_value):
-                                conditional = bool(worker_rng.random() < float(residual_cfg["p_conditional"]))
-                                block_tokens = [PREDICT_RESIDUAL_START_TOKEN, POINT_START_TOKEN]
-                                block_numeric = [float("nan"), float("nan")]
-                                block_masked = [True, True]
-                                for value in point:
-                                    block_tokens.append(COMPACT_CONSTANT_TOKEN)
-                                    block_numeric.append(float(value))
-                                    block_masked.append(True)
-                                block_tokens += [POINT_END_TOKEN, IEEE754_START_TOKEN,
-                                                 *float64_to_byte_tokens(residual_value),
-                                                 IEEE754_END_TOKEN, PREDICT_RESIDUAL_END_TOKEN]
-                                block_numeric += [float("nan")] * (4 + IEEE754_N_BYTES)
-                                block_masked += [True, True, *[False] * IEEE754_N_BYTES, False, False]
-                                budget -= len(block_tokens)
-                                element = ("predict_residual", block_tokens, block_numeric, block_masked,
-                                           [TASK_SEGMENT_PREDICT_RESIDUAL] * len(block_tokens))
-                                if conditional:
-                                    suffix_elements.append(element)
-                                else:
-                                    prefix_elements.append(element)
-                                residual_draw = {"x": point.tolist(), "residual": residual_value,
-                                                 "conditional": conditional}
-                        else:
-                            n_skipped_task_blocks += 1
-
                     if len(prefix_elements) > 1:
                         prefix_elements = [prefix_elements[int(k)]
                                            for k in worker_rng.permutation(len(prefix_elements))]
-                    if hypothesis_elements:
-                        # THE BOUNDARY (owner ruling 2026-08-27). Everything before it is
-                        # given -- fixed, compact, harness-owned -- and may not recur after
-                        # it; everything after it is the model's, spelled in bits. It is a
-                        # marker of its own, not part of any block, so it carries no task
-                        # segment: with a second hypothesizable property the flag is uttered
-                        # ONCE and licenses the whole run that follows.
-                        prefix_elements.append(("hypothesize", [HYPOTHESIS_TOKEN], [float("nan")],
-                                                [True], [TASK_SEGMENT_EXPRESSION]))
-                        prefix_elements.extend(hypothesis_elements)
-                    if len(suffix_elements) > 1 and worker_rng.random() < 0.5:
-                        suffix_elements.reverse()
-                    block_order = {"prefix": [e[0] for e in prefix_elements],
-                                   "suffix": [e[0] for e in suffix_elements]}
+                    # No block follows the expression; the recorded order keeps its "suffix" list for its readers.
+                    block_order = {"prefix": [e[0] for e in prefix_elements], "suffix": []}
 
                     prefix_tokens = [t for e in prefix_elements for t in e[1]]
                     prefix_numeric = [v for e in prefix_elements for v in e[2]]
                     prefix_masked = [m for e in prefix_elements for m in e[3]]
                     prefix_segments = [g for e in prefix_elements for g in e[4]]
-                    suffix_tokens = [t for e in suffix_elements for t in e[1]]
-                    suffix_numeric = [v for e in suffix_elements for v in e[2]]
-                    suffix_masked = [m for e in suffix_elements for m in e[3]]
-                    suffix_segments = [g for e in suffix_elements for g in e[4]]
 
-                    if prefix_tokens or suffix_tokens or partial_instance:
+                    if prefix_tokens:
                         base_numeric = (body_numeric if body_numeric is not None
                                         else [float("nan")] * len(tokens_to_encode))
-                        # Flag-dependent placeholder loss (owner ruling): under a flag the
-                        # pattern is policy-determined and the placeholders stay
-                        # supervised; in a partial instance they are a random harness
-                        # draw the model cannot predict -- context-only, loss-masked.
-                        body_masked = ([token == MASKED_CONSTANT_TOKEN for token in tokens_to_encode]
-                                       if partial_instance else [False] * len(tokens_to_encode))
-                        task_mask = [False, *prefix_masked, *body_masked,
-                                     *suffix_masked, False]
-                        task_segments = [0, *prefix_segments, *[0] * len(tokens_to_encode),
-                                         *suffix_segments, 0]
-                        tokens_to_encode = [*prefix_tokens, *tokens_to_encode, *suffix_tokens]
-                        body_numeric = [*prefix_numeric, *base_numeric, *suffix_numeric]
+                        task_mask = [False, *prefix_masked, *[False] * len(tokens_to_encode), False]
+                        task_segments = [0, *prefix_segments, *[0] * len(tokens_to_encode), 0]
+                        tokens_to_encode = [*prefix_tokens, *tokens_to_encode]
+                        body_numeric = [*prefix_numeric, *base_numeric]
 
                 # Numeric channel aligned with the FINAL input_ids ([<bos>, ..., <eos>]): values
                 # only at compact <float> positions; merged downstream by ensure_numeric_channel.
@@ -1267,9 +859,8 @@ def _producer_worker(
                 if task_blocks_on:
                     metadata["task_mask"] = (task_mask if task_mask is not None
                                              else [False] * len(input_ids))
-                    # 0 = expression/other, 1 = complexity, 2 = predict_y, 3 = predict_constants,
-                    # 4 = predict_residual: the per-position
-                    # channel the trainer splits the CE by (per-task wandb curves).
+                    # 0 = expression/other, 1 = complexity: the per-position channel the trainer splits
+                    # the CE by (per-task wandb curves).
                     metadata["task_segments"] = (task_segments if task_segments is not None
                                                  else [0] * len(input_ids))
                 if complexity_cfg is not None:
@@ -1280,18 +871,6 @@ def _producer_worker(
                         metadata["complexity_sigma"] = None if complexity_draw is None else complexity_draw.get("sigma")
                         metadata["complexity_low"] = None if complexity_draw is None else complexity_draw.get("low")
                         metadata["complexity_high"] = None if complexity_draw is None else complexity_draw.get("high")
-                if noise_cfg is not None:
-                    metadata["noise_block_variant"] = noise_block_variant
-                    metadata["noise_block_items"] = noise_block_items
-                if predict_y_cfg is not None:
-                    metadata["predict_y"] = predict_y_draw
-                if residual_cfg is not None:
-                    metadata["predict_residual"] = residual_draw
-                if mask_cfg is not None:
-                    metadata["mask_mode"] = mask_mode
-                    metadata["n_placeholders"] = int(sum(
-                        1 for token_id in input_ids if token_id == masked_constant_id))
-                    metadata["predict_constants"] = predict_constants_draw
                 if task_blocks_on:
                     metadata["block_order"] = (block_order if block_order is not None
                                                else {"prefix": [], "suffix": []})
@@ -1325,16 +904,6 @@ def _producer_worker(
                 outlier_mask_batch[i, : y_encoder.shape[0]] = (
                     outlier_mask.reshape(-1).astype(np.float32) if outlier_mask is not None else 0)
                 outlier_mask_batch[i, y_encoder.shape[0]:] = 0
-
-                # The residual the model would have to explain: observed minus truth, in the
-                # dtype the encoder actually reads (v25: binary64). Differencing in the ENCODER's
-                # dtype -- not a wider one -- is the point: the target is exactly the displacement
-                # present in the data the model sees, cancellation and all. See y_encoder above
-                # for why the clean array stays local.
-                residual_batch[i, : y_encoder.shape[0]] = (
-                    y_encoder.reshape(-1).astype(NUMERIC_DTYPE_NP)
-                    - y_support.reshape(-1).astype(NUMERIC_DTYPE_NP))
-                residual_batch[i, y_encoder.shape[0]:] = 0
 
                 data_attn_mask_batch[i, : x_support.shape[0]] = 1
                 data_attn_mask_batch[i, x_support.shape[0]:] = 0

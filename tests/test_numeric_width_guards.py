@@ -97,11 +97,10 @@ def test_collate_normalizes_every_numeric_surface():
                           torch.zeros((2, 1), dtype=torch.float32)],
             "constants": [[0.1, 0.2], [0.3]],
             "input_num": [[float("nan"), 1.0], [float("nan"), 2.0]],
-            "residual": torch.zeros((2, 2), dtype=torch.float32),
         }
         collated = dataset.collate(batch, device="cpu")
 
-    for key in ("x_tensors", "y_tensors", "input_num", "residual"):
+    for key in ("x_tensors", "y_tensors", "input_num"):
         assert collated[key].dtype is NUMERIC_DTYPE, f"{key} left collate as {collated[key].dtype}"
     for tensor in collated["constants"]:
         assert tensor.dtype is NUMERIC_DTYPE, f"constants left collate as {tensor.dtype}"

@@ -21,12 +21,7 @@ from tqdm import tqdm
 from flash_ansr.data.collate import BatchFormatter
 from flash_ansr.data.serialization import (
     COMPLEXITY_RANGE_TOKEN,
-    HYPOTHESIS_TOKEN,
-    MASK_MODE_TOKENS,
-    PREDICT_CONSTANTS_TOKENS,
     COMPLEXITY_TOKENS,
-    PREDICT_RESIDUAL_TOKENS,
-    PREDICT_Y_TOKENS,
     COMPACT_CONSTANT_TOKEN,
     TAGGED_DELIMITER_TOKENS,
     TARGET_DIALECT_EXPLICIT,
@@ -38,13 +33,13 @@ from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
 from flash_ansr.data.missing_values import ABSENT_INPUTS, MISSING_COUNTER_KEYS, validate_missing_values
-from flash_ansr.data.noise_block import NOISE_TOKENS
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
 from flash_ansr.utils import numerals
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from symbolic_data import LampleChartonCatalog, ProblemSource
 from flash_ansr.model.tokenizer import Tokenizer
+from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, is_off, refuse_removed
 from flash_ansr.preprocessing import FlashANSRPreprocessor
 from flash_ansr.utils.config_io import load_config, save_config
 from flash_ansr.utils.paths import substitute_root_path
@@ -86,6 +81,20 @@ def _validate_task_block(raw: "dict[str, Any] | None", *, name: str,
 
 
 COMPLEXITY_FORMS = ("exact", "spread", "bounds")
+
+#: Dataset options that were removed, refused by name when set (see :mod:`flash_ansr.removed`).
+REMOVED_DATASET_KEYS: dict[str, str] = {
+    "predict_y_block": "the <predict_y> block was removed; " + T8_ERA_PIN,
+    "residual_block": "the <predict_residual> block was removed; " + T8_ERA_PIN,
+    "mask_block": ("the mask modes and the <predict_constants> block were removed: in the one output format every "
+                   "free parameter is a <constant>; " + T8_ERA_PIN),
+    "noise_block": "the noise block was removed; " + NEVER_RELEASED,
+}
+#: Removed keys inside ``complexity_block``.
+REMOVED_COMPLEXITY_KEYS: dict[str, str] = {
+    "p_hypothesize": ("hypothesized complexity was removed; the stated complexity (p_present) stays; "
+                      + T8_ERA_PIN),
+}
 
 
 def _validate_complexity_forms(raw: Any) -> dict[str, float]:
@@ -152,16 +161,17 @@ class FlashANSRDataset:
         condition_dropout: float | None = None,
         target_dialect: str = TARGET_DIALECT_EXPLICIT,
         complexity_block: "dict[str, Any] | None" = None,
-        predict_y_block: "dict[str, Any] | None" = None,
-        residual_block: "dict[str, Any] | None" = None,
-        mask_block: "dict[str, Any] | None" = None,
         units_block: "dict[str, Any] | None" = None,
         distractor_block: "dict[str, Any] | None" = None,
         error_bars: bool = False,
-        noise_block: "dict[str, Any] | None" = None,
         absent_inputs: str = "nan_bits",
         missing_values: "dict[str, Any] | None" = None,
+        **removed: Any,
     ) -> None:
+        refuse_removed(removed, REMOVED_DATASET_KEYS, where="FlashANSRDataset")
+        unknown = sorted(set(removed) - set(REMOVED_DATASET_KEYS))
+        if unknown:
+            raise TypeError(f"FlashANSRDataset got unexpected keyword arguments {unknown}")
         self.source = source
         self.tokenizer = tokenizer
         self.padding = padding
@@ -189,7 +199,7 @@ class FlashANSRDataset:
             self.unconditional_prob = float(unconditional_prob)
         # Expression constants ride <ieee754> spans, or, in the integer-fraction format, structural numbers
         # ride integer tokens and every free parameter is <constant>; <float> carries the numbers the CALLER
-        # supplies (a prompted complexity, predict_y's x). The format's tokens and <float> are required.
+        # supplies (a stated complexity). The format's tokens and <float> are required.
         self.numeral_format = tokenizer.constants_format == numerals.CONSTANTS_FORMAT
         format_tokens = (("<constant>", *numerals.NUMERAL_SPECIAL_TOKENS) if self.numeral_format
                          else IEEE754_SPECIAL_TOKENS)
@@ -233,10 +243,8 @@ class FlashANSRDataset:
                     "tokenizer's operators."
                 )
         self.target_dialect = target_dialect
-        # v24 task blocks (owner ruling 2026-08-24): the optional <complexity> block and the
-        # <predict_y> auxiliary block, requiring the expression wrappers and their block
-        # tokens up front. A PROMPTED complexity is compact, a HYPOTHESIZED one is spelled
-        # in bits, and no instance carries both (owner ruling 2026-08-27).
+        # The task block: the optional stated <complexity>, compact on the numeric channel, requiring the expression
+        # wrappers and its block tokens up front.
         # An optional `spread` (owner rulings 2026-11-13) turns the stated complexity into a mean and a spread:
         # the block carries (mu + sigma * eps, sigma), sigma log-normal in complexity units, eps standard normal.
         # Optional `forms` and `bounds` (owner 2026-12-05, T8.3 rehearsal): a stated complexity comes in one of three
@@ -246,12 +254,16 @@ class FlashANSRDataset:
         extras: dict[str, Any] = {}
         if isinstance(complexity_block, dict):
             complexity_block = dict(complexity_block)
+            refuse_removed(complexity_block, REMOVED_COMPLEXITY_KEYS, where="complexity_block")
+            for key in REMOVED_COMPLEXITY_KEYS:     # written off (0.0), as older configs write it: ignored
+                if key in complexity_block and is_off(complexity_block[key]):
+                    complexity_block.pop(key)
             for key in ("spread", "bounds", "forms"):
                 if key in complexity_block:
                     extras[key] = complexity_block.pop(key)
         self.complexity_block = _validate_task_block(
             complexity_block, name="complexity_block",
-            probability_keys=("p_present", "p_hypothesize"))
+            probability_keys=("p_present",))
         if self.complexity_block is not None:
             for key in ("spread", "bounds"):
                 if key in extras:
@@ -268,50 +280,6 @@ class FlashANSRDataset:
                 raise ValueError(f"complexity_block.forms 'bounds' requires the {COMPLEXITY_RANGE_TOKEN} token "
                                  f"in the tokenizer")
             self.complexity_block["forms"] = forms
-        if self.complexity_block is not None:
-            if self.complexity_block["p_present"] + self.complexity_block["p_hypothesize"] > 1.0:
-                raise ValueError("complexity_block: p_present + p_hypothesize must not exceed 1.0 "
-                                 "(the remainder is the block-absent fraction)")
-            if self.complexity_block["p_hypothesize"] > 0.0 and HYPOTHESIS_TOKEN not in tokenizer:
-                raise ValueError(f"complexity_block.p_hypothesize > 0 requires the {HYPOTHESIS_TOKEN} "
-                                 f"token in the tokenizer")
-        self.predict_y_block = _validate_task_block(
-            predict_y_block, name="predict_y_block", probability_keys=("p_present", "p_conditional"),
-            int_keys=("min_n_support",))
-        # <predict_residual>: the observed-minus-predicted displacement at one point. It
-        # needs a noise mixture to have a target at all -- without one the residual is
-        # identically 0.0 and the block teaches only "emit eight zero bytes" -- so the
-        # source is checked here rather than letting a run train on a degenerate task.
-        self.residual_block = _validate_task_block(
-            residual_block, name="residual_block", probability_keys=("p_present", "p_conditional"),
-            int_keys=("min_n_support",))
-        if self.residual_block is not None and getattr(source, "noise_spec", None) is None:
-            raise ValueError(
-                "residual_block requires a source with a noise mixture: without one the "
-                "observed targets ARE the clean ones, every residual is exactly 0.0, and the "
-                "block has nothing to teach. Configure sampling.noise, or remove the block.")
-        # The promptable-mask + constant-infilling feature (owner rulings 2026-08-24):
-        # 'all'/'fittable' emission formats behind harness-owned flags, the unflagged
-        # per-slot partial circumstance, and the <predict_constants> block probabilities.
-        # All six priors pinned, never defaulted.
-        self.mask_block = _validate_task_block(
-            mask_block, name="mask_block",
-            probability_keys=("p_mask_all", "p_mask_fittable", "p_partial", "p_placeheld",
-                              "p_predict_constants_flagged", "p_predict_constants_partial"))
-        if self.mask_block is not None:
-            if self.mask_block["p_mask_all"] + self.mask_block["p_mask_fittable"] > 1.0:
-                raise ValueError("mask_block: p_mask_all + p_mask_fittable must not exceed 1.0 "
-                                 "(the remainder is the unmasked fraction)")
-            required = sorted(MASK_MODE_TOKENS.values()) + ["<constant>",
-                                                            *PREDICT_CONSTANTS_TOKENS]
-            missing_tokens = [t for t in required if t not in tokenizer]
-            if missing_tokens:
-                raise ValueError(f"mask_block requires tokens {required}, missing {missing_tokens}.")
-            if target_dialect != TARGET_DIALECT_TAGGED:
-                raise ValueError(
-                    "mask_block requires target_dialect='tagged': the per-slot site walk "
-                    "is defined on the tagged canonical (the explicit path's site filters "
-                    "diverge on np.pi/np.e and would break slot alignment).")
         # Units augmentation (owner rulings 2026-10-08/09; flash_ansr.data.units): a change of units along
         # the law's own dimensional symmetry. The dimension inference reads the TAGGED canonical target.
         self.units_block = validate_units_block(units_block)
@@ -324,21 +292,6 @@ class FlashANSRDataset:
         # Error bars (owner 2026-12-05): emit each point's lower/upper bars ("err_tensors"), for a model built with
         # encoder_error_bars. The bars come from the source's structure x shape noise model (symbolic-data).
         self.error_bars = bool(error_bars)
-        # The noise block (owner 2026-12-05; flash_ansr.data.noise_block): the generating noise model as a task block,
-        # hypothesized after <hypothesize> or prompted, like complexity. Needs the structure x shape noise model.
-        self.noise_block = _validate_task_block(noise_block, name="noise_block",
-                                                probability_keys=("p_present", "p_hypothesize"))
-        if self.noise_block is not None:
-            if self.noise_block["p_present"] + self.noise_block["p_hypothesize"] > 1.0:
-                raise ValueError("noise_block: p_present + p_hypothesize must not exceed 1.0")
-            spec = getattr(source, "noise_spec", None)
-            if spec is None or getattr(spec, "structure", None) is None:
-                raise ValueError("noise_block needs a source with symbolic-data's structure x shape noise model "
-                                 "(source.sampling.noise with structure and shape)")
-            needed = [*NOISE_TOKENS, *((HYPOTHESIS_TOKEN,) if self.noise_block["p_hypothesize"] > 0.0 else ())]
-            missing = [t for t in needed if t not in tokenizer]
-            if missing:
-                raise ValueError(f"noise_block needs these tokens in the tokenizer: {missing}")
         if self.distractor_block is not None and padding != "zero":
             raise ValueError("distractor_block requires padding='zero': with any other padding no column is zeroed.")
         # Absent inputs (flash_ansr.data.missing_values): "zero" writes every input the encoder does not know -- an
@@ -351,8 +304,7 @@ class FlashANSRDataset:
         self.missing_values = validate_missing_values(missing_values)
         if self.missing_values is not None and absent_inputs != "zero":
             raise ValueError("missing_values requires absent_inputs='zero': a missing value is shown as absent.")
-        if (self.complexity_block is not None or self.predict_y_block is not None
-                or self.mask_block is not None or self.residual_block is not None):
+        if self.complexity_block is not None:
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
             if missing_wrappers:
                 raise ValueError(f"task blocks require the expression wrappers, missing {missing_wrappers}.")
@@ -360,27 +312,7 @@ class FlashANSRDataset:
             missing_tokens = [t for t in COMPLEXITY_TOKENS if t not in tokenizer]
             if missing_tokens:
                 raise ValueError(f"complexity_block requires tokens {list(COMPLEXITY_TOKENS)}, missing {missing_tokens}.")
-        if self.predict_y_block is not None:
-            missing_tokens = [t for t in PREDICT_Y_TOKENS if t not in tokenizer]
-            if missing_tokens:
-                raise ValueError(f"predict_y_block requires tokens {list(PREDICT_Y_TOKENS)}, missing {missing_tokens}.")
-        if self.residual_block is not None:
-            missing_tokens = [t for t in PREDICT_RESIDUAL_TOKENS if t not in tokenizer]
-            if missing_tokens:
-                raise ValueError(f"residual_block requires tokens {list(PREDICT_RESIDUAL_TOKENS)}, missing {missing_tokens}.")
         if self.numeral_format:
-            # Every target is the masked form and the format spells no predicted value, so nothing that predicts a
-            # number (constant infilling, predict_y, the residual, a hypothesized complexity or noise model) and no
-            # emission flag has a spelling here. Refused by name rather than failing on a missing token mid-stream.
-            refused = [name for name, block in (("mask_block", self.mask_block),
-                                                ("predict_y_block", self.predict_y_block),
-                                                ("residual_block", self.residual_block),
-                                                ("noise_block", self.noise_block)) if block is not None]
-            if self.complexity_block is not None and self.complexity_block["p_hypothesize"] > 0.0:
-                refused.append("complexity_block.p_hypothesize > 0")
-            if refused:
-                raise ValueError(f"the {numerals.CONSTANTS_FORMAT!r} constants format predicts no number outside the "
-                                 f"expression, so it cannot train {refused}: remove them from the dataset config.")
             if target_dialect != TARGET_DIALECT_TAGGED:
                 raise ValueError(f"the {numerals.CONSTANTS_FORMAT!r} constants format requires target_dialect="
                                  f"'tagged': its fittable-slot walk is defined on the tagged canonical.")
@@ -395,13 +327,9 @@ class FlashANSRDataset:
             padding=padding,
             target_dialect=target_dialect,
             complexity_block=self.complexity_block,
-            predict_y_block=self.predict_y_block,
-            residual_block=self.residual_block,
-            mask_block=self.mask_block,
             units_block=self.units_block,
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
-            noise_block=self.noise_block,
             absent_inputs=self.absent_inputs,
             missing_values=self.missing_values,
         )
@@ -461,6 +389,8 @@ class FlashANSRDataset:
         if "dataset" in config_.keys():
             config_ = config_["dataset"]
 
+        # Before anything is built: a removed option is refused by name, not after the catalog has loaded.
+        refuse_removed(config_, REMOVED_DATASET_KEYS, where="dataset config")
         for key in ("source", "tokenizer", "padding"):
             if key not in config_:
                 raise ValueError(f"Dataset config is missing required key {key!r}.")
@@ -532,13 +462,9 @@ class FlashANSRDataset:
             condition_dropout=config_.get("condition_dropout"),
             target_dialect=config_.get("target_dialect", TARGET_DIALECT_EXPLICIT),
             complexity_block=config_.get("complexity_block"),
-            predict_y_block=config_.get("predict_y_block"),
-            residual_block=config_.get("residual_block"),
-            mask_block=config_.get("mask_block"),
             units_block=config_.get("units_block"),
             distractor_block=config_.get("distractor_block"),
             error_bars=bool(config_.get("error_bars", False)),
-            noise_block=config_.get("noise_block"),
             absent_inputs=config_.get("absent_inputs", "nan_bits"),
             missing_values=config_.get("missing_values"),
         )
@@ -995,7 +921,10 @@ class FlashANSRDataset:
                         for c in metadata_and_constants["constants"]
                     ],
                 }
-                if self._stream.error_bars:   # a COPY: the ring slot is recycled on refill (see residual below)
+                # clone(), NOT .to() or a bare view: the pool recycles the ring slot on refill, and dereferencing a
+                # view after the next batch is a hard SIGSEGV, not an exception. Anything that outlives its batch
+                # must COPY (outlier_mask's bool cast copies).
+                if self._stream.error_bars:
                     batch_dict["err_tensors"] = torch.from_numpy(
                         self._stream.buffers["err_tensors"][completed_slot_idx]).clone()
                 # T0 contract (key present <=> feature on): the contamination labels are
@@ -1003,13 +932,6 @@ class FlashANSRDataset:
                 if getattr(self._stream.source, "noise_spec", None) is not None:
                     batch_dict["outlier_mask"] = torch.from_numpy(
                         self._stream.buffers["outlier_mask"][completed_slot_idx]).to(torch.bool)
-                    # clone(), NOT .to(): a same-dtype cast is a no-op that would hand back a
-                    # VIEW onto the worker ring, which the pool recycles on refill --
-                    # dereferencing one after the next batch is a hard SIGSEGV, not an
-                    # exception. Anything that outlives its batch must COPY. outlier_mask
-                    # escapes this only because its bool cast copies.
-                    batch_dict["residual"] = torch.from_numpy(
-                        self._stream.buffers["residual"][completed_slot_idx]).clone()
                 batch_dict.update(metadata_fields)
 
                 preprocessed_batch = metadata_and_constants.get("preprocessed")

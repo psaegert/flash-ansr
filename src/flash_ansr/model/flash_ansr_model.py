@@ -37,9 +37,9 @@ LEGACY_ENGINE_INSTALL = 'pip install "flash-ansr==0.19.1" "simplipy==0.14.8"'
 # Prompt options that were removed, refused by name when set (see :mod:`flash_ansr.removed`).
 REMOVED_PROMPT_KEYS: dict[str, str] = {
     "hypothesize": "hypothesized complexity (the <hypothesize> boundary) was removed; the stated complexity "
-                   "stays. " + T8_ERA_PIN,
+                   "stays; " + T8_ERA_PIN,
     "mask": "the mask modes (<mask_all>, <mask_fittable>) were removed: in the one output format every free "
-            "parameter is a <constant>. " + T8_ERA_PIN,
+            "parameter is a <constant>; " + T8_ERA_PIN,
 }
 
 
@@ -330,11 +330,7 @@ class FlashANSRModel(nn.Module):
                 nn.Linear(encoder_dim, encoder_dim),
                 nn.GELU(),
                 nn.Linear(encoder_dim, 1))
-        # Per-point RESIDUAL head: predicts y_observed - f(x) at every support point, as the
-        # 8 IEEE-754 bytes of that float64 (owner ruling 2026-08-27: one numeric format
-        # everywhere). Reads the same pre-pooling representations as the outlier head, from the
-        # same encoder pass. The two are NOT redundant -- the outlier mask is the GENERATIVE
-        # contamination label, and a kappa < 1 outlier is labelled while barely displaced.
+        # The per-point representations the outlier head reads, captured in _create_memory.
         self.point_representations: torch.Tensor | None = None
 
         self.preprocessor = FlashANSRPreprocessor(simplipy_engine=simplipy_engine, tokenizer=tokenizer)

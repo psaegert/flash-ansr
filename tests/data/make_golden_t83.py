@@ -69,7 +69,9 @@ DROPPED: dict[str, str] = {
                                         "computed and discarded (unchanged by the golden training step)",
 }
 #: Golden batch keys a cut removed, each with the reason (a buffer no trainer reads).
-DROPPED_BATCH_KEYS: dict[str, str] = {}
+DROPPED_BATCH_KEYS: dict[str, str] = {
+    "residual": "per-point observed-minus-clean residual buffer; no trainer read it",
+}
 
 
 def stream_config_dir(work: str) -> str:

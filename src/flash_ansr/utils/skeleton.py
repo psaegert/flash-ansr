@@ -291,11 +291,9 @@ def fittable_slots(engine: "SimpliPyEngine", expression: "list[str]") -> "list[b
     ``mask_fittable`` policy masks the literal (a fittable value), False where it
     keeps it (a structural literal -- pow exponent, rootn index).
 
-    The v24 promptable-mask worker decides placeholding PER SLOT with this, rather
-    than re-running ``engine.mask`` with collection: the slots are exactly the ones
-    the byte serialization fills, and per-slot decisions keep the placeheld values
-    recoverable for the ``<predict_constants>`` block. The slot granularity is the
-    LITERAL SITE. Since simplipy 0.16 an exact rational is ONE numeral token in the
+    The stream worker decides placeholding PER SLOT with this, rather than re-running
+    ``engine.mask`` with collection: the slots are exactly the ones the target
+    serialization fills. The slot granularity is the LITERAL SITE. Since simplipy 0.16 an exact rational is ONE numeral token in the
     tagged canonical (``2.5`` is ``5/2``, one site, one placeholder); before, it was
     ``5 <div> 2``, two sites for one degree of freedom.
     """

@@ -30,64 +30,20 @@ from flash_ansr.utils.ieee754 import (
 #: carries a value on the numeric channel in the prompt-serialization path); no new token.
 COMPACT_CONSTANT_TOKEN = "<float>"
 
-# v24 task-block grammar (owner ruling 2026-08-24): the harness owns the structure --
-# every opener/selector below is force-fed and loss-masked; the model owns content
-# content bytes and closing tags. <complexity>/<float> already exist in the vocabulary;
-# the predict_y tokens are new with this feature.
+# The task-block grammar: the harness owns the structure and every token of the stated complexity is force-fed
+# and loss-masked.
 COMPLEXITY_START_TOKEN = "<complexity>"
 COMPLEXITY_END_TOKEN = "</complexity>"
-# A stated complexity RANGE (T8.3 rehearsal, owner 2026-12-05): <complexity> <range> <float> <float> </complexity>,
-# lower then upper bound; the marker tells it apart from the (mean, spread) pair, which has the same two <float>s.
+# A stated complexity RANGE: <complexity> <range> <float> <float> </complexity>, lower then upper bound; the marker
+# tells it apart from the (mean, spread) pair, which has the same two <float>s.
 COMPLEXITY_RANGE_TOKEN = "<range>"
-PREDICT_Y_START_TOKEN = "<predict_y>"
-PREDICT_Y_END_TOKEN = "</predict_y>"
-POINT_START_TOKEN = "<point>"
-POINT_END_TOKEN = "</point>"
-PREDICT_Y_TOKENS = (PREDICT_Y_START_TOKEN, PREDICT_Y_END_TOKEN, POINT_START_TOKEN, POINT_END_TOKEN)
 
-#: The residual block: the displacement between what was OBSERVED at a point and what the
-#: law predicts there. Built exactly like <predict_y> and reusing its <point> wrapper --
-#: caller-supplied coordinates, so compact; a model-predicted answer, so an ieee754 span.
-PREDICT_RESIDUAL_START_TOKEN = "<predict_residual>"
-PREDICT_RESIDUAL_END_TOKEN = "</predict_residual>"
-PREDICT_RESIDUAL_TOKENS = (PREDICT_RESIDUAL_START_TOKEN, PREDICT_RESIDUAL_END_TOKEN,
-                           POINT_START_TOKEN, POINT_END_TOKEN)
-# The BOUNDARY (owner rulings 2026-08-24, refined 2026-08-27). A harness-inserted marker,
-# uttered at most once, that hands the pen over: everything BEFORE it is given -- fixed,
-# compact, force-fed and loss-masked -- and everything after it is the model's own, spelled
-# in ieee754 bits and supervised (opener, content and closers alike). A property stated
-# before the flag may not be hypothesized after it; the decode grammar enforces that as
-# at-most-once per opener (decoding/constrained.py). The flag is never supervised: only the
-# harness may put the model into hypothesis mode.
-#
-# It is a marker of its own, NOT part of any block, so one flag licenses the whole run of
-# property blocks that follows it. The query/answer blocks (<predict_y>, and <predict_
-# residual> when it lands) are EXEMPT from the positional rule: inside them the loss mask
-# decides, so their force-fed x coordinates stay compact wherever the block sits.
-HYPOTHESIS_TOKEN = "<hypothesize>"
-
-#: Promptable-mask flags (owner ruling 2026-08-24): harness-owned, never supervised.
-#: Named after simplipy's masking policies. Absence of a flag means the unmasked
-#: (constants-spelled) target -- the 90% default -- so the common path carries no
-#: new token.
-MASK_ALL_TOKEN = "<mask_all>"
-MASK_FITTABLE_TOKEN = "<mask_fittable>"
-MASK_MODE_TOKENS = {"all": MASK_ALL_TOKEN, "fittable": MASK_FITTABLE_TOKEN}
-
-#: The valueless placeholder the model reads and (under a flag) emits for a masked
-#: constant: simplipy's native `<constant>` (owner ruling 2026-08-24, reverting the
-#: earlier `<masked_constant>` spelling -- simplipy depends on `<constant>`, so
-#: emitted skeletons feed collection/to_skeleton/refit without a rename shim).
-#: Inside the worker the serializer's None-entry support tells value slots from
-#: placeholders; in finished targets every remaining `<constant>` IS a placeholder.
+#: The valueless placeholder of a free parameter: simplipy's native `<constant>`, so emitted
+#: skeletons feed collection/to_skeleton/refit without a rename shim. Inside the worker the
+#: serializer's None-entry support tells value slots from placeholders; in finished targets
+#: every remaining `<constant>` IS a placeholder.
 MASKED_CONSTANT_TOKEN = "<constant>"
 
-#: The constant-infilling block (owner ruling 2026-08-24): appended after
-#: `</expression>`, one `<ieee754>` span per `<masked_constant>` placeholder, in
-#: positional order. Named in the `<predict_y>` family.
-PREDICT_CONSTANTS_START_TOKEN = "<predict_constants>"
-PREDICT_CONSTANTS_END_TOKEN = "</predict_constants>"
-PREDICT_CONSTANTS_TOKENS = (PREDICT_CONSTANTS_START_TOKEN, PREDICT_CONSTANTS_END_TOKEN)
 COMPLEXITY_TOKENS = (COMPLEXITY_START_TOKEN, COMPLEXITY_END_TOKEN)
 
 #: The tagged canonical dialect's delimiter set (verified against a live generation-2
