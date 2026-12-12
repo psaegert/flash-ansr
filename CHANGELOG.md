@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **A self-attention block (SAB) builds no key/value norm.** Its fused `w_qkv` reads only the query stream, so its
+  `norm_kv` was computed each forward and discarded, and it never received a gradient. ISAB and PMA keep theirs, since
+  their cross-attention reads the key/value stream. Outputs are unchanged (the T8.3 golden fixtures hold bit for bit).
+  A state dict carrying `encoder.sabs.*.mab.norm_kv.*` no longer loads; models trained before this change run on their
+  pinned releases.
 - **Saved `FitResult`s move to format 5**, which adds each candidate's `n_rows`, `coverage` and `fvu_all`; the
   ranking reads them. A result saved in an earlier format is refused at `FitResult.load` with a message saying so;
   re-run the fit.

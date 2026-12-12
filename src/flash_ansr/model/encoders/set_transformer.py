@@ -169,6 +169,8 @@ class MAB(nn.Module):
         ``norm(x + sub(x))``). Defaults to ``"pre"``. In post-norm mode the
         residual is normalized once after the addition; ``norm_kv`` is left
         unused on the key/value stream to mirror standard Post-LN Transformers.
+        A self-attention block has no ``norm_kv``: it reads keys and values from
+        the query stream.
     mask_query_norms : bool, optional
         When ``True`` and a ``query_mask`` is passed to :meth:`forward`, the query/residual-stream
         norms (``norm_q``/``norm_ffn``) receive that mask so SetNorm statistics are computed over
@@ -207,7 +209,9 @@ class MAB(nn.Module):
         self.norm_position = norm_position_l
 
         self.norm_q = get_norm_layer(attn_norm, dim_q)
-        self.norm_kv = get_norm_layer(attn_norm, dim_kv)
+        # Self-attention projects its keys and values from the query stream (one fused w_qkv), so it reads no
+        # key/value input and builds no norm for one.
+        self.norm_kv = None if is_self_attention else get_norm_layer(attn_norm, dim_kv)
 
         self.attention = MultiheadAttentionBlock(
             dim_q=dim_q,
@@ -255,8 +259,11 @@ class MAB(nn.Module):
             # Pre-LN: x + sub(norm(x))
             q_norm = self._norm_query_stream(self.norm_q, query, query_mask)
 
-            # Mask padded elements in the key/value before normalization if using SetNorms
-            if isinstance(self.norm_kv, SetNormBase):
+            # Mask padded elements in the key/value before normalization if using SetNorms. Self-attention reads its
+            # keys and values from the query stream; the key/value argument then carries only the set length.
+            if self.norm_kv is None:
+                kv_norm = q_norm
+            elif isinstance(self.norm_kv, SetNormBase):
                 kv_norm = self.norm_kv(key_value, attn_mask=attn_mask)
             else:
                 kv_norm = self.norm_kv(key_value)

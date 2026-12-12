@@ -64,7 +64,10 @@ SMALL = {
 #: Current parameter name -> the name its golden weight was drawn under (a cut that renames a module).
 RENAMED: dict[str, str] = {}
 #: Golden parameter names a cut removed, each with the reason (a module that no T8.3 output reads).
-DROPPED: dict[str, str] = {}
+DROPPED: dict[str, str] = {
+    "encoder.sabs.0.mab.norm_kv.gamma": "a SAB is self-attention: its w_qkv reads only the query stream, so this norm was "
+                                        "computed and discarded (unchanged by the golden training step)",
+}
 #: Golden batch keys a cut removed, each with the reason (a buffer no trainer reads).
 DROPPED_BATCH_KEYS: dict[str, str] = {}
 
