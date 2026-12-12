@@ -151,7 +151,8 @@ def test_the_observed_inputs_differ_from_the_clean_ones(tokenizer):
         assert ((nz >= 1) & (nz <= 5)).all()
         assert torch.isnan(batch["err_tensors"][..., :-1, :]).all(), "no x noise, no x bars"
     moved = 0
-    for batch in _batches(tokenizer, NOISE, steps=1, error_bars=True):
+    # One batch of 8 moves no value past the bounds 3.5 % of the time (14 of 400 measured); four leave ~1.5e-6.
+    for batch in _batches(tokenizer, NOISE, steps=4, error_bars=True):
         x = batch["x_tensors"][batch["data_attn_mask"]]
         nz = x[x != 0]
         moved += int(((nz < 1) | (nz > 5)).sum())
