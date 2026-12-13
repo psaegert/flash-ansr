@@ -33,7 +33,10 @@ class TestTrain(unittest.TestCase):
             checkpoint_directory=None,
             wandb_mode="disabled",
             validate_size=10,
-            validate_interval=1)
+            validate_interval=1,
+            # One worker per pool: the worker path runs, without one torch import per core of the machine.
+            num_workers=1,
+            validate_num_workers=1)
 
 
 class _DummyDataset:

@@ -345,6 +345,9 @@ class TestTrainerIntegration:
                                                           "betas": [0.9, 0.95], "momentum": 0.95, "nesterov": True, "ns_steps": 5}}
         cfg["z_loss_weight"] = 1.0e-4
         cfg["module_grad_norms"] = True
+        # One worker per pool: the worker path runs, without one torch import per core of the machine.
+        cfg["num_workers"] = 1
+        cfg["validate_num_workers"] = 1
         train_yaml.write_text(yaml.safe_dump(cfg))
 
         logged: list[dict] = []
