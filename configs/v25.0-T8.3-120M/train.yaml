@@ -90,7 +90,6 @@ validate_num_workers: 6
 val_size: 8_192
 
 compile_mode: 'reduce-overhead'
-gradient_checkpointing: False
 preprocess: false
 
 wandb_watch_log: null
@@ -111,6 +110,4 @@ outlier_metrics_interval: 50
 # head_row_norm_max are logged every step; with the z-loss active train_log_z sits near 0.
 z_loss_weight: 1.0e-4
 
-# Exact target gradients at any margin (flash_ansr.train.train.margin_cross_entropy).
-cross_entropy: margin
 device: cuda

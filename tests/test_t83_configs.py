@@ -43,7 +43,7 @@ def test_the_model_writes_no_removed_or_fixed_option():
 
 def test_training_uses_the_margin_cross_entropy():
     train = _load("train.yaml")
-    assert train["cross_entropy"] == "margin"
+    assert "cross_entropy" not in train, "an option with one value is not written"
     assert "input_projections" not in train["optimizer"]["kwargs"], "an option with one value is not written"
     assert "legacy_train_settings" not in train and "legacy_model_settings" not in train
 

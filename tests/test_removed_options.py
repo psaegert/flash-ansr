@@ -10,7 +10,7 @@ from flash_ansr.data.data import FIXED_DATASET_SETTINGS
 from flash_ansr.model.flash_ansr_model import FIXED_MODEL_SETTINGS, REMOVED_MODEL_KEYS, FlashANSRModel
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.removed import is_off, refuse_removed
-from flash_ansr.train.train import REMOVED_TRAIN_KEYS, Trainer
+from flash_ansr.train.train import FIXED_TRAIN_SETTINGS, REMOVED_TRAIN_KEYS, Trainer
 from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils.generation import SoftmaxSamplingConfig
 
@@ -169,6 +169,11 @@ class TestTrainOptions:
         with pytest.raises(ValueError, match=f"train config sets {key}="):
             Trainer.from_config({key: {"encoder_mask_query_norms": "a reason"}})
 
+    @pytest.mark.parametrize("key", sorted(FIXED_TRAIN_SETTINGS))
+    def test_another_value_is_refused_by_name(self, key: str) -> None:
+        with pytest.raises(ValueError, match=f"train config sets {key}=.*{PIN_0202}"):
+            Trainer.from_config({key: _other(FIXED_TRAIN_SETTINGS[key])})
+
 
 def _other(value: object) -> object:
     """A value an option with one value no longer takes."""
@@ -177,7 +182,7 @@ def _other(value: object) -> object:
     if isinstance(value, int):
         return value // 2 if value else 1
     return {"zero": "nan_bits", "rms": "layer", "rms_set": "set", "pre": "post",
-            "cross_attention": "prefix"}[value]
+            "cross_attention": "prefix", "margin": "softmax"}[value]
 
 
 def _shapes(model: FlashANSRModel) -> dict:

@@ -19,13 +19,10 @@ val_size: 4
 val_batch_size: 4
 
 compile_mode: 'reduce-overhead'
-gradient_checkpointing: False
 
 wandb_watch_log: null
 wandb_watch_log_freq: 1000
 
 steps: 2
 
-# Exact target gradients at any margin.
-cross_entropy: margin
 device: cpu

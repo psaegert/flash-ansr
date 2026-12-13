@@ -91,9 +91,10 @@ def _trainer(tmp_path, cross_entropy=None):
     return Trainer.from_config(str(train_yaml))
 
 
-def test_an_unknown_form_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="cross_entropy must be"):
-        _trainer(tmp_path, cross_entropy="sparsemax")
+def test_another_form_is_refused_by_name(tmp_path):
+    for other in ("softmax", "sparsemax"):
+        with pytest.raises(ValueError, match=f"cross_entropy='{other}'.*always 'margin'.*0.20.2"):
+            _trainer(tmp_path / other, cross_entropy=other)
 
 
 def test_a_training_step_runs_with_the_margin_form(tmp_path):

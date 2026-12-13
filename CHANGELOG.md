@@ -25,11 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     cross-attends to the RMS-normalized encoder memory.
   - The data (dataset config and `FlashANSRDataset`): `absent_inputs: zero` and `padding: zero`. Random padding
     needed `nan_bits` absent inputs, so it went with them.
+  - Training (train config): `cross_entropy: margin`. The trainer's loss is `margin_cross_entropy`, the same value
+    as the fused log-softmax form with exact target gradients at any margin; the fused training path is removed.
   - Changed defaults, for a config that leaves a key out: `pre_encoder_bits` 32 -> 64, `sanitize_input_num`
     false -> true, `encoder_absent_inputs` and the dataset's `absent_inputs` `nan_bits` -> `zero`, the three
     encoder norms `none` -> `rms_set`, `encoder_mask_query_norms` false -> true, `optional_condition`
-    false -> true, `decoder_use_rope_self_attn` false -> true, and the optimizer block's `input_projections`
-    `adamw` -> `adamuon`. Every T8.3 config already wrote these values, so the T8.3 models and golden fixtures are
+    false -> true, `decoder_use_rope_self_attn` false -> true, the optimizer block's `input_projections`
+    `adamw` -> `adamuon`, and `cross_entropy` `softmax` -> `margin`. Every T8.3 config already wrote these values, so the T8.3 models and golden fixtures are
     unchanged.
 - **A self-attention block (SAB) builds no key/value norm.** Its fused `w_qkv` reads only the query stream, so its
   `norm_kv` was computed each forward and discarded, and it never received a gradient. ISAB and PMA keep theirs, since
@@ -136,6 +138,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   grouping before the role rule and the release that builds it.
 
 ### Removed
+- **`gradient_checkpointing` in train.yaml.** The trainer never read it; gradient checkpointing is the model option
+  `use_checkpointing`. Written `false`, as older configs write it, the key is ignored; `true` is refused by name.
 - **The prefix decoder** (`decoder_data_mode: prefix`), which carried the encoder memory in the decoder's own
   sequence instead of cross-attending to it, with its `data_tags`, `prefix_len` and attention-mask path. flash-ansr
   0.20.2 is the last release that builds it.

@@ -26,7 +26,7 @@ from flash_ansr.data.error_bars import assemble_data
 from flash_ansr.data.missing_values import record_trained_with_missing_values, shows_missing_values
 from flash_ansr.utils.config_io import load_config, save_config, unfold_config
 from flash_ansr.utils.paths import substitute_root_path
-from flash_ansr.removed import PIN_0202, refuse_removed
+from flash_ansr.removed import PIN_0202, refuse_changed, refuse_removed
 from flash_ansr.train.optimizers import AdaMuon, build_optimizer
 from flash_ansr.train.schedules import pw_linear_schedule
 
@@ -102,7 +102,13 @@ REMOVED_TRAIN_KEYS: dict[str, str] = {
                              + PIN_0202,
     "legacy_train_settings": "the fresh-run check it overrode was removed: every option it covered has one value; "
                              + PIN_0202,
+    "gradient_checkpointing": "the trainer never read it: gradient checkpointing is the model option use_checkpointing.",
 }
+
+#: Trainer options that have one value: written with it, the key is ignored; any other value is refused by name
+#: (see :mod:`flash_ansr.removed`); absent, it means the value. The cross-entropy is margin_cross_entropy: the same
+#: value as the fused log-softmax form, with exact target gradients at any margin.
+FIXED_TRAIN_SETTINGS: dict[str, Any] = {"cross_entropy": "margin"}
 
 TASK_SEGMENT_NAMES = {0: "expression", 1: "complexity"}
 
@@ -364,6 +370,9 @@ class Trainer:
         self.val_dataset = val_dataset
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.config = config or {}
+        if isinstance(self.config, dict):
+            refuse_removed(self.config, REMOVED_TRAIN_KEYS, where="train config")
+            refuse_changed(self.config, FIXED_TRAIN_SETTINGS, where="train config")
         self.num_workers = num_workers
         self.validate_num_workers = validate_num_workers
         self.device = torch.device("cpu")  # Updated during ``run``
@@ -402,12 +411,6 @@ class Trainer:
         # restoring force on the loss-flat shared logit offset (see _z_loss); the T8 recipe runs
         # PaLM's 1e-4.
         self.z_loss_weight = float(self.config.get('z_loss_weight', 0.0))
-        # The cross-entropy's form: "softmax" (PyTorch's fused log-softmax, the legacy default every run before
-        # T8.3 trained with) or "margin" (margin_cross_entropy, exact target gradients at any margin). Validation
-        # metrics stay on the fused form.
-        self.cross_entropy = str(self.config.get('cross_entropy', 'softmax'))
-        if self.cross_entropy not in ('softmax', 'margin'):
-            raise ValueError(f"cross_entropy must be 'softmax' or 'margin', got {self.cross_entropy!r}")
         if self.z_loss_weight < 0.0:
             raise ValueError(f"z_loss_weight must be non-negative, got {self.z_loss_weight}")
         if self.outlier_metrics_interval < 1:
@@ -448,6 +451,7 @@ class Trainer:
         if "trainer" in config_.keys():
             config_ = config_["trainer"]
         refuse_removed(config_, REMOVED_TRAIN_KEYS, where="train config")
+        refuse_changed(config_, FIXED_TRAIN_SETTINGS, where="train config")
 
         # Handle relative model paths
         if (
@@ -993,13 +997,9 @@ class Trainer:
                 flat_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
                 flat_labels = micro_batch['labels'].reshape(-1)
                 valid_labels = torch.ne(flat_labels, self.metrics_ignore_index)
-                # The mean over the supervised positions, 0 when there are none: the sum form of
-                # nn.CrossEntropyLoss(ignore_index=...) with a clamped count, so no `.any()` sync.
-                if self.cross_entropy == 'margin':
-                    ce_sum = margin_cross_entropy(flat_logits, flat_labels, self.metrics_ignore_index).sum()
-                else:
-                    ce_sum = nn.functional.cross_entropy(
-                        flat_logits, flat_labels, ignore_index=self.metrics_ignore_index, reduction="sum")
+                # The mean over the supervised positions, 0 when there are none: a sum with a clamped count,
+                # so no `.any()` sync. The margin form: exact target gradients at any margin.
+                ce_sum = margin_cross_entropy(flat_logits, flat_labels, self.metrics_ignore_index).sum()
                 ce_loss = ce_sum / valid_labels.sum().clamp_min(1)
 
                 # wandb.watch on gradients wants every parameter in the graph; touch them all only
