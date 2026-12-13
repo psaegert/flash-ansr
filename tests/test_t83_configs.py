@@ -14,7 +14,7 @@ from flash_ansr import get_path
 from flash_ansr.data.data import _validate_complexity_forms
 from flash_ansr.data.serialization import TAGGED_BAG_OPERATORS, TAGGED_LATTICE_BAGS
 from flash_ansr.data.units import validate_units_block
-from flash_ansr.model.flash_ansr_model import REMOVED_MODEL_KEYS
+from flash_ansr.model.flash_ansr_model import FIXED_MODEL_SETTINGS, REMOVED_MODEL_KEYS
 from flash_ansr.preprocessing.prompt_serialization import complexity_form
 from symbolic_data.noise import NoiseSpec
 
@@ -37,8 +37,8 @@ def test_the_model_has_no_gates_or_qk_norm_and_carries_every_fix():
     model = _load("model.yaml")
     # the removed attention options are not even written as false: the config names only what the model has
     assert not set(model) & set(REMOVED_MODEL_KEYS)
-    fixes = {"encoder_mask_query_norms": True, "sanitize_input_num": True, "head_fp32": True, "pre_encoder_bits": 64,
-             "encoder_absent_inputs": "zero"}
+    assert not set(FIXED_MODEL_SETTINGS) & set(model), "an option with one value is not written"
+    fixes = {"encoder_mask_query_norms": True, "head_fp32": True}
     assert {key: model[key] for key in fixes} == fixes
     assert model["simplipy_engine"] == ENGINE
 

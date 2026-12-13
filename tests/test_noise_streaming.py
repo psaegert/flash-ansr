@@ -59,8 +59,7 @@ def _source(noise):  # type: ignore[no-untyped-def]
 
 def _iterate(noise, steps=2, batch_size=8):  # type: ignore[no-untyped-def]
     tokenizer = Tokenizer.from_config(load_config(get_path("configs", "test", "tokenizer.yaml")))
-    with FlashANSRDataset(source=_source(noise), tokenizer=tokenizer, padding="zero",
-                          target_dialect="tagged") as dataset:
+    with FlashANSRDataset(source=_source(noise), tokenizer=tokenizer, target_dialect="tagged") as dataset:
         yield from dataset.iterate(steps=steps, batch_size=batch_size)
 
 

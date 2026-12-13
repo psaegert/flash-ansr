@@ -73,7 +73,6 @@ class TestFlashANSRDataset(unittest.TestCase):
             "source": {"catalog": pool_dir,
                        "sampling": {"n_support": "prior", "n_validation": 0, "noise": 0.0}},
             "tokenizer": get_path('configs', 'test', 'tokenizer.yaml'),
-            "padding": "zero",
         }
         seen: list = []
         with FlashANSRDataset.from_config(dataset_cfg) as dataset:
@@ -94,7 +93,7 @@ class TestFlashANSRDataset(unittest.TestCase):
             'sampling': {'n_support': 3, 'n_validation': 0, 'noise': 0.0},
         })
         tokenizer = Tokenizer.from_config(get_path('configs', 'test', 'tokenizer.yaml'))
-        with FlashANSRDataset(source=source, tokenizer=tokenizer, padding='zero') as dataset:
+        with FlashANSRDataset(source=source, tokenizer=tokenizer) as dataset:
             for batch in dataset.iterate(size=7, batch_size=None):
                 batch = dataset.collate(batch)
                 assert isinstance(batch['input_ids'], torch.Tensor)

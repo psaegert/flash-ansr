@@ -31,13 +31,13 @@ from flash_ansr.data.serialization import (
 from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
-from flash_ansr.data.missing_values import ABSENT_INPUTS, MISSING_COUNTER_KEYS, validate_missing_values
+from flash_ansr.data.missing_values import MISSING_COUNTER_KEYS, validate_missing_values
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils import numerals
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from symbolic_data import LampleChartonCatalog, ProblemSource
 from flash_ansr.model.tokenizer import Tokenizer
-from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, is_off, refuse_removed
+from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, is_off, refuse_changed, refuse_removed
 from flash_ansr.preprocessing import FlashANSRPreprocessor
 from flash_ansr.utils.config_io import load_config, save_config
 from flash_ansr.utils.paths import substitute_root_path
@@ -99,6 +99,19 @@ REMOVED_DATASET_KEYS: dict[str, str] = {
                    "free parameter is a <constant>; " + T8_ERA_PIN),
     "noise_block": "the noise block was removed; " + NEVER_RELEASED,
 }
+
+#: Options that have one value now, each with that value: written with it, the key is ignored; any other value is
+#: refused by name; absent, it means the value.
+FIXED_DATASET_SETTINGS: dict[str, Any] = {
+    # every input the encoder is not given is written as NaN
+    "absent_inputs": "zero",
+    # an unused input column is not shown (its values are NaN), apart from the distractors
+    "padding": "zero",
+}
+#: Why an option of FIXED_DATASET_SETTINGS has one value, where that does not follow from the option alone.
+FIXED_DATASET_WHY: dict[str, str] = {
+    "padding": "random padding needed nan_bits absent inputs, and absent inputs are always zero",
+}
 #: Removed keys inside ``complexity_block``.
 REMOVED_COMPLEXITY_KEYS: dict[str, str] = {
     "p_hypothesize": ("hypothesized complexity was removed; the stated complexity (p_present) stays; "
@@ -145,8 +158,6 @@ class FlashANSRDataset:
         + support points) from its underlying generative catalog.
     tokenizer : Tokenizer
         Tokenizer used for expression serialization and padding.
-    padding : {"random", "zero"}
-        Strategy for padding numeric support points.
     preprocessor : FlashANSRPreprocessor, optional
         Prompt-aware preprocessor; when provided, prompt metadata can be
         injected during sampling or in worker processes.
@@ -164,7 +175,6 @@ class FlashANSRDataset:
         self,
         source: ProblemSource,
         tokenizer: Tokenizer,
-        padding: Literal["random", "zero"],
         preprocessor: FlashANSRPreprocessor | None = None,
         unconditional_prob: float = 0.0,
         condition_dropout: float | None = None,
@@ -173,17 +183,16 @@ class FlashANSRDataset:
         units_block: "dict[str, Any] | None" = None,
         distractor_block: "dict[str, Any] | None" = None,
         error_bars: bool = False,
-        absent_inputs: str = "nan_bits",
         missing_values: "dict[str, Any] | None" = None,
         **removed: Any,
     ) -> None:
         refuse_removed(removed, REMOVED_DATASET_KEYS, where="FlashANSRDataset")
-        unknown = sorted(set(removed) - set(REMOVED_DATASET_KEYS))
+        refuse_changed(removed, FIXED_DATASET_SETTINGS, where="FlashANSRDataset", why=FIXED_DATASET_WHY)
+        unknown = sorted(set(removed) - set(REMOVED_DATASET_KEYS) - set(FIXED_DATASET_SETTINGS))
         if unknown:
             raise TypeError(f"FlashANSRDataset got unexpected keyword arguments {unknown}")
         self.source = source
         self.tokenizer = tokenizer
-        self.padding = padding
         self.preprocessor = preprocessor
         # Fraction of generated examples emitted UNCONDITIONED (no condition) -> first-class optional
         # condition (CFG). 0.0 = every example conditioned (original behavior). Set only on the TRAIN
@@ -280,24 +289,14 @@ class FlashANSRDataset:
         # Units augmentation (flash_ansr.data.units): a change of units along
         # the law's own dimensional symmetry. The dimension inference reads the TAGGED canonical target.
         self.units_block = validate_units_block(units_block)
-        # Distractors (flash_ansr.data.distractors): some unused input columns keep their
-        # drawn values. They only exist where unused columns are zeroed at all.
+        # Distractors (flash_ansr.data.distractors): some unused input columns keep their drawn values.
         self.distractor_block = validate_distractor_block(distractor_block)
         # Error bars: emit each point's lower/upper bars ("err_tensors"), for a model built with
         # encoder_error_bars. The bars come from the source's structure x shape noise model (symbolic-data).
         self.error_bars = bool(error_bars)
-        if self.distractor_block is not None and padding != "zero":
-            raise ValueError("distractor_block requires padding='zero': with any other padding no column is zeroed.")
-        # Absent inputs (flash_ansr.data.missing_values): "zero" writes every input the encoder does not know -- an
-        # unused column, an absent bar, a missing value -- as NaN, for a model built with encoder_absent_inputs: zero.
-        if absent_inputs not in ABSENT_INPUTS:
-            raise ValueError(f"absent_inputs must be one of {ABSENT_INPUTS}, got {absent_inputs!r}")
-        if absent_inputs == "zero" and padding != "zero":
-            raise ValueError("absent_inputs='zero' requires padding='zero': only then is an unused column absent.")
-        self.absent_inputs = absent_inputs
+        # Absent inputs (flash_ansr.data.missing_values): every input the encoder does not know -- an unused column,
+        # an absent bar, a missing value -- is written as NaN, which the encoder reads as all-zero bits.
         self.missing_values = validate_missing_values(missing_values)
-        if self.missing_values is not None and absent_inputs != "zero":
-            raise ValueError("missing_values requires absent_inputs='zero': a missing value is shown as absent.")
         if self.complexity_block is not None:
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
             if missing_wrappers:
@@ -314,12 +313,10 @@ class FlashANSRDataset:
         self._stream = SharedMemoryWorkerPool(
             source=source,
             tokenizer=tokenizer,
-            padding=padding,
             complexity_block=self.complexity_block,
             units_block=self.units_block,
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
-            absent_inputs=self.absent_inputs,
             missing_values=self.missing_values,
         )
         self._preprocessor_prompt_config = (
@@ -380,8 +377,9 @@ class FlashANSRDataset:
 
         # Before anything is built: a removed option is refused by name, not after the catalog has loaded.
         refuse_removed(config_, REMOVED_DATASET_KEYS, where="dataset config")
+        refuse_changed(config_, FIXED_DATASET_SETTINGS, where="dataset config", why=FIXED_DATASET_WHY)
         target_dialect = check_target_dialect(config_.get("target_dialect"), where="dataset config")
-        for key in ("source", "tokenizer", "padding"):
+        for key in ("source", "tokenizer"):
             if key not in config_:
                 raise ValueError(f"Dataset config is missing required key {key!r}.")
 
@@ -445,7 +443,6 @@ class FlashANSRDataset:
         return cls(
             source=source_obj,
             tokenizer=tokenizer,
-            padding=config_["padding"],
             preprocessor=preprocessor,
             unconditional_prob=config_.get("unconditional_prob", 0.0),
             # v24 canonical key for the same probability; the constructor rejects a conflict.
@@ -455,7 +452,6 @@ class FlashANSRDataset:
             units_block=config_.get("units_block"),
             distractor_block=config_.get("distractor_block"),
             error_bars=bool(config_.get("error_bars", False)),
-            absent_inputs=config_.get("absent_inputs", "nan_bits"),
             missing_values=config_.get("missing_values"),
         )
 

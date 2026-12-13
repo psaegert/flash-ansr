@@ -293,7 +293,7 @@ def _source():  # type: ignore[no-untyped-def]
 
 def test_stream_scales_data_and_literals_consistently(v24_tokenizer: Tokenizer) -> None:
     n_applied = 0
-    with FlashANSRDataset(source=_source(), tokenizer=v24_tokenizer, padding="zero", target_dialect="tagged",
+    with FlashANSRDataset(source=_source(), tokenizer=v24_tokenizer, target_dialect="tagged",
                           units_block=dict(CFG)) as dataset:
         engine = dataset.source.catalog.simplipy_engine
         variables = list(dataset.source.catalog.variables)

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Options of the T8.3 recipe that have one value now.** A config that writes the value is accepted and the key
+  ignored; any other value is refused with a message that names the key (flash-ansr 0.20.2 is the last release that
+  builds the others); an absent key means the value. The T8.3 configs no longer write these keys.
+  - The input encoding (model config): `pre_encoder_bits: 64`, `sanitize_input_num: true` and
+    `encoder_absent_inputs: zero`.
+  - The data (dataset config and `FlashANSRDataset`): `absent_inputs: zero` and `padding: zero`. Random padding
+    needed `nan_bits` absent inputs, so it went with them.
+  - Changed defaults, for a config that leaves a key out: `pre_encoder_bits` 32 -> 64, `sanitize_input_num`
+    false -> true, and `encoder_absent_inputs` and the dataset's `absent_inputs` `nan_bits` -> `zero`. Every T8.3
+    config already wrote these values, so the T8.3 models and golden fixtures are unchanged.
 - **A self-attention block (SAB) builds no key/value norm.** Its fused `w_qkv` reads only the query stream, so its
   `norm_kv` was computed each forward and discarded, and it never received a gradient. ISAB and PMA keep theirs, since
   their cross-attention reads the key/value stream. Outputs are unchanged (the T8.3 golden fixtures hold bit for bit).
@@ -83,21 +93,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The vocabulary holds exactly the tokens the training stream can write, 170 in all: the numbers, `<constant>`,
     the complexity control, the expression wrappers, `<pad>`, `<bos>` and `<eos>`, the tagged dialect's delimiters
     and the engine's operators other than `+ - * / inv max min`, which the tagged dialect writes as bags.
-- **Absent inputs can be read as zeros, and training data can carry missing values.** `encoder_absent_inputs: zero`
-  in model.yaml builds an encoder that reads every input number it is not given (an unused column, an absent error
-  bar, a missing value) as all of its bits at 0, and every known number as all of its bits at +-1. The dataset's
-  `absent_inputs: zero` writes those inputs as NaN for it (it needs `padding: zero`), and the trainer refuses a model
-  and data that disagree. The default, `nan_bits`, is the encoding every existing model was trained with: unused
-  columns as 0.0 and absent bars through NaN's bit pattern. Existing configs and checkpoints are unchanged.
-- `missing_values: {p_instance, rate_min, rate_max}` in the dataset config (with `absent_inputs: zero`) removes input
+- **The encoder reads absent inputs as zeros, and training data can carry missing values.** The encoder reads every
+  input number it is not given (an unused column, an absent error bar, a missing value) as all of its bits at 0, and
+  every known number as all of its bits at +-1; the dataset writes those inputs as NaN for it. The released models
+  were trained with the earlier encoding (`nan_bits`: unused columns as 0.0, absent bars through NaN's bit pattern).
+- `missing_values: {p_instance, rate_min, rate_max}` in the dataset config removes input
   values at random: an instance has missing values with probability `p_instance`, draws a rate log-uniform on
   `[rate_min, rate_max]`, and each shown column then loses each value with a probability drawn uniformly on
   `[0, 2 x rate]`. A value goes missing whole, with its error bars; y is never missing. The stream counts
   `n_missing_instances` and `n_missing_values`.
-- `fit()` with a model built with `encoder_absent_inputs: zero` takes NaN in `X` as a missing value: the encoder sees
+- `fit()` with a model trained with missing values (`trained_with_missing_values: true`) takes NaN in `X` as a
+  missing value: the encoder sees
   it as absent, each candidate is fitted on the rows where y and the variables it reads are present, and `predict`
   returns NaN where such a variable is missing. Rows without y are not shown to the encoder. `inf` in `X` is refused,
-  and a model with the default encoding still refuses any non-finite `X`.
+  and any other model still refuses any non-finite `X`.
 - With missing values, candidates are ranked by one two-part code over every row with a finite y: a candidate's own
   rows under its residual variance, each row it cannot predict under the variance of y. The fit term of the score is
   `coverage * log10(fvu_all)` (`flash_ansr.scoring.ranking_fvu`), and a `pareto` front reads the same quantity: a row

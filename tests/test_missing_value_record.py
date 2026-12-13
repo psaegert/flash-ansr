@@ -15,16 +15,14 @@ from flash_ansr.data.missing_values import RECORD_KEY, record_trained_with_missi
 PRIOR = {"p_instance": 0.3, "rate_min": 0.05, "rate_max": 0.3}
 
 
-def _checkpoint(tmp_path, absent="zero", missing_values=None):  # type: ignore[no-untyped-def]
+def _checkpoint(tmp_path, missing_values=None):  # type: ignore[no-untyped-def]
     """A directory laid out like a training checkpoint: model.yaml (with its comments), its tokenizer, and the
     dataset_train.yaml of the run."""
     directory = tmp_path / "checkpoint_1"
     directory.mkdir(parents=True)
-    text = open(get_path("configs", "test", "model.yaml")).read()
-    text = text.replace("encoder_absent_inputs: zero", f"encoder_absent_inputs: {absent}")
-    (directory / "model.yaml").write_text(text)
+    (directory / "model.yaml").write_text(open(get_path("configs", "test", "model.yaml")).read())
     shutil.copy(get_path("configs", "test", "tokenizer.yaml"), directory / "tokenizer.yaml")
-    data = {"padding": "zero", "absent_inputs": absent}
+    data: dict = {}
     if missing_values is not None:
         data["missing_values"] = missing_values
     (directory / "dataset_train.yaml").write_text(yaml.safe_dump(data))
@@ -61,17 +59,6 @@ def test_complete_training_data_records_false(tmp_path):
     never = _checkpoint(tmp_path / "b", missing_values={**PRIOR, "p_instance": 0.0})
     assert record_trained_with_missing_values(str(never)) is False, "a prior that never fires shows no missing value"
     assert not shows_missing_values(None)
-
-
-def test_only_the_zero_encoding_can_have_been_trained_with_missing_values(tmp_path):
-    directory = _checkpoint(tmp_path, absent="nan_bits")
-    with pytest.raises(ValueError, match="encoder_absent_inputs: zero"):
-        record_trained_with_missing_values(str(directory), trained=True)
-    config = yaml.safe_load((directory / "model.yaml").read_text())
-    config.update(simplipy_engine="acj-4-llm_0.16", tokenizer=str(directory / "tokenizer.yaml"),
-                  trained_with_missing_values=True)
-    with pytest.raises(ValueError, match="encoder_absent_inputs: zero"):
-        FlashANSRModel.from_config(config)
 
 
 def test_without_the_training_data_the_value_must_be_given(tmp_path):

@@ -104,8 +104,8 @@ A `Candidate` carries `expression` (the candidate as the model stated it, refine
 
 ## Missing values
 
-A model built with `encoder_absent_inputs: zero` accepts NaN in `X` as a missing value. The encoder is shown the
-value as absent. Each candidate's constants are fitted on the rows where y and the variables it reads are present;
+A model trained with missing values (`trained_with_missing_values: true` in its model.yaml, which the trainer
+writes) accepts NaN in `X` as a missing value; any other model refuses it. The encoder is shown the value as absent. Each candidate's constants are fitted on the rows where y and the variables it reads are present;
 its `n_rows` counts them, `coverage` is their share of the rows with a finite y, and its `fvu` is taken on them.
 
 The ranking does not compare FVUs taken on different rows. It codes every row with a finite y once: a candidate's

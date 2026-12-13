@@ -1,9 +1,8 @@
-"""Absent inputs read as zeros, and missing input values (``encoder_absent_inputs`` / ``absent_inputs`` /
-``missing_values``).
+"""Absent inputs read as zeros, and missing input values (``missing_values``).
 
 The rule: every input number reaches the encoder as all of its bits at +-1 when it is known, and as all of its bits at
 0 when it is not. NaN is the one spelling of "not known" on the way there: an unused column, an absent error bar and a
-missing value alike. Training and fit() must write the same thing, and the old encoding stays as it was.
+missing value alike. Training and fit() must write the same thing.
 """
 import numpy as np
 import pytest
@@ -55,16 +54,15 @@ def _source():  # type: ignore[no-untyped-def]
 
 
 def _batches(tokenizer, steps=2, batch_size=8, **kw):  # type: ignore[no-untyped-def]
-    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero", target_dialect="tagged",
+    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, target_dialect="tagged",
                           **kw) as dataset:
         for batch in dataset.iterate(steps=steps, batch_size=batch_size):
             yield dataset.collate(batch, device=torch.device("cpu")), dict(dataset.stream_counters)
 
 
-def _model(absent: str, missing_values: bool = False) -> FlashANSRModel:
-    """The suite's test model with the given encoding; ``missing_values`` marks it trained with missing values."""
+def _model(missing_values: bool = False) -> FlashANSRModel:
+    """The suite's test model; ``missing_values`` marks it trained with missing values."""
     config = load_config(get_path("configs", "test", "model.yaml"))
-    config["encoder_absent_inputs"] = absent
     config["trained_with_missing_values"] = missing_values
     torch.manual_seed(0)
     return FlashANSRModel.from_config(config)
@@ -80,23 +78,17 @@ def test_a_number_is_all_zero_bits_when_not_known_and_zero_free_when_known():
     assert bool((known.abs() == 1).all()), "a known number, 0.0 included, keeps every bit at +-1"
 
 
-def test_the_old_encoding_is_unchanged():
+def test_the_encoder_reads_absent_inputs_as_zeros_and_the_numeric_channel_reads_plain_bits():
+    model = _model()
+    assert model.pre_encoder.absent_as_zero and not model.pre_encoder_numeric_tokens.absent_as_zero
     x = torch.tensor([[1.5, float("nan"), 0.0, -3.0]], dtype=torch.float64)
-    old = IEEE754PreEncoder(x.shape[-1], bits=64)(x)
-    assert torch.equal(old, (float_to_ieee754_bits(x, 64) - 0.5) * 2), "legacy keeps NaN's bit pattern"
-    assert bool((old.abs() == 1).all())
-    model = _model("nan_bits")
-    assert model.encoder_absent_inputs == "nan_bits" and not model.pre_encoder.absent_as_zero
-    config = load_config(get_path("configs", "test", "model.yaml"))
-    config.pop("encoder_absent_inputs")
-    assert FlashANSRModel.from_config(config).encoder_absent_inputs == "nan_bits", \
-        "a config without the key (every checkpoint before it) builds the old encoding"
-    with pytest.raises(ValueError, match="encoder_absent_inputs"):
-        _model("zeros")
+    plain = IEEE754PreEncoder(x.shape[-1], bits=64)(x)
+    assert torch.equal(plain, (float_to_ieee754_bits(x, 64) - 0.5) * 2), "without absent_as_zero: NaN's bit pattern"
+    assert bool((plain.abs() == 1).all())
 
 
 def test_training_noise_leaves_absent_inputs_at_exactly_zero():
-    model = _model("zero").train()
+    model = _model().train()
     captured: list[torch.Tensor] = []
     model.encoder.register_forward_pre_hook(lambda module, args: captured.append(args[0].detach().clone()))
     d = model.encoder_max_n_variables
@@ -159,24 +151,9 @@ def test_the_encoder_view_hides_whole_numbers_with_their_bars_and_never_y():
 
 # --- the stream ---------------------------------------------------------------------------------------------------
 
-def test_the_dataset_refuses_inconsistent_settings(tokenizer):
-    with pytest.raises(ValueError, match="absent_inputs"):
-        FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero", absent_inputs="zeros")
-    with pytest.raises(ValueError, match="padding='zero'"):
-        FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="random", absent_inputs="zero")
-    with pytest.raises(ValueError, match="requires absent_inputs='zero'"):
-        FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero", missing_values=dict(MISSING))
-
-
-def test_the_old_stream_writes_unused_columns_as_zeros(tokenizer):
-    for batch, _ in _batches(tokenizer, steps=1):
-        x = batch["x_tensors"][batch["data_attn_mask"]]
-        assert bool(torch.isfinite(x).all()) and bool((x == 0).any())
-
-
 def test_the_stream_writes_every_unknown_input_as_nan(tokenizer):
     seen = 0
-    for batch, _ in _batches(tokenizer, absent_inputs="zero"):
+    for batch, _ in _batches(tokenizer):
         x, mask, y = batch["x_tensors"], batch["data_attn_mask"], batch["y_tensors"]
         for row in range(x.shape[0]):
             live = x[row][mask[row]]
@@ -185,7 +162,7 @@ def test_the_stream_writes_every_unknown_input_as_nan(tokenizer):
             assert bool(torch.isnan(live[:, ~shown]).all()), "every other column is NaN, past the catalog's too"
             assert bool(torch.isfinite(y[row][mask[row]]).all())
             seen += 1
-        pre = _model("zero").pre_encoder(x)
+        pre = _model().pre_encoder(x)
         per_number = (pre == 0).sum(dim=-1)
         assert bool(((per_number == 0) | (per_number == pre.shape[-1])).all()), "a number is all-zero or zero-free"
     assert seen > 0
@@ -194,7 +171,7 @@ def test_the_stream_writes_every_unknown_input_as_nan(tokenizer):
 def test_missing_values_reach_the_encoder_as_whole_absent_numbers(tokenizer):
     holes = 0
     counters: dict = {}
-    for batch, counters in _batches(tokenizer, absent_inputs="zero", missing_values=dict(MISSING)):
+    for batch, counters in _batches(tokenizer, missing_values=dict(MISSING)):
         x, mask, y = batch["x_tensors"], batch["data_attn_mask"], batch["y_tensors"]
         for row in range(x.shape[0]):
             live = x[row][mask[row]]
@@ -208,11 +185,11 @@ def test_missing_values_reach_the_encoder_as_whole_absent_numbers(tokenizer):
 
 # --- inference ----------------------------------------------------------------------------------------------------
 
-def _estimator(absent: str, missing_values: bool = False) -> FlashANSR:
+def _estimator(missing_values: bool = False) -> FlashANSR:
     from simplipy import SimpliPyEngine
     tokenizer = Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
     return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True),
-                     flash_ansr_model=_model(absent, missing_values).eval(),
+                     flash_ansr_model=_model(missing_values).eval(),
                      tokenizer=tokenizer, generation_config=SoftmaxSamplingConfig(draws=4),
                      refine={'n_restarts': 1}, compute={'workers': 0}, model_directory=None)
 
@@ -230,7 +207,7 @@ def _spy_encoder_input(nsr: FlashANSR) -> list[torch.Tensor]:
 
 
 def test_fit_shows_the_encoder_what_training_shows_it():
-    nsr = _estimator("zero", missing_values=True)
+    nsr = _estimator(missing_values=True)
     seen = _spy_encoder_input(nsr)
     rng = np.random.default_rng(0)
     X = rng.uniform(1, 5, size=(20, 2))
@@ -248,7 +225,7 @@ def test_fit_shows_the_encoder_what_training_shows_it():
                              error_bars=False)
     _same(seen[0].reshape(expected.shape), expected)
     # the task verbs pack the encoder input the same way
-    task_input, _ = _encoder_batch(X[keep], y[keep], width, "cpu", absent_inputs="zero")
+    task_input, _ = _encoder_batch(X[keep], y[keep], width, "cpu")
     _same(task_input[0], expected)
 
 
@@ -264,17 +241,16 @@ def _with(value: float):  # type: ignore[no-untyped-def]
     return X, y
 
 
-@pytest.mark.parametrize("absent, missing_values", [("nan_bits", False), ("zero", False), ("zero", True)])
-def test_fit_refuses_inf_from_every_model(absent, missing_values):
+@pytest.mark.parametrize("missing_values", [False, True])
+def test_fit_refuses_inf_from_every_model(missing_values):
     with pytest.raises(ValueError, match="infinite values in 1 row"):
-        _estimator(absent, missing_values).generate(*_with(np.inf))
+        _estimator(missing_values).generate(*_with(np.inf))
 
 
-@pytest.mark.parametrize("absent", ["nan_bits", "zero"])
-def test_fit_refuses_nan_from_a_model_not_trained_with_missing_values(absent):
-    # The old encoding (A) and the zero encoding trained on complete data only (B): neither encoder has been shown a
-    # missing value. The message names the cause and both remedies.
-    nsr = _estimator(absent)
+def test_fit_refuses_nan_from_a_model_not_trained_with_missing_values():
+    # A model trained on complete data only: its encoder has never been shown a missing value. The message names the
+    # cause and both remedies.
+    nsr = _estimator()
     with pytest.raises(ValueError, match="not trained with missing values") as error:
         nsr.generate(*_with(np.nan))
     assert "Drop the incomplete rows or impute the missing values" in str(error.value)
@@ -282,16 +258,16 @@ def test_fit_refuses_nan_from_a_model_not_trained_with_missing_values(absent):
 
 
 def test_fit_takes_nan_from_a_model_trained_with_missing_values():
-    nsr = _estimator("zero", missing_values=True)
+    nsr = _estimator(missing_values=True)
     assert nsr.accepts_missing_values
     nsr.generate(*_with(np.nan))
 
 
-def test_a_zero_model_without_missing_values_still_shows_unused_columns_as_absent():
-    # The refusal is about NaN in X; on complete data a zero-encoding model reads the columns past the problem's own
-    # as absent (all-zero bits), as in its training, whether or not it was trained with missing values.
+def test_a_model_without_missing_values_still_shows_unused_columns_as_absent():
+    # The refusal is about NaN in X; on complete data a model reads the columns past the problem's own as absent
+    # (all-zero bits), as in its training, whether or not it was trained with missing values.
     for missing_values in (False, True):
-        nsr = _estimator("zero", missing_values)
+        nsr = _estimator(missing_values)
         seen = _spy_encoder_input(nsr)
         X, y = _with(3.0)
         nsr.generate(X, y)
@@ -323,7 +299,7 @@ def test_a_candidate_is_fitted_on_the_rows_its_own_variables_have():
 def _oracle(law: list[str]) -> FlashANSR:
     from simplipy import SimpliPyEngine
     from flash_ansr import OracleConfig
-    return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True), flash_ansr_model=_model("zero", missing_values=True).eval(),
+    return FlashANSR(simplipy_engine=SimpliPyEngine.load("base", install=True), flash_ansr_model=_model(missing_values=True).eval(),
                      tokenizer=Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml")),
                      generation_config=OracleConfig(expression=law), refine={"n_restarts": 4},
                      compute={"workers": 0}, model_directory=None)

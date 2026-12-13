@@ -612,7 +612,7 @@ def _candidate_rows(payload: dict[str, Any], X: np.ndarray,
                     y: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """The rows a candidate is fitted on, and what its ranking needs to code the rest.
 
-    With missing input values (NaN in X, a model that reads absent inputs as zeros), a candidate is fitted and
+    With missing input values (NaN in X, a model trained with missing values), a candidate is fitted and
     priced on the rows where its own variables and y are present, and its ``fvu`` uses the variance of y on those
     same rows. The payload gains ``n_rows`` (those rows), ``coverage`` (``n_rows`` over the rows with a finite y)
     and ``variance_ratio`` (var(y) on its rows over var(y) on all of them), from which :func:`_coded_fit` gives
@@ -1566,16 +1566,10 @@ class FlashANSR(BaseEstimator):
         return self.flash_ansr_model.encoder_max_n_variables - 1
 
     @property
-    def absent_inputs(self) -> str:
-        """How the model reads an input it is not given: "zero" (it then takes NaN in X as a missing value) or
-        "nan_bits" (the encoding before that option; X must be finite)."""
-        return str(getattr(self.flash_ansr_model, "encoder_absent_inputs", "nan_bits"))
-
-    @property
     def accepts_missing_values(self) -> bool:
         """Whether fit() takes NaN in X as a missing value: only from a model whose encoder was trained on instances
         with missing values (``trained_with_missing_values`` in its model.yaml, written by the trainer)."""
-        return self.absent_inputs == "zero" and bool(getattr(self.flash_ansr_model, "trained_with_missing_values", False))
+        return bool(getattr(self.flash_ansr_model, "trained_with_missing_values", False))
 
     # Read-only views of the config objects (the names the pipeline reads).
     @property
@@ -2228,8 +2222,8 @@ class FlashANSR(BaseEstimator):
         Parameters
         ----------
         X : ndarray or Tensor or DataFrame
-            Feature matrix where rows index observations and columns variables. A model built with
-            ``encoder_absent_inputs: zero`` takes NaN as a missing value: each candidate is fitted on the
+            Feature matrix where rows index observations and columns variables. A model trained with missing
+            values (``accepts_missing_values``) takes NaN as a missing value: each candidate is fitted on the
             rows where y and the variables it reads are present, and ranked by one two-part code over
             every row with a finite y, in which a row it cannot predict is coded at the variance of y
             (``Candidate.coverage``, :func:`flash_ansr.scoring.ranking_fvu`).
@@ -2510,14 +2504,12 @@ class FlashANSR(BaseEstimator):
                 padded[:, :n_input_columns] = bars[:, :n_input_columns]
                 padded[:, -1] = bars[:, -1]
                 err_tensor = torch.as_tensor(padded, dtype=X.dtype, device=X.device)
-            X_encoder, y_encoder, err_encoder = X, y, err_tensor
-            if self.absent_inputs == "zero":
-                # As in training: every input the model is not given is NaN (the unused columns past the problem's
-                # own, a missing value's bars), and a row without y is not shown at all. This holds for every model
-                # built with the zero encoding, whether or not it was trained with missing values.
-                X_encoder, err_encoder = mark_absent(X, err_tensor, n_input_columns)
-                X_encoder, y_encoder = X_encoder[y_finite_mask], y[y_finite_mask]
-                err_encoder = None if err_encoder is None else err_encoder[y_finite_mask]
+            # As in training: every input the model is not given is NaN (the unused columns past the problem's own,
+            # a missing value's bars), and a row without y is not shown at all. This holds for every model, whether
+            # or not it was trained with missing values.
+            X_encoder, err_encoder = mark_absent(X, err_tensor, n_input_columns)
+            X_encoder, y_encoder = X_encoder[y_finite_mask], y[y_finite_mask]
+            err_encoder = None if err_encoder is None else err_encoder[y_finite_mask]
             data_tensor = assemble_data(X_encoder, y_encoder, err_encoder,
                                         error_bars=bool(getattr(self.flash_ansr_model, "encoder_error_bars", False)))
 

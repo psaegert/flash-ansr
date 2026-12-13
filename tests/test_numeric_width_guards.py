@@ -81,7 +81,7 @@ def test_collate_normalizes_every_numeric_surface():
         special_tokens=["<pad>", "<bos>", "<eos>", "<constant>", "<expression>", "</expression>",
                         *NUMERAL_SPECIAL_TOKENS, "<float>"],
     )
-    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero") as dataset:
+    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer) as dataset:
         batch = {
             "input_ids": [[tokenizer["<bos>"], tokenizer["x1"]],
                           [tokenizer["<bos>"], tokenizer["x2"]]],
@@ -112,5 +112,5 @@ def test_the_shared_dtype_and_the_configured_width_are_the_same_number():
     from flash_ansr.utils.paths import get_path
 
     model = FlashANSRModel.from_config(get_path("configs", "test", "model.yaml"))
-    assert _torch.finfo(NUMERIC_DTYPE).bits == model.pre_encoder_bits
+    assert _torch.finfo(NUMERIC_DTYPE).bits == model.pre_encoder.encoding_size
     assert model.pre_encoder.encoding_size == model.pre_encoder_numeric_tokens.encoding_size

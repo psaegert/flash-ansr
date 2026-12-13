@@ -26,11 +26,10 @@ def _require(tokenizer: Any, token: str, verb: str) -> int:
 
 
 def _encoder_batch(X: np.ndarray, y: np.ndarray, n_variables: int,
-                   device: torch.device | str, error_bars: bool = False,
-                   absent_inputs: str = "nan_bits") -> tuple[torch.Tensor, torch.Tensor]:
+                   device: torch.device | str, error_bars: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack ``(X, y)`` into the (1, n_points, n_variables + 1) tensor the encoder reads (three times as wide, with
-    NaN bars, for a model built with ``encoder_error_bars``). For a model that reads absent inputs as zeros
-    (``absent_inputs="zero"``), the columns past the problem's own are NaN, as in training."""
+    NaN bars, for a model built with ``encoder_error_bars``). The columns past the problem's own are NaN, absent to
+    the encoder, as in training."""
     x_arr = torch.as_tensor(np.asarray(X, dtype=NUMERIC_DTYPE_NP))
     y_arr = torch.as_tensor(np.asarray(y, dtype=NUMERIC_DTYPE_NP)).reshape(-1, 1)
     if x_arr.ndim == 1:
@@ -42,8 +41,7 @@ def _encoder_batch(X: np.ndarray, y: np.ndarray, n_variables: int,
         raise ValueError("y contains non-finite values; drop or impute them before scoring.")
 
     x_padded = torch.as_tensor(pad_input_set(x_arr, n_variables))
-    if absent_inputs == "zero":
-        x_padded, _ = mark_absent(x_padded, None, int(x_arr.shape[1]))
+    x_padded, _ = mark_absent(x_padded, None, int(x_arr.shape[1]))
     data = assemble_data(x_padded, y_arr, None, error_bars=error_bars)
     data = data.unsqueeze(0).to(device)
     attn_mask = torch.ones(1, data.shape[1], dtype=torch.bool, device=device)
@@ -95,8 +93,7 @@ def score_outliers(estimator: Any, X: np.ndarray, y: np.ndarray) -> np.ndarray:
 
     device = model.device
     data, attn_mask = _encoder_batch(X, y, estimator.n_variables, device,
-                                     error_bars=bool(getattr(model, "encoder_error_bars", False)),
-                                     absent_inputs=getattr(model, "encoder_absent_inputs", "nan_bits"))
+                                     error_bars=bool(getattr(model, "encoder_error_bars", False)))
 
     # A minimal <bos> <eos> decoder input: the head reads point_representations, which the ENCODER
     # populates, so the decoder side only has to be well-formed, never meaningful.

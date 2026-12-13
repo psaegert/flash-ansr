@@ -61,9 +61,6 @@ source:
         sign: {mixed: 0.5, up: 0.25, down: 0.25}   # per problem; ours, unsourced
         min_count: 1                        # Hoeting, Raftery & Madigan 1996
 tokenizer: './tokenizer.yaml'
-padding: 'zero'
-# Every input the encoder is not given is NaN (the model reads it as all-zero bits: encoder_absent_inputs: zero).
-absent_inputs: 'zero'
 target_dialect: 'tagged'
 complexity_block:
   p_present: 0.4

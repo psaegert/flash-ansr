@@ -152,7 +152,6 @@ def test_the_dataset_is_guarded(named, mode, installed_has_key, tmp_path, monkey
     dataset_config = {
         "source": {"catalog": str(catalog_path), "sampling": {"n_support": "prior", "n_validation": 0, "noise": 0.0}},
         "tokenizer": get_path("configs", "test", "tokenizer.yaml"),
-        "padding": "zero",
     }
     if mode == "keyless":
         _keyless_build(monkeypatch, source_module)

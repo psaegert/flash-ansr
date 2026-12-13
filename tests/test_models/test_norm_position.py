@@ -83,35 +83,12 @@ class TestFlashANSRModelAblations:
 
     def _forward(self, model: FlashANSRModel) -> torch.Tensor:
         batch, set_size, n_vars = 4, 6, 11
-        # The pre-encoder REINTERPRETS rather than converts, so each arm gets the width it
-        # was built for. binary16 is the lossy arm and casts from anything.
-        dtype = torch.float64 if model.pre_encoder_bits == 64 else torch.float32
-        x = torch.randn(batch, set_size, n_vars, dtype=dtype)
+        x = torch.randn(batch, set_size, n_vars, dtype=torch.float64)
         seq_len = 9
         tokens = torch.randint(
             len(model.tokenizer.special_tokens), len(model.tokenizer), (batch, seq_len)
         )
         return model.forward(tokens, x)
-
-    def test_config_pins_the_numeric_width_explicitly(self):
-        """v25: configs PIN the width rather than inherit it (artifacts are pinned)."""
-        model = FlashANSRModel.from_config(get_path('configs', 'test', 'model.yaml'))
-        assert model.pre_encoder.encoding_size == 64
-        assert model.pre_encoder_bits == 64
-        assert model.pre_encoder_numeric_tokens.encoding_size == 64
-        for layer in model.decoder.layers:
-            assert layer.norm_position == "pre"
-
-    def test_the_code_default_stays_32_for_the_frozen_v24_checkpoints(self):
-        """The v24 checkpoint model.yamls OMIT pre_encoder_bits and rely on this default.
-        Flipping it would silently rebuild them at the wrong width; keeping it means their
-        shape mismatch is what fails, loudly, at load_weights(strict=True)."""
-        from flash_ansr.utils.config_io import load_config
-        cfg = load_config(get_path('configs', 'test', 'model.yaml'))
-        assert 'pre_encoder_bits' in cfg, "the pin itself is the thing under test"
-        del cfg['pre_encoder_bits']
-        model = FlashANSRModel.from_config(cfg)
-        assert model.pre_encoder_bits == 32
 
     def test_b1_post_norm_decoder(self):
         from flash_ansr.utils.config_io import load_config
@@ -155,7 +132,6 @@ class TestFlashANSRModelAblations:
             decoder_use_rope_cross_attn=cfg['decoder_use_rope_cross_attn'],
             decoder_block_norm_position='post',
             encoder_block_norm_position='post',
-            pre_encoder_bits=32,
             use_checkpointing=cfg['use_checkpointing'],
         )
         for layer in model.decoder.layers:
@@ -167,29 +143,6 @@ class TestFlashANSRModelAblations:
         for sab in model.encoder.sabs:
             assert sab.mab.norm_position == "post"
         assert model.encoder.pma.mab.norm_position == "post"
-        logits = self._forward(model)
-        assert logits.shape[-1] == len(model.tokenizer)
-        assert torch.isfinite(logits).all()
-
-    def test_b2_pre_encoder_16bit(self):
-        from flash_ansr.utils.config_io import load_config
-        cfg = load_config(get_path('configs', 'test', 'model.yaml'))
-
-        from simplipy import SimpliPyEngine
-        from flash_ansr.model.tokenizer import Tokenizer
-        engine = SimpliPyEngine.load(cfg["simplipy_engine"], install=True)
-        tokenizer = Tokenizer.from_config(get_path('configs', 'test', 'tokenizer.yaml'))
-
-        kwargs = {k: cfg[k] for k in cfg
-                  if k not in ('simplipy_engine', 'tokenizer', 'pre_encoder_bits')}
-        model = FlashANSRModel(
-            simplipy_engine=engine,
-            tokenizer=tokenizer,
-            pre_encoder_bits=16,
-            **kwargs,
-        )
-        assert model.pre_encoder.encoding_size == 16
-        assert model.pre_encoder_numeric_tokens.encoding_size == 16
         logits = self._forward(model)
         assert logits.shape[-1] == len(model.tokenizer)
         assert torch.isfinite(logits).all()

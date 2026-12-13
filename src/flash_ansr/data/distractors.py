@@ -1,7 +1,7 @@
 """Real-valued unused input columns -- distractors -- in the training stream.
 
 The catalog draws every one of the pool's input columns from the same support prior, and the stream zeroes the
-columns the expression does not use (``padding: 'zero'``). The model therefore never trains on an irrelevant column
+columns the expression does not use. The model therefore never trains on an irrelevant column
 that carries values, while real data has them (srsd-dummy's dummies, Korns' unused inputs, the data catalogs' extra
 features). The distractor block keeps some of those columns as drawn:
 
@@ -113,16 +113,14 @@ def draw_distractors(*, x_support: np.ndarray, variables: Sequence[str], used: "
 
 class ObservedColumns:
     """The stream's answer to symbolic-data's ``ProblemSource.observed_columns``: which columns an instance will show
-    (the law's own plus, with ``padding: 'zero'``, its distractors), decided BEFORE the noise is drawn. Errors in x
+    (the law's own plus its distractors), decided BEFORE the noise is drawn. Errors in x
     and the ``input`` noise structure then range over exactly the visible columns, exchangeably, so noise cannot
     tell a used column from a distractor. The stream reads the choice back from ``Problem.noise['observed']``."""
 
-    def __init__(self, cfg: "Mapping[str, Any] | None", padding: str) -> None:
-        self.cfg, self.padding = cfg, padding
+    def __init__(self, cfg: "Mapping[str, Any] | None") -> None:
+        self.cfg = cfg
 
     def __call__(self, variables: Sequence[str], used: Sequence[int], rng: np.random.Generator) -> "list[int] | None":
-        if self.padding != "zero":
-            return None             # every column carries values
         names = {variables[int(k)] for k in used}
         kept = choose_distractors(variables=variables, used=names, rng=rng, cfg=self.cfg) if self.cfg else []
         index = {v: k for k, v in enumerate(variables)}

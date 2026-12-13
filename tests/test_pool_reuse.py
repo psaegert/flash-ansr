@@ -19,7 +19,7 @@ def _dataset() -> FlashANSRDataset:
         'sampling': {'n_support': 3, 'n_validation': 0, 'noise': 0.0},
     })
     tokenizer = Tokenizer.from_config(get_path('configs', 'test', 'tokenizer.yaml'))
-    return FlashANSRDataset(source=source, tokenizer=tokenizer, padding='zero')
+    return FlashANSRDataset(source=source, tokenizer=tokenizer)
 
 
 def test_a_drained_stream_keeps_its_pool() -> None:

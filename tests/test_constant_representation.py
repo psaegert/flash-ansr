@@ -155,7 +155,7 @@ def test_the_format_tokens_are_required() -> None:
         catalog = _DummyCatalog()
 
     with pytest.raises(ValueError, match="uint_frac_masked"):
-        FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero", target_dialect="tagged")
+        FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, target_dialect="tagged")
 
 
 def test_collate_labels_are_unmasked_shifted_inputs(tokenizer: Tokenizer) -> None:
@@ -186,7 +186,7 @@ def test_dataset_with_preprocessor_prompting_is_guarded(tokenizer: Tokenizer) ->
         catalog=source.catalog,
         prompt_config=load_config(get_path("configs", "test", "dataset_train.yaml"))["preprocessor"]["prompt"],
     )
-    with FlashANSRDataset(source=source, tokenizer=tokenizer, padding="zero", target_dialect="tagged",
+    with FlashANSRDataset(source=source, tokenizer=tokenizer, target_dialect="tagged",
                           preprocessor=preprocessor) as dataset:
         with pytest.raises(NotImplementedError):
             next(iter(dataset.iterate(steps=1, batch_size=2, preprocess=True)))

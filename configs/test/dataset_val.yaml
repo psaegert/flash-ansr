@@ -5,9 +5,6 @@ source:
     n_validation: 0
     noise: 0.0
 tokenizer: './tokenizer.yaml'
-padding: 'zero'
-# Every input the encoder is not given is NaN (the model reads it as all-zero bits: encoder_absent_inputs: zero).
-absent_inputs: 'zero'
 # Targets are the engine's tagged canonical form, the one the integer-fraction format is defined on.
 target_dialect: 'tagged'
 preprocessor:

@@ -201,8 +201,7 @@ class TestStream:
     def test_targets_carry_no_values_and_no_flags(self, numeral_tokenizer: Tokenizer) -> None:
         complexity = {"p_present": 0.5}
         vocab = list(numeral_tokenizer.vocab)
-        with FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, padding="zero",
-                              target_dialect="tagged", complexity_block=complexity) as dataset:
+        with FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, target_dialect="tagged", complexity_block=complexity) as dataset:
             for batch in dataset.iterate(steps=2, batch_size=8):
                 batch = dataset.collate(batch, device=torch.device("cpu"))
                 for row in range(batch["input_ids"].shape[0]):
@@ -221,23 +220,19 @@ class TestStream:
         the dialect writes as a token (sin) refuses by name."""
         config = _numeral_tokenizer_config()
         config["operators"] = [op for op in config["operators"] if op not in ("+", "-", "*", "/")]
-        with FlashANSRDataset(source=_source(), tokenizer=Tokenizer.from_config(config), padding="zero",
-                              target_dialect="tagged") as dataset:
+        with FlashANSRDataset(source=_source(), tokenizer=Tokenizer.from_config(config), target_dialect="tagged") as dataset:
             for batch in dataset.iterate(steps=1, batch_size=8):
                 assert dataset.collate(batch, device=torch.device("cpu"))["input_ids"].shape[0] == 8
         config["operators"].remove("sin")
         with pytest.raises(ValueError, match="sin"):
-            FlashANSRDataset(source=_source(), tokenizer=Tokenizer.from_config(config), padding="zero",
-                             target_dialect="tagged")
+            FlashANSRDataset(source=_source(), tokenizer=Tokenizer.from_config(config), target_dialect="tagged")
 
     def test_the_explicit_dialect_refuses(self, numeral_tokenizer: Tokenizer) -> None:
         with pytest.raises(ValueError, match="target_dialect='explicit'.*tagged canonical"):
-            FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, padding="zero",
-                             target_dialect="explicit")
+            FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, target_dialect="explicit")
 
     def test_an_overlong_sequence_stops_the_stream(self, numeral_tokenizer: Tokenizer) -> None:
-        with FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, padding="zero",
-                              target_dialect="tagged") as dataset:
+        with FlashANSRDataset(source=_source(), tokenizer=numeral_tokenizer, target_dialect="tagged") as dataset:
             with pytest.raises(Exception, match="never truncates"):
                 for _ in dataset.iterate(steps=1, batch_size=4, max_seq_len=5):
                     pass

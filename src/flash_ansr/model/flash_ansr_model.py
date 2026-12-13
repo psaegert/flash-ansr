@@ -18,7 +18,7 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, record_non_finite_drop, simplify_realized)
 from flash_ansr.model.tokenizer import Tokenizer
-from flash_ansr.removed import NEVER_RELEASED, PIN_0202, T8_ERA_PIN, refuse_removed
+from flash_ansr.removed import NEVER_RELEASED, PIN_0202, T8_ERA_PIN, refuse_changed, refuse_removed
 from flash_ansr.model.pre_encoder import IEEE754PreEncoder
 from flash_ansr.preprocessing import FlashANSRPreprocessor, PromptPrefix
 from flash_ansr.model.encoders import SetTransformer
@@ -81,10 +81,6 @@ _DEPLOYED_STATIC_ENABLED = True
 # transient of ~18.6 free) with margin and trips on a gross over-budget chunk.
 _VRAM_GUARD_FRACTION = 0.9
 
-#: How the encoder reads an absent input (see ``FlashANSRModel.__init__``): "nan_bits" (the encoding of every model
-#: before the option) or "zero".
-ENCODER_ABSENT_INPUTS = ("nan_bits", "zero")
-
 _PIN_0202 = PIN_0202
 _NEVER_RELEASED = NEVER_RELEASED
 #: Architecture options that were removed, each with where a model that used it still runs. A config that sets one
@@ -97,6 +93,20 @@ REMOVED_MODEL_KEYS: dict[str, str] = {
     "encoder_attn_gate": "attention output gates were removed; " + _NEVER_RELEASED,
     "encoder_attn_qk_norm": "QK-norm was removed; " + _NEVER_RELEASED,
 }
+
+#: Options that have one value now, each with that value. A config that writes the value is accepted and the key
+#: ignored; any other value is refused by name (from_config); an absent key means the value.
+FIXED_MODEL_SETTINGS: dict[str, Any] = {
+    # every input number reaches the encoder and the numeric channel as its 64 IEEE-754 bits
+    "pre_encoder_bits": 64,
+    # a token without a number adds no numeric embedding
+    "sanitize_input_num": True,
+    # an input the encoder is not given reads as all-zero bits
+    "encoder_absent_inputs": "zero",
+}
+
+#: The width of the bit encoding of every input number, the numeric dtype's.
+PRE_ENCODER_BITS = 64
 
 # Per-row pad the spill-guard uses, DELIBERATELY LARGER than suggest_batch_size_dims's cap overhead (1.6)
 # so the guard is an INDEPENDENT backstop: a guard self-consistent with the cap could never catch a cap
@@ -154,7 +164,6 @@ class FlashANSRModel(nn.Module):
 
         decoder_block_norm_position: str = "pre",
         encoder_block_norm_position: str = "pre",
-        pre_encoder_bits: int = 32,
 
         use_checkpointing: bool = False,
 
@@ -165,9 +174,7 @@ class FlashANSRModel(nn.Module):
         head_fp32: bool = True,
 
         encoder_mask_query_norms: bool = False,
-        sanitize_input_num: bool = False,
         encoder_error_bars: bool = False,
-        encoder_absent_inputs: str = "nan_bits",
         trained_with_missing_values: bool = False,
 
         decoder_data_mode: str = "cross_attention",
@@ -186,44 +193,24 @@ class FlashANSRModel(nn.Module):
         self.simplipy_engine = simplipy_engine
         self.tokenizer = tokenizer
         self.encoder_max_n_variables = encoder_max_n_variables
-        # Zero the numeric-token embedding inputs at positions whose input_num is NaN (i.e. no
-        # numeric payload). NaN must be detected on the RAW values: the IEEE-754 bit pre-encoder
-        # maps NaN to a valid ±1 bit pattern, so isnan on the pre-encodings never fires. Legacy
-        # models (flag False) were trained WITH the NaN-pattern embedding at every non-constant
-        # position and must keep receiving it.
-        self.sanitize_input_num = sanitize_input_num
-
-        # 64 joins 16 and 32 (v25). The DEFAULT stays 32: a v24 checkpoint's `model.yaml` omits the
-        # key entirely and relies on it, so flipping the default would silently rebuild
-        # those checkpoints at the wrong width. Every new config pins the value explicitly.
-        if pre_encoder_bits not in (16, 32, 64):
-            raise ValueError(f"pre_encoder_bits must be 16, 32 or 64, got {pre_encoder_bits}")
-        self.pre_encoder_bits = pre_encoder_bits
 
         # Error bars (flash_ansr.data.error_bars): each point carries [x, y, lower bars, upper bars],
         # three columns per coordinate, NaN where no bar is given. Off by default: older checkpoints load unchanged.
         self.encoder_error_bars = bool(encoder_error_bars)
         self.encoder_data_columns = encoder_max_n_variables * (3 if self.encoder_error_bars else 1)
 
-        # Absent inputs (an unused column, an absent error bar, a missing value). "zero": every input number is
-        # ±1 bits when its value is known and all zeros when it is not, NaN being the one spelling of "not known"
-        # upstream. "nan_bits": unused columns arrive as 0.0 and absent bars as NaN, both read through their bit
-        # patterns -- the encoding of every model before the option, and the default, so they load unchanged.
-        if encoder_absent_inputs not in ENCODER_ABSENT_INPUTS:
-            raise ValueError(f"encoder_absent_inputs must be one of {ENCODER_ABSENT_INPUTS}, got {encoder_absent_inputs!r}")
-        self.encoder_absent_inputs = encoder_absent_inputs
+        # Absent inputs (an unused column, an absent error bar, a missing value): every input number is ±1 bits when
+        # its value is known and all zeros when it is not, NaN being the one spelling of "not known" upstream.
         # A record of the training data, not a setting: whether the encoder was trained on instances with missing
         # values (the dataset's missing_values prior). The trainer writes it into each checkpoint's model.yaml
         # (record_trained_with_missing_values); fit() takes NaN in X only from a model that has it.
-        if trained_with_missing_values and encoder_absent_inputs != "zero":
-            raise ValueError("trained_with_missing_values needs encoder_absent_inputs: zero, the only encoding that "
-                             "shows a missing value to the encoder")
         self.trained_with_missing_values = bool(trained_with_missing_values)
         self.pre_encoder = IEEE754PreEncoder(
-            input_size=self.encoder_data_columns, bits=pre_encoder_bits,
-            absent_as_zero=encoder_absent_inputs == "zero")
+            input_size=self.encoder_data_columns, bits=PRE_ENCODER_BITS, absent_as_zero=True)
 
-        self.pre_encoder_numeric_tokens = IEEE754PreEncoder(input_size=1, bits=pre_encoder_bits)
+        # The numeric channel: a token's number as its bits. A token without a number (NaN) gets no numeric
+        # embedding at all (see forward), so its bits are never read.
+        self.pre_encoder_numeric_tokens = IEEE754PreEncoder(input_size=1, bits=PRE_ENCODER_BITS)
         self.pre_encoder_noise_scale = pre_encoder_noise_scale
         self.numeric_embedding = nn.Linear(self.pre_encoder_numeric_tokens.output_size, decoder_input_dim)
 
@@ -458,7 +445,7 @@ class FlashANSRModel(nn.Module):
 
         # Validate the required keys up front so a missing/renamed field yields one clear, actionable
         # error instead of an opaque bare KeyError from deep inside the constructor call below. Keys
-        # read via .get(...) with a default (optional_condition, pre_encoder_bits, the *_norm_position
+        # read via .get(...) with a default (optional_condition, the *_norm_position
         # and rope-optional flags, ...) are intentionally NOT required here.
         required_keys: tuple[str, ...] = (
             "simplipy_engine", "tokenizer", "pre_encoder_noise_scale",
@@ -480,6 +467,7 @@ class FlashANSRModel(nn.Module):
         if enabled_removed:
             raise ValueError("; ".join(f"model config sets {key}: true, but {REMOVED_MODEL_KEYS[key]}"
                                        for key in enabled_removed))
+        refuse_changed(config_, FIXED_MODEL_SETTINGS, where="model config")
         missing_keys = [key for key in required_keys if key not in config_]
         if missing_keys:
             raise KeyError(
@@ -534,7 +522,6 @@ class FlashANSRModel(nn.Module):
 
             decoder_block_norm_position=config_.get("decoder_block_norm_position", "pre"),
             encoder_block_norm_position=config_.get("encoder_block_norm_position", "pre"),
-            pre_encoder_bits=config_.get("pre_encoder_bits", 32),
 
             use_checkpointing=config_["use_checkpointing"],
 
@@ -545,9 +532,7 @@ class FlashANSRModel(nn.Module):
             head_fp32=config_.get("head_fp32", True),
 
             encoder_mask_query_norms=config_.get("encoder_mask_query_norms", False),
-            sanitize_input_num=config_.get("sanitize_input_num", False),
             encoder_error_bars=config_.get("encoder_error_bars", False),
-            encoder_absent_inputs=config_.get("encoder_absent_inputs", "nan_bits"),
             trained_with_missing_values=config_.get("trained_with_missing_values", False),
 
             decoder_data_mode=data_mode,
@@ -590,8 +575,7 @@ class FlashANSRModel(nn.Module):
         # exactly zero, as inference sees them.
         if self.training:
             noise = torch.randn_like(data_pre_encodings) * self.pre_encoder_noise_scale
-            if self.pre_encoder.absent_as_zero:
-                noise = noise * (data_pre_encodings != 0)
+            noise = noise * (data_pre_encodings != 0)
             data_pre_encodings = data_pre_encodings + noise
 
         # Encoder forward pass; with the outlier head enabled, the per-point (pre-pooling)
@@ -676,18 +660,14 @@ class FlashANSRModel(nn.Module):
             numeric_embeddings = self.numeric_embedding(input_num_pre_encodings)
             if numeric_embeddings.dim() == 4 and numeric_embeddings.size(-2) == 1:
                 numeric_embeddings = numeric_embeddings.squeeze(-2)
-            if self.sanitize_input_num:
-                # NaN marks "no numeric payload at this position". Detect it on the RAW values:
-                # the bit pre-encoder maps NaN to a valid ±1 pattern, so checking the
-                # pre-encodings (as legacy code did) can never fire. Zero the embedding OUTPUT
-                # (not the input bits): numeric_embedding has a bias, so a zeroed bit-vector
-                # would still inject a learned constant. Legacy models keep the NaN-pattern
-                # embedding they were trained with (flag defaults to False).
-                payload_mask = ~torch.isnan(input_num)
-                if payload_mask.dim() == numeric_embeddings.dim():
-                    numeric_embeddings = numeric_embeddings * payload_mask
-                else:
-                    numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
+            # NaN marks "no number at this position". Detected on the RAW values: the bit pre-encoder maps NaN to
+            # a valid ±1 pattern. The embedding OUTPUT is zeroed, not the input bits: numeric_embedding has a bias,
+            # so a zeroed bit-vector would still add a learned constant.
+            payload_mask = ~torch.isnan(input_num)
+            if payload_mask.dim() == numeric_embeddings.dim():
+                numeric_embeddings = numeric_embeddings * payload_mask
+            else:
+                numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
         else:
             numeric_embeddings = None
 
@@ -766,13 +746,12 @@ class FlashANSRModel(nn.Module):
             numeric_embeddings = self.numeric_embedding(input_num_pre_encodings)
             if numeric_embeddings.dim() == 4 and numeric_embeddings.size(-2) == 1:
                 numeric_embeddings = numeric_embeddings.squeeze(-2)
-            if self.sanitize_input_num:
-                # See forward(): zero the embedding OUTPUT at NaN (no-payload) positions.
-                payload_mask = ~torch.isnan(input_num)
-                if payload_mask.dim() == numeric_embeddings.dim():
-                    numeric_embeddings = numeric_embeddings * payload_mask
-                else:
-                    numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
+            # See forward(): zero the embedding OUTPUT at NaN (no-number) positions.
+            payload_mask = ~torch.isnan(input_num)
+            if payload_mask.dim() == numeric_embeddings.dim():
+                numeric_embeddings = numeric_embeddings * payload_mask
+            else:
+                numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
         else:
             numeric_embeddings = None
 

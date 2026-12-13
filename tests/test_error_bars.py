@@ -61,7 +61,7 @@ def _source(noise):  # type: ignore[no-untyped-def]
 
 
 def _batches(tokenizer, noise, steps=2, batch_size=8, seed=None, **kw):  # type: ignore[no-untyped-def]
-    with FlashANSRDataset(source=_source(noise), tokenizer=tokenizer, padding="zero", target_dialect="tagged",
+    with FlashANSRDataset(source=_source(noise), tokenizer=tokenizer, target_dialect="tagged",
                           **kw) as dataset:
         for batch in dataset.iterate(steps=steps, batch_size=batch_size, seed=seed):
             yield dataset.collate(batch, device=torch.device("cpu"))
@@ -127,11 +127,11 @@ def test_the_stream_emits_bars_and_the_observed_inputs(tokenizer):
             live = mask[row]
             e = err[row][live]
             assert torch.isnan(err[row][~live]).all(), "padding rows carry no bars"
-            zero_cols = (x[row][live] == 0).all(dim=0)
-            assert torch.isnan(e[:, :-1][:, zero_cols]).all(), "a zeroed (unused) column carries no bar"
+            absent_cols = torch.isnan(x[row][live]).all(dim=0)
+            assert torch.isnan(e[:, :-1][:, absent_cols]).all(), "an absent (unused) column carries no bar"
             assert torch.isfinite(e[:, -1]).all() and (e[:, -1] >= 0).all(), "every y carries a bar (style all)"
             seen_bars += 1
-            used = ~zero_cols
+            used = ~absent_cols
             if used.any() and torch.isfinite(e[:, :-1][:, used]).all():
                 seen_x_noise += 1
     assert seen_bars > 0 and seen_x_noise > 0, "vacuous"
@@ -144,14 +144,14 @@ def test_the_observed_inputs_differ_from_the_clean_ones(tokenizer):
     # With x noise off the encoder reads exactly the support grid: every used value lies in [1, 5].
     for batch in _batches(tokenizer, clean, steps=1, seed=0, error_bars=True):
         x = batch["x_tensors"][batch["data_attn_mask"]]
-        nz = x[x != 0]
+        nz = x[torch.isfinite(x)]   # the shown values; an unused column is NaN
         assert ((nz >= 1) & (nz <= 5)).all()
         assert torch.isnan(batch["err_tensors"][..., :-1, :]).all(), "no x noise, no x bars"
     moved = 0
     # Seeded: an unseeded batch of 8 moves no value past the bounds 3.5 % of the time (14 of 400 measured).
     for batch in _batches(tokenizer, NOISE, steps=1, seed=0, error_bars=True):
         x = batch["x_tensors"][batch["data_attn_mask"]]
-        nz = x[x != 0]
+        nz = x[torch.isfinite(x)]   # the shown values; an unused column is NaN
         moved += int(((nz < 1) | (nz > 5)).sum())
     assert moved > 0, "x noise at level up to 0.1 should push some value past the support bounds"
 

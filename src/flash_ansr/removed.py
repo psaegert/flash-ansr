@@ -39,6 +39,22 @@ def is_off(value: Any) -> bool:
     return False
 
 
+def refuse_changed(settings: Mapping[str, Any], fixed: Mapping[str, Any], *, where: str,
+                   reason: str = PIN_0202, why: Mapping[str, str] | None = None) -> None:
+    """Raise ``ValueError`` naming every key of ``fixed`` that ``settings`` sets to another value than its own.
+
+    ``fixed`` maps an option that now has one value to that value. Written with it, as older configs write such
+    options, the key is ignored; absent, it means that value. ``reason`` names the release that builds the others;
+    ``why`` adds, per key, why the other values went where that does not follow from the option alone.
+    """
+    why = why or {}
+    changed = [key for key in fixed if key in settings and settings[key] != fixed[key]]
+    if changed:
+        raise ValueError("; ".join(
+            f"{where} sets {key}={settings[key]!r}, but {key} is always {fixed[key]!r} now: the other values were "
+            f"removed{f' ({why[key]})' if key in why else ''}; {reason}" for key in changed))
+
+
 def refuse_removed(settings: Mapping[str, Any], removed: Mapping[str, str], *, where: str) -> None:
     """Raise ``ValueError`` naming every key of ``removed`` that ``settings`` turns on.
 

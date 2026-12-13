@@ -60,8 +60,7 @@ def _source():  # type: ignore[no-untyped-def]
 
 
 def _iterate(tokenizer, steps=2, batch_size=8, **blocks):  # type: ignore[no-untyped-def]
-    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero",
-                          target_dialect="tagged", **blocks) as dataset:
+    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, target_dialect="tagged", **blocks) as dataset:
         for batch in dataset.iterate(steps=steps, batch_size=batch_size):
             yield dataset.collate(batch, device=torch.device("cpu"))
 
@@ -153,8 +152,7 @@ def test_per_task_ce_splits_by_segment() -> None:
 def test_ce_split_metrics_cross_tasks_with_conditioning(tokenizer) -> None:  # type: ignore[no-untyped-def]
     from flash_ansr.train.train import _ce_split_metrics
 
-    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero",
-                          target_dialect="tagged",
+    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, target_dialect="tagged",
                           condition_dropout=0.5,
                           complexity_block={"p_present": 0.5}) as ds:
         for batch in ds.iterate(steps=1, batch_size=32):
@@ -180,8 +178,7 @@ def test_ce_split_metrics_cross_tasks_with_conditioning(tokenizer) -> None:  # t
 def test_ce_split_anchor_is_the_cross_arm_common_ground(tokenizer) -> None:  # type: ignore[no-untyped-def]
     from flash_ansr.train.train import _ce_split_metrics
 
-    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero",
-                          target_dialect="tagged",
+    with FlashANSRDataset(source=_source(), tokenizer=tokenizer, target_dialect="tagged",
                           condition_dropout=0.5,
                           complexity_block={"p_present": 0.5}) as ds:
         for batch in ds.iterate(steps=1, batch_size=32):
@@ -239,7 +236,7 @@ def test_a_stated_complexity_can_carry_a_spread(tokenizer) -> None:  # type: ign
                                     {"median": 20000.0, "log_sd": 1.0, "max": 1e6}])
 def test_the_spread_prior_is_pinned_explicitly(tokenizer, spread) -> None:  # type: ignore[no-untyped-def]
     with pytest.raises(ValueError, match="spread"):
-        FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero", target_dialect="tagged",
+        FlashANSRDataset(source=_source(), tokenizer=tokenizer, target_dialect="tagged",
                          complexity_block={"p_present": 1.0, "spread": spread})
 
 
@@ -297,7 +294,7 @@ def test_a_stated_complexity_comes_in_three_forms_and_a_range_contains_mu(range_
 
 def test_a_range_needs_the_range_token(tokenizer) -> None:  # type: ignore[no-untyped-def]
     with pytest.raises(ValueError, match="<range>"):
-        FlashANSRDataset(source=_source(), tokenizer=tokenizer, padding="zero", target_dialect="tagged",
+        FlashANSRDataset(source=_source(), tokenizer=tokenizer, target_dialect="tagged",
                          complexity_block=COMPLEXITY_FORMS)
 
 

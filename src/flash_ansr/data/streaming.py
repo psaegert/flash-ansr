@@ -72,7 +72,6 @@ class WorkerConfig:
     """Configuration passed to worker processes generating samples."""
     source_config: dict[str, Any]
     tokenizer: Tokenizer
-    padding: Literal["random", "zero"]
     n_per_equation: int
     batch_size: int
     tokenizer_oov: Literal["unk", "raise"]
@@ -84,7 +83,6 @@ class WorkerConfig:
     units_block: dict[str, Any] | None = None
     distractor_block: dict[str, Any] | None = None
     error_bars: bool = False
-    absent_inputs: str = "nan_bits"
     missing_values: dict[str, float] | None = None
     #: ``(seed, worker index)`` for a reproducible stream; ``None`` draws fresh entropy.
     seed: tuple[int, int] | None = None
@@ -107,17 +105,14 @@ class SharedMemoryWorkerPool:
         *,
         source: ProblemSource,
         tokenizer: Tokenizer,
-        padding: Literal["random", "zero"],
         complexity_block: dict[str, Any] | None = None,
         units_block: dict[str, Any] | None = None,
         distractor_block: dict[str, Any] | None = None,
         error_bars: bool = False,
-        absent_inputs: str = "nan_bits",
         missing_values: dict[str, float] | None = None,
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
-        self.padding = padding
         self.complexity_block = complexity_block
         self.units_block = units_block
         self.distractor_block = distractor_block
@@ -126,7 +121,6 @@ class SharedMemoryWorkerPool:
         self.error_bars = bool(error_bars)
         # Absent inputs and the missing-value prior (flash_ansr.data.missing_values): applied to the encoder's copy
         # of the inputs only, when the buffer is written; every target is computed from the complete data.
-        self.absent_inputs = absent_inputs
         self.missing_values = missing_values
 
         self._shms: dict[str, shared_memory.SharedMemory] = {}
@@ -258,7 +252,6 @@ class SharedMemoryWorkerPool:
         worker_config = WorkerConfig(
             source_config=source_config,
             tokenizer=self.tokenizer,
-            padding=self.padding,
             n_per_equation=n_per_equation,
             batch_size=batch_size,
             tokenizer_oov=tokenizer_oov,
@@ -270,7 +263,6 @@ class SharedMemoryWorkerPool:
             units_block=self.units_block,
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
-            absent_inputs=self.absent_inputs,
             missing_values=self.missing_values,
         )
 
@@ -381,7 +373,6 @@ def _producer_worker(
     worker_rng = np.random.default_rng(None if worker_config.seed is None else list(worker_config.seed))
 
     tokenizer = worker_config.tokenizer
-    padding = worker_config.padding
     batch_size = worker_config.batch_size
     tokenizer_oov = worker_config.tokenizer_oov
     worker_preprocess = worker_config.worker_preprocess
@@ -425,10 +416,9 @@ def _producer_worker(
     units_cfg = worker_config.units_block
     # Distractors (flash_ansr.data.distractors): some unused columns keep their drawn
     # values instead of being zeroed; on a unit-changed instance each borrows a used variable's power of two.
-    distractor_cfg = worker_config.distractor_block if worker_config.padding == "zero" else None
+    distractor_cfg = worker_config.distractor_block
     # Absent inputs and missing values (flash_ansr.data.missing_values): only the encoder's copy changes.
-    absent_as_nan = worker_config.absent_inputs == "zero"
-    missing_cfg = worker_config.missing_values if absent_as_nan else None
+    missing_cfg = worker_config.missing_values
     variable_set = set(variables)
     held_out_fn: Callable[[list[str]], bool] | None = None
     if units_cfg is not None and hasattr(catalog, "is_held_out"):
@@ -471,7 +461,7 @@ def _producer_worker(
     # errors in x and the y noise's `input` structure fall on visible columns only, used and distractor alike
     # (exchangeable: noise must not tell the two apart). The distractor choice is made there, once.
     if getattr(noise_spec, "structure", None) is not None and hasattr(source, "observed_columns"):
-        source.observed_columns = ObservedColumns(distractor_cfg, padding)
+        source.observed_columns = ObservedColumns(distractor_cfg)
     problem_iter = iter(source)
 
     try:
@@ -610,10 +600,10 @@ def _producer_worker(
                     arrays=(x_support,) if x_noisy is None else (x_support, x_noisy),
                     variables=variables,
                     skeleton_tokens=skeleton,
-                    padding=padding,
+                    padding="zero",
                     keep=kept,
                 )
-                if bars is not None and padding == "zero":
+                if bars is not None:
                     # a zeroed column carries no bar: the model must not see a bar on a column that is not there
                     visible = {token for token in skeleton if token in variable_set} | set(kept)
                     for k, name in enumerate(variables):
@@ -622,14 +612,12 @@ def _producer_worker(
 
                 # The columns the encoder sees (the law's own and its distractors) and, with the missing-value
                 # prior, which of their values it does not see. Drawn here, on the complete rows.
-                visible_columns: list[int] = []
                 missing: np.ndarray | None = None
-                if absent_as_nan:
-                    shown = {token for token in skeleton if token in variable_set} | set(kept)
-                    visible_columns = [k for k, name in enumerate(variables[:x_support.shape[1]]) if name in shown]
-                    if missing_cfg is not None:
-                        missing = draw_missing(x_support.shape[0], x_support.shape[1], visible_columns, worker_rng,
-                                               missing_cfg)
+                shown = {token for token in skeleton if token in variable_set} | set(kept)
+                visible_columns = [k for k, name in enumerate(variables[:x_support.shape[1]]) if name in shown]
+                if missing_cfg is not None:
+                    missing = draw_missing(x_support.shape[0], x_support.shape[1], visible_columns, worker_rng,
+                                           missing_cfg)
 
                 # Drawn BEFORE the task blocks, so a seeded stream draws in the same order.
                 condition_mask_value: bool | None = None
@@ -832,14 +820,13 @@ def _producer_worker(
                     metadata["input_num"] = input_num
 
                 x_encoder = x_support if x_noisy is None else x_noisy
-                if absent_as_nan:
-                    # Every input the encoder does not know is NaN: unused columns (also past the catalog's
-                    # variables), absent bars, missing values with their bars.
-                    x_encoder, bars = encoder_view(x_encoder, bars, visible_columns, missing)
-                    x_tensors_batch[i, : x_encoder.shape[0], :] = np.nan
-                    if missing is not None:
-                        missing_counts["n_missing_instances"] += 1
-                        missing_counts["n_missing_values"] += int(missing.sum())
+                # Every input the encoder does not know is NaN: unused columns (also past the catalog's
+                # variables), absent bars, missing values with their bars.
+                x_encoder, bars = encoder_view(x_encoder, bars, visible_columns, missing)
+                x_tensors_batch[i, : x_encoder.shape[0], :] = np.nan
+                if missing is not None:
+                    missing_counts["n_missing_instances"] += 1
+                    missing_counts["n_missing_values"] += int(missing.sum())
                 x_tensors_batch[i, : x_encoder.shape[0], : x_encoder.shape[1]] = x_encoder
                 x_tensors_batch[i, x_encoder.shape[0]:, :] = 0
                 if err_tensors_batch is not None:

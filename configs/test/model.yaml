@@ -3,16 +3,9 @@ tokenizer: './tokenizer.yaml'
 
 pre_encoder_noise_scale: 0.1
 
-# v25: the numeric format, pinned explicitly rather than left to the code default (which
-# stays 32 so the frozen v24 checkpoints keep loading their own width). Everything that
-# reaches the encoder or the numeric channel is binary64 -- see flash_ansr.utils.numeric.
-pre_encoder_bits: 64
-
 # The encoder and head settings of the current recipe.
 encoder_mask_query_norms: true
-sanitize_input_num: true
 head_fp32: true
-encoder_absent_inputs: zero
 
 encoder_max_n_variables: 11
 encoder_dim: 128

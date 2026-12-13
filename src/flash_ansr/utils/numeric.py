@@ -15,8 +15,8 @@ if TYPE_CHECKING:
 #: One name rather than a literal at each site, because the failure mode has no signature.
 #: :func:`flash_ansr.model.pre_encoder.float_to_ieee754_bits` REINTERPRETS its input rather than
 #: converting it, so a single surface left one width behind does not raise anywhere -- it feeds
-#: the encoder a correctly-shaped tensor of scrambled bits. ``pre_encoder_bits`` stays per-model
-#: configurable for ablations; the dtype assert there is what makes a disagreement loud.
+#: the encoder a correctly-shaped tensor of scrambled bits. The model's pre-encoders read 64 bits
+#: (``PRE_ENCODER_BITS``); the dtype assert there is what makes a disagreement loud.
 NUMERIC_DTYPE: torch.dtype = torch.float64
 NUMERIC_DTYPE_NP: np.dtype = np.dtype(np.float64)
 

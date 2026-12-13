@@ -1,9 +1,8 @@
 """Tests for mask-aware query/residual-stream SetNorms (mask_query_norms), the input_num NaN
-guard (sanitize_input_num), and the encoder padding-mask dtype coercion.
+guard, and the encoder padding-mask dtype coercion.
 
-Legacy behavior (both flags False, the default) is load-bearing: existing checkpoints were
-trained with padding-diluted set statistics and with the NaN-bit-pattern numeric embedding at
-non-constant positions, so the defaults must keep reproducing it exactly.
+Legacy behavior (mask_query_norms False, the default) is load-bearing: existing checkpoints were
+trained with padding-diluted set statistics, so the default must keep reproducing it exactly.
 """
 import pytest
 import torch
@@ -126,15 +125,9 @@ class TestSanitizeInputNum:
         assert not torch.isnan(bits).any()
         assert bits.abs().eq(1).all()
 
-    def test_sanitize_zeroes_only_nan_positions(self):
-        config = load_config(get_path("configs", "test", "model.yaml"))
-        for key in ("encoder_mask_query_norms", "sanitize_input_num"):
-            config.pop(key)
-        model = FlashANSRModel.from_config(config)
+    def test_a_token_without_a_number_gets_no_numeric_embedding(self):
+        model = FlashANSRModel.from_config(get_path("configs", "test", "model.yaml"))
         model.eval()
-        # from_config defaults: both flags stay legacy-False for configs without the new keys.
-        assert model.sanitize_input_num is False
-        assert all(isab.mab_self.mask_query_norms is False for isab in model.encoder.isabs)
 
         x = torch.rand(2, 10, 11, dtype=NUMERIC_DTYPE)
         input_tokens = torch.randint(
@@ -144,21 +137,14 @@ class TestSanitizeInputNum:
         input_num[0, 2, 0] = 1.5
 
         with torch.no_grad():
-            logits_legacy = model(input_tokens, x, input_num=input_num)
-            model.sanitize_input_num = True
-            logits_sane = model(input_tokens, x, input_num=input_num)
+            without_channel = model(input_tokens, x)
+            all_nan = model(input_tokens, x, input_num=torch.full_like(input_num, float("nan")))
+            one_number = model(input_tokens, x, input_num=input_num)
 
-        # The guard changes the numeric contribution at NaN positions, so logits must differ...
-        assert not torch.equal(logits_legacy, logits_sane)
-
-        # ...but with no NaNs present, sanitization must be a no-op.
-        input_num_full = torch.full((2, 7, 1), 2.0, dtype=NUMERIC_DTYPE)
-        with torch.no_grad():
-            model.sanitize_input_num = False
-            a = model(input_tokens, x, input_num=input_num_full)
-            model.sanitize_input_num = True
-            b = model(input_tokens, x, input_num=input_num_full)
-        assert torch.equal(a, b)
+        # Only NaN: the numeric channel adds exactly nothing (the embedding's bias included).
+        assert torch.equal(without_channel, all_nan)
+        # One number: it reaches the decoder.
+        assert not torch.equal(all_nan, one_number)
 
 
 def test_the_test_config_encodes_a_set_independently_of_its_padding() -> None:

@@ -80,8 +80,7 @@ def _placeholder_source():  # type: ignore[no-untyped-def]
 
 def test_unknown_target_dialect_rejected(v24_tokenizer: Tokenizer) -> None:
     with pytest.raises(ValueError, match="target_dialect"):
-        FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, padding="zero",
-                         target_dialect="prefix")
+        FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, target_dialect="prefix")
 
 
 def test_tagged_requires_the_delimiter_tokens() -> None:
@@ -93,8 +92,7 @@ def test_tagged_requires_the_delimiter_tokens() -> None:
                         *NUMERAL_SPECIAL_TOKENS],
     )
     with pytest.raises(ValueError, match="<add>"):
-        FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer, padding="zero",
-                         target_dialect="tagged")
+        FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer, target_dialect="tagged")
 
 
 # ---------------------------------------------------------------------------
@@ -133,8 +131,7 @@ def test_tagged_streaming_end_to_end(v24_tokenizer: Tokenizer) -> None:
 
     saw_delimiter = False
     n_placeholders = n_compact = 0
-    with FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, padding="zero",
-                          target_dialect="tagged") as dataset:
+    with FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, target_dialect="tagged") as dataset:
         for batch in dataset.iterate(steps=3, batch_size=16):
             for row, numeric, skeleton, expression in zip(
                     batch["input_ids"], batch["input_num"], batch["skeleton"], batch["expression"]):

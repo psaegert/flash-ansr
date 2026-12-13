@@ -125,7 +125,6 @@ class TestCatalogPassthroughRefusesSympy(unittest.TestCase):
             "source": {"catalog": catalog,
                        "sampling": {"n_support": "prior", "n_validation": 0, "noise": 0.0}},
             "tokenizer": get_path('configs', 'test', 'tokenizer.yaml'),
-            "padding": "zero",
         }
 
     def test_dataset_from_config_refuses_sympy_catalog(self) -> None:
