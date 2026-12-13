@@ -83,6 +83,8 @@ class WorkerConfig:
     missing_values: dict[str, float] | None = None
     #: ``(seed, worker index)`` for a reproducible stream; ``None`` draws fresh entropy.
     seed: tuple[int, int] | None = None
+    #: The worker's index in its pool, reported with each batch it fills (diagnostics).
+    index: int = 0
 
 
 #: Workers are SPAWNed, not forked. A trainer has CUDA initialised in the parent by the
@@ -261,7 +263,8 @@ class SharedMemoryWorkerPool:
             process = _MP.Process(
                 target=_producer_worker,
                 args=(self._work_queue, self._result_queue, shm_configs,
-                      worker_config if seed is None else replace(worker_config, seed=(seed, index))),
+                      replace(worker_config, index=index) if seed is None
+                      else replace(worker_config, index=index, seed=(seed, index))),
                 daemon=True,
             )
             process.start()
@@ -844,6 +847,7 @@ def _producer_worker(
             # Instances whose tagged canonicalization folded a degenerate sub-expression to a non-finite spelling
             # while filling THIS batch.
             payload["n_dropped_nonfinite"] = n_dropped_nonfinite
+            payload["worker"] = worker_config.index
             result_queue.put((slot_idx, payload))
     except Exception as exc:  # noqa: BLE001 - a dead worker must not become a silent hang
         # Without this the loop was `try: while True: ... finally: shm.close()` with NO except.

@@ -300,6 +300,8 @@ class FlashANSRDataset:
         self.data = None
         #: Monotone worker-counter sums (skipped blocks, restructure gate, drops).
         self.stream_counters: dict[str, int] = {}
+        #: The index of the stream worker that filled the batch ``iterate`` yielded last (diagnostics).
+        self.last_batch_worker: int | None = None
 
         self._collator = BatchFormatter(tokenizer=tokenizer)
         self._stream = SharedMemoryWorkerPool(
@@ -811,6 +813,7 @@ class FlashANSRDataset:
                         f"{metadata_and_constants.get('worker_traceback', '')}")
 
                 metadata_batch = metadata_and_constants["metadata"]
+                self.last_batch_worker = metadata_and_constants.get("worker")
                 metadata_fields: dict[str, list[Any]] = {}
                 if metadata_batch:
                     for key in metadata_batch[0]:

@@ -8,7 +8,7 @@ initialisation and experiment logging.
 import copy
 import math
 import os
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 
 import torch
 
@@ -16,6 +16,7 @@ from flash_ansr.utils.weights import load_weights
 
 from torch.optim.lr_scheduler import LRScheduler
 from torch import nn
+from torch.nn.parallel import DistributedDataParallel
 
 from tqdm import tqdm
 
@@ -29,6 +30,8 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.removed import PIN_0202, refuse_changed, refuse_removed
 from flash_ansr.train.optimizers import AdaMuon, build_optimizer
 from flash_ansr.train.schedules import pw_linear_schedule
+from flash_ansr.train.distributed import (
+    SINGLE, DistContext, all_gather_objects, all_reduce_sum_, barrier, init_from_env)
 
 # ---------------------------------------------------------------------------
 # Compatibility patches
@@ -309,6 +312,43 @@ def _logit_scale(flat_logits: torch.Tensor, valid_labels: torch.Tensor) -> tuple
         return log_z_sum, absmean_sum, valid.sum()
 
 
+#: Per-step scalars whose per-rank value is a contribution to a global mean (each rank's loss is normalized by the
+#: global count and scaled by the number of ranks): their mean over the ranks is the global value.
+_RANK_MEAN_SCALARS = frozenset({"ce", "outlier", "z", "loss"})
+
+
+def _replicated_scalar(name: str) -> bool:
+    """Per-step scalars that are already the same on every rank: read from the reduced gradients or the weights."""
+    return name == "grad_norm" or name.startswith("grad_norm/") or name == "head_row_norm_max"
+
+
+class _TrainingForward(nn.Module):
+    """The model's forward and its outlier head in one module: the unit DistributedDataParallel wraps.
+
+    DDP reduces the gradients of the parameters its wrapped forward used. The outlier head reads the per-point
+    representations the model's forward leaves behind, so it runs here, inside the wrapped forward. The learned null
+    memory and the outlier head also enter the returned ``anchor`` with weight zero: a batch without condition
+    dropout or without outlier labels leaves them out of the graph, and DDP needs every rank to reduce every
+    parameter. The anchor adds exactly zero to the loss and to every gradient.
+    """
+
+    def __init__(self, model: FlashANSRModel) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, input_ids: torch.Tensor, data: torch.Tensor, input_num: torch.Tensor | None,
+                data_attn_mask: torch.Tensor, condition_mask: Any) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        logits = self.model(input_ids, data, input_num=input_num, data_attn_mask=data_attn_mask,
+                            condition_mask=condition_mask)
+        outlier_logits: torch.Tensor | None = None
+        head = self.model.outlier_head
+        if head is not None and self.model.point_representations is not None:
+            outlier_logits = head(self.model.point_representations).squeeze(-1)
+        optional = [self.model.null_memory] + (list(head.parameters()) if head is not None else [])
+        anchor = torch.stack([(0.0 * p).sum() for p in optional]).sum()
+        return logits, outlier_logits, anchor
+
+
 class Trainer:
     """Manage end-to-end training for a ``FlashANSRModel``.
 
@@ -318,6 +358,15 @@ class Trainer:
     flexible enough to support configuration driven instantiation via
     :meth:`Trainer.from_config`.
     """
+
+    #: The data-parallel context (:mod:`flash_ansr.train.distributed`), read from the environment ``torchrun`` sets
+    #: when training starts (:meth:`_setup_training_state`); one process until then, and in every run torchrun did
+    #: not start.
+    dist: DistContext = SINGLE
+    #: The DDP-wrapped training forward of a data-parallel run (``None`` at one process).
+    _ddp_forward: nn.Module | None = None
+    #: Whether the ranks have compared their step scalars (see :meth:`_reduce_step_scalars`).
+    _ddp_keys_checked: bool = False
 
     def __init__(
             self,
@@ -542,17 +591,57 @@ class Trainer:
         verbose : bool
             If ``True`` emit human readable status messages.
         """
+        self.dist = init_from_env(device)
+        if self.dist.enabled:
+            self._check_data_parallel_settings()
+            if torch.device(device).type == "cuda":
+                device = f"cuda:{self.dist.local_rank}"
         self.device = torch.device(device)
         self.model.to(self.device)
 
         self.total_pflops = 0.0
+        if self.dist.enabled:
+            if isinstance(self.optimizer, AdaMuon):
+                self.optimizer.dist = self.dist
+            # Every rank starts from rank 0's weights: DDP broadcasts them here. Buffers are not broadcast again at
+            # each step; the model's are fixed tables, the same on every rank.
+            self._ddp_forward = DistributedDataParallel(
+                _TrainingForward(self.model),
+                device_ids=[self.dist.local_rank] if self.device.type == "cuda" else None,
+                broadcast_buffers=False)
+            # Each rank draws its own dropout masks and pre-encoder noise. Ranks seeded alike (by a launch script, or
+            # by a torch release with a fixed default seed) would otherwise apply the same masks and noise to their
+            # shares.
+            torch.manual_seed(torch.initial_seed() + self.dist.rank)
 
-        if verbose:
+        if verbose and self.dist.is_main:
             config_value = os.environ.get('PYTORCH_CUDA_ALLOC_CONF')
             if config_value:
                 print(f"PYTORCH_CUDA_ALLOC_CONF is set to: '{config_value}'")
             else:
                 print("PYTORCH_CUDA_ALLOC_CONF is not set.")
+
+    def _check_data_parallel_settings(self) -> None:
+        """Refuse by name, and on every rank alike, what a data-parallel run cannot do."""
+        world = self.dist.world_size
+        if self.batch_size % world != 0:
+            raise ValueError(
+                f"batch_size {self.batch_size} is the global batch of a data-parallel run and must split evenly over "
+                f"its {world} ranks.")
+        if self.gradient_accumulation_steps != 1:
+            raise ValueError(
+                f"gradient_accumulation_steps={self.gradient_accumulation_steps}: a data-parallel run splits the global "
+                f"batch over the ranks and does not accumulate gradients; set it to 1.")
+        for name, dataset in (("train_dataset", self.train_dataset), ("val_dataset", self.val_dataset)):
+            if dataset is not None and getattr(dataset, "data", None) is not None:
+                raise ValueError(
+                    f"{name} is a pre-compiled dataset, which yields the same batches on every rank; a data-parallel "
+                    f"run trains and validates on streams.")
+            if dataset is not None and getattr(getattr(dataset, "source", None), "mode", "generate") != "generate":
+                raise ValueError(
+                    f"{name} reads a finite catalog, which every stream worker enumerates from its first entry, so "
+                    f"the ranks would see the same entries; a data-parallel run trains and validates on generative "
+                    f"catalogs.")
 
     def _resolve_decoder_max_seq_len(self) -> int:
         max_seq_len = getattr(self.model, 'decoder_max_seq_len', None)
@@ -624,7 +713,12 @@ class Trainer:
                 step_offset = self._load_checkpoint(resume_from, device=device)
 
             if compile_mode is not None:
-                self.model = torch.compile(self.model, mode=compile_mode)
+                if self._ddp_forward is not None:
+                    # Data-parallel: the wrapped training forward is compiled (the graph is split at DDP's gradient
+                    # buckets); the model itself stays uncompiled for validation and checkpoints.
+                    self._ddp_forward = torch.compile(self._ddp_forward, mode=compile_mode)
+                else:
+                    self.model = torch.compile(self.model, mode=compile_mode)
 
             if resume_step is not None:
                 step_offset = int(resume_step)
@@ -633,19 +727,15 @@ class Trainer:
                 raise ValueError("resume_step must be non-negative")
 
             remaining_steps = max(0, steps - step_offset)
-            if verbose and step_offset > 0:
+            if verbose and self.dist.is_main and step_offset > 0:
                 print(f"Resuming from step {step_offset} with {remaining_steps} steps remaining (target={steps})")
 
             if remaining_steps == 0:
                 return self.model
 
-            pbar = tqdm(range(remaining_steps), disable=not verbose, smoothing=0, desc="Training")
-            for local_step, batch in enumerate(
-                    self.train_dataset.iterate(
-                        steps=remaining_steps,
-                        batch_size=self.batch_size,
-                        num_workers=self.num_workers,
-                        max_seq_len=self.decoder_max_seq_len)):
+            pbar = tqdm(range(remaining_steps), disable=not (verbose and self.dist.is_main), smoothing=0,
+                        desc="Training")
+            for local_step, batch in enumerate(self._training_batches(remaining_steps)):
                 global_step = step_offset + local_step
                 self._train_step(batch, global_step, do_optimizer_step=True)
 
@@ -744,24 +834,29 @@ class Trainer:
             The trained model instance.
         """
 
-        if verbose:
+        # In a data-parallel run only rank 0 prints and logs to W&B.
+        is_main = DistContext.from_env().is_main
+        if verbose and is_main:
             print(f"Training model ({self.model.n_params:,} parameters) for {steps:,} steps on device {device}")
 
         if num_workers is not None:
-            print(f'Overriding trainer num_workers to {num_workers}')
+            if is_main:
+                print(f'Overriding trainer num_workers to {num_workers}')
             self.num_workers = num_workers
 
         if validate_num_workers is not None:
-            print(f'Overriding trainer validate_num_workers to {validate_num_workers}')
+            if is_main:
+                print(f'Overriding trainer validate_num_workers to {validate_num_workers}')
             self.validate_num_workers = validate_num_workers
 
         wandb_config = unfold_config(copy.deepcopy(self.config))
         wandb_config.update({"steps": steps, "device": device, "verbose": verbose, "num_workers": num_workers,
                              "validate_num_workers": self.validate_num_workers})
 
-        with wandb.init(config=wandb_config, project=project_name, entity=entity, name=name, mode=wandb_mode):  # type: ignore
+        with wandb.init(config=wandb_config, project=project_name, entity=entity, name=name,  # type: ignore
+                        mode=wandb_mode if is_main else 'disabled'):
             self._touch_all_parameters = wandb_watch_log is not None
-            if wandb_mode != 'disabled':
+            if wandb_mode != 'disabled' and is_main:
                 wandb.watch(self.model, log=wandb_watch_log, log_freq=wandb_watch_log_freq)  # type: ignore
                 if verbose and wandb_watch_log is not None:
                     print(f'Watching model with wandb log={wandb_watch_log} at frequency {wandb_watch_log_freq}')
@@ -793,6 +888,10 @@ class Trainer:
             Size of the current batch (prior to micro batching).
         """
         self.total_pflops += 6 * (self.encoder_parameters * encoder_tokens + self.decoder_parameters * decoder_tokens) * batch_size * 1e-15
+
+    def _pflops(self, encoder_tokens: int, decoder_tokens: int, batch_size: int) -> float:
+        """The estimate :meth:`_update_total_pflops` adds, returned instead (a data-parallel rank's share)."""
+        return 6 * (self.encoder_parameters * encoder_tokens + self.decoder_parameters * decoder_tokens) * batch_size * 1e-15
 
     def _apply_prompt_mask(self, batch: dict[str, torch.Tensor]) -> None:
         """Mask loss contributions for prompt tokens when available."""
@@ -880,33 +979,53 @@ class Trainer:
 
         mask_float_targets(labels, input_ids, float_token_id, int(self.metrics_ignore_index))
 
-    def _outlier_scores(self, batch: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    def _outlier_scores(self, batch: dict[str, Any],
+                        logits: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Per-point outlier-head logits, contamination labels and the valid-point mask, as full
         ``[batch, points]`` tensors (index with the mask only where a ranking needs the subset).
 
         ``None`` when inactive (no head, or the batch carries no mixture labels). Reads the
         per-point representations captured by the SAME model forward that produced the
-        next-token logits -- never a second encoder pass.
+        next-token logits -- never a second encoder pass. A data-parallel run passes the head's
+        ``logits`` from its wrapped forward.
         """
         head = self.model.outlier_head
         if head is None or 'outlier_mask' not in batch:
             return None
-        point_representations = self.model.point_representations
-        if point_representations is None:
-            return None
-        logits = head(point_representations).squeeze(-1)
+        if logits is None:
+            point_representations = self.model.point_representations
+            if point_representations is None:
+                return None
+            logits = head(point_representations).squeeze(-1)
         valid = batch['data_attn_mask'].to(device=logits.device, dtype=torch.bool)
         labels = batch['outlier_mask'].to(logits.device)
         return logits, labels, valid
 
-    def _outlier_loss(self, scored: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> torch.Tensor:
-        """Mean BCE over the valid points: the masked form of the subset mean, no host sync."""
+    def _outlier_loss(self, scored: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                      count: torch.Tensor | None = None, scale: float = 1.0) -> torch.Tensor:
+        """Mean BCE over the valid points: the masked form of the subset mean, no host sync.
+
+        A data-parallel rank passes the global ``count`` of valid points and ``scale`` = the number of ranks (see
+        :meth:`_train_step`)."""
         logits, labels, valid = scored
         pos_weight = torch.tensor(self.outlier_pos_weight, device=logits.device, dtype=logits.dtype)
         per_point = nn.functional.binary_cross_entropy_with_logits(
             logits, labels.to(logits.dtype), pos_weight=pos_weight, reduction="none")
         weight = valid.to(per_point.dtype)
-        return (per_point * weight).sum() / weight.sum().clamp_min(1.0)
+        if count is None:
+            return (per_point * weight).sum() / weight.sum().clamp_min(1.0)
+        return (per_point * weight).sum() * scale / count.to(per_point.dtype).clamp_min(1.0)
+
+    def _global_counts(self, valid_labels: torch.Tensor, micro_batch: dict[str, Any]) -> torch.Tensor:
+        """(supervised tokens, valid points) of a micro-batch summed over the ranks, float32 on the device.
+
+        One small all-reduce per micro-batch, before the backward. The points are counted only where the outlier
+        loss runs, as :meth:`_outlier_loss` counts them."""
+        points = torch.zeros((), device=self.device)
+        if self.outlier_loss_weight > 0.0 and 'outlier_mask' in micro_batch:
+            points = micro_batch['data_attn_mask'].to(device=self.device, dtype=torch.bool).sum()
+        counts = torch.stack([valid_labels.sum().to(torch.float32), points.to(torch.float32)])
+        return all_reduce_sum_(counts, self.dist)
 
     def _train_step(self, batch: dict[str, torch.Tensor], step: int, do_optimizer_step: bool = True) -> None:
         """Perform a single optimisation step with optional gradient accumulation.
@@ -964,14 +1083,28 @@ class Trainer:
                 autocast_context = torch.autocast(self.device.type, dtype=self.amp_dtype)
 
             with autocast_context:
-                logits = self.model(micro_batch['input_ids'], data_tensor, input_num=micro_batch.get('input_num', None), data_attn_mask=micro_batch['data_attn_mask'].to(self.device), condition_mask=micro_batch.get('condition_mask', None))
+                ddp_outlier_logits: torch.Tensor | None = None
+                anchor: torch.Tensor | None = None
+                if self._ddp_forward is not None:
+                    logits, ddp_outlier_logits, anchor = self._ddp_forward(
+                        micro_batch['input_ids'], data_tensor, micro_batch.get('input_num', None),
+                        micro_batch['data_attn_mask'].to(self.device), micro_batch.get('condition_mask', None))
+                else:
+                    logits = self.model(micro_batch['input_ids'], data_tensor, input_num=micro_batch.get('input_num', None), data_attn_mask=micro_batch['data_attn_mask'].to(self.device), condition_mask=micro_batch.get('condition_mask', None))
                 flat_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
                 flat_labels = micro_batch['labels'].reshape(-1)
                 valid_labels = torch.ne(flat_labels, self.metrics_ignore_index)
                 # The mean over the supervised positions, 0 when there are none: a sum with a clamped count,
                 # so no `.any()` sync. The margin form: exact target gradients at any margin.
                 ce_sum = margin_cross_entropy(flat_logits, flat_labels, self.metrics_ignore_index).sum()
-                ce_loss = ce_sum / valid_labels.sum().clamp_min(1)
+                if self.dist.enabled:
+                    # Data-parallel: each loss is normalized by its GLOBAL count and scaled by the number of ranks,
+                    # so DDP's average of the ranks' gradients is the gradient of the global mean, the objective one
+                    # process has at the whole batch. Per-rank means would weight a shard of short sequences more.
+                    global_counts = self._global_counts(valid_labels, micro_batch)
+                    ce_loss = ce_sum * self.dist.world_size / global_counts[0].clamp_min(1.0)
+                else:
+                    ce_loss = ce_sum / valid_labels.sum().clamp_min(1)
 
                 # wandb.watch on gradients wants every parameter in the graph; touch them all only
                 # then (one reduction per parameter per step, wasted otherwise).
@@ -979,20 +1112,30 @@ class Trainer:
 
                 outlier_loss = torch.zeros((), device=self.device, dtype=ce_loss.dtype)
                 if self.outlier_loss_weight > 0.0:
-                    scored = self._outlier_scores(micro_batch)
+                    scored = self._outlier_scores(micro_batch, logits=ddp_outlier_logits)
                     if scored is not None:
-                        outlier_loss = self._outlier_loss(scored)
+                        if self.dist.enabled:
+                            outlier_loss = self._outlier_loss(
+                                scored, count=global_counts[1], scale=float(self.dist.world_size))
+                        else:
+                            outlier_loss = self._outlier_loss(scored)
                         if rank_metrics_step:
                             train_outlier_scores.append(scored[0][scored[2]].detach().float().cpu())
                             train_outlier_labels.append(scored[1][scored[2]].detach().cpu())
 
                 z_loss = torch.zeros((), device=self.device, dtype=ce_loss.dtype)
                 if self.z_loss_weight > 0.0:
-                    z_loss = _z_loss(flat_logits, valid_labels)
+                    if self.dist.enabled:
+                        z_loss = (_z_loss_sum(flat_logits, valid_labels) * self.dist.world_size
+                                  / global_counts[0].clamp_min(1.0))
+                    else:
+                        z_loss = _z_loss(flat_logits, valid_labels)
 
                 loss = (ce_loss
                         + self.outlier_loss_weight * outlier_loss
                         + self.z_loss_weight * z_loss) / self.gradient_accumulation_steps + zero_loss
+                if anchor is not None:
+                    loss = loss + anchor
 
             self.scaler.scale(loss).backward()
             total_ce_loss = total_ce_loss + ce_loss.detach()
@@ -1017,7 +1160,12 @@ class Trainer:
                     entry[0] = entry[0] + ce_sum
                     entry[1] = entry[1] + count
             total_loss = total_loss + loss.detach() * self.gradient_accumulation_steps
-        self._update_total_pflops(encoder_tokens=data_tensor.shape[1], decoder_tokens=micro_batch['input_ids'].shape[1], batch_size=len(batch['x_tensors']))
+        pflops_share = 0.0
+        if self.dist.enabled:
+            # This rank's share; the step's reduction adds the shares, so total_pflops counts the global batch.
+            pflops_share = self._pflops(data_tensor.shape[1], micro_batch['input_ids'].shape[1], len(batch['x_tensors']))
+        else:
+            self._update_total_pflops(encoder_tokens=data_tensor.shape[1], decoder_tokens=micro_batch['input_ids'].shape[1], batch_size=len(batch['x_tensors']))
 
         # Unscale/clip/zero belong to the step, not the backward: with do_optimizer_step=False
         # the gradients must survive into the next call. zero_grad moves here (after the step)
@@ -1057,7 +1205,14 @@ class Trainer:
             for name, (ce_sum, count) in split_ce_sums.items():
                 put(f"split:{name}:sum", ce_sum)
                 put(f"split:{name}:count", count)
-            values = dict(zip(names, torch.stack(scalars).tolist()))
+            stacked = torch.stack(scalars)
+            counters: dict[str, Any] = dict(getattr(self.train_dataset, "stream_counters", {}))
+            if self.dist.enabled:
+                # Reduced before the finiteness check, so every rank reads the same values and stops together
+                # (a raise on one rank alone would leave the others waiting in the next collective).
+                stacked, counters, pflops_global = self._reduce_step_scalars(names, stacked, counters, pflops_share)
+                self.total_pflops += pflops_global
+            values = dict(zip(names, stacked.tolist()))
             if not math.isfinite(values["loss"]) or not math.isfinite(values["grad_norm"]):
                 raise ValueError(f"Loss is {values['loss']} (gradient norm {values['grad_norm']}), stopping training")
 
@@ -1082,6 +1237,10 @@ class Trainer:
                 extra["head_row_norm_max"] = values["head_row_norm_max"]
             if self.outlier_loss_weight > 0.0:
                 extra["train_outlier_loss"] = values["outlier"]
+                if self.dist.enabled and rank_metrics_step:
+                    gathered = all_gather_objects((train_outlier_scores, train_outlier_labels), self.dist)
+                    train_outlier_scores = [scores for rank_scores, _ in gathered for scores in rank_scores]
+                    train_outlier_labels = [labels for _, rank_labels in gathered for labels in rank_labels]
                 if train_outlier_scores:
                     scores = torch.cat(train_outlier_scores)
                     outlier_labels = torch.cat(train_outlier_labels).bool()
@@ -1094,14 +1253,45 @@ class Trainer:
             for name in split_ce_sums:
                 if values[f"split:{name}:count"] > 0:
                     extra[f"ce_split/train/{name}"] = values[f"split:{name}:sum"] / values[f"split:{name}:count"]
-            for counter_key, value in getattr(self.train_dataset, "stream_counters", {}).items():
+            for counter_key, value in counters.items():
                 extra[f"data/{counter_key}"] = value
-            if extra:
-                self._log_metrics(step, values["ce"], values["loss"], values["grad_norm"], extra=extra)
-            else:
-                self._log_metrics(step, values["ce"], values["loss"], values["grad_norm"])
+            if self.dist.is_main:
+                if extra:
+                    self._log_metrics(step, values["ce"], values["loss"], values["grad_norm"], extra=extra)
+                else:
+                    self._log_metrics(step, values["ce"], values["loss"], values["grad_norm"])
             if self.lr_scheduler is not None:
                 self.lr_scheduler.step()
+
+    def _reduce_step_scalars(self, names: list[str], stacked: torch.Tensor, counters: dict[str, Any],
+                             pflops_share: float) -> tuple[torch.Tensor, dict[str, Any], float]:
+        """A step's scalars, stream counters and FLOPs share reduced over the ranks in one float64 all-reduce.
+
+        The losses are per-rank contributions to the global mean and are averaged; sums and counts (logit scale,
+        per-task and split CE, stream counters, FLOPs) are summed; the gradient norms and the head's row norm are
+        read from the reduced gradients or the weights and are the same on every rank already. At the first step
+        the ranks compare their scalar names, so a mismatch is refused instead of reducing misaligned vectors.
+        """
+        world = self.dist.world_size
+        counter_keys = sorted(counters)
+        if not self._ddp_keys_checked:
+            layouts = all_gather_objects((list(names), counter_keys), self.dist)
+            if any(layout != layouts[0] for layout in layouts):
+                raise RuntimeError(f"The ranks' step scalars differ, so they cannot be reduced together: {layouts}")
+            self._ddp_keys_checked = True
+        reduced = [i for i, name in enumerate(names) if not _replicated_scalar(name)]
+        tail = [float(counters[key]) for key in counter_keys] + [float(pflops_share)]
+        vector = torch.cat([stacked[reduced].to(torch.float64),
+                            torch.tensor(tail, dtype=torch.float64, device=stacked.device)])
+        all_reduce_sum_(vector, self.dist)
+        divisor = torch.tensor([float(world) if names[i] in _RANK_MEAN_SCALARS else 1.0 for i in reduced],
+                               dtype=torch.float64, device=stacked.device)
+        out = stacked.clone()
+        out[reduced] = (vector[:len(reduced)] / divisor).to(out.dtype)
+        tail_values = vector[len(reduced):].tolist()
+        reduced_counters = {key: (int(round(value)) if isinstance(counters[key], int) else value)
+                            for key, value in zip(counter_keys, tail_values)}
+        return out, reduced_counters, tail_values[-1]
 
     def _module_gradient_norms(self) -> dict[str, torch.Tensor]:
         """``{module: L2 norm of its parameters' gradients}``, on the device, for the parameters that have one.
@@ -1133,6 +1323,31 @@ class Trainer:
         totals = torch.zeros(len(keys), device=squares.device).index_add_(0, index, squares).sqrt()
         seen = sorted({i for _, i in present})
         return {keys[i]: totals[i] for i in seen}
+
+    def _training_batches(self, steps: int) -> Iterator[dict[str, Any]]:
+        """This rank's training stream: ``steps`` batches of its share of the global batch.
+
+        No stream is seeded. Every worker is its own (spawned) process and draws every problem from a generator it
+        creates from fresh OS entropy, so the workers of a rank, and the ranks, draw independent problems without a
+        shared seed or one derived from rank and worker. A checkpoint holds no stream state: a resumed run draws new
+        streams.
+        """
+        return self.train_dataset.iterate(
+            steps=steps,
+            batch_size=self.batch_size // self.dist.world_size,
+            num_workers=self.num_workers,
+            max_seq_len=self.decoder_max_seq_len)
+
+    def _validation_batches(self, size: int | None, batch_size: int) -> Iterator[dict[str, Any]]:
+        """This rank's validation stream: ``size`` examples (its share of ``val_size``), drawn as training draws."""
+        return self.val_dataset.iterate(
+            size=size,
+            batch_size=batch_size,
+            num_workers=self._effective_validate_num_workers(),
+            max_seq_len=self.decoder_max_seq_len,
+            # Validation runs many times over the same settings; each cold start
+            # would make every worker re-parse the holdout catalogs.
+            keep_alive=True)
 
     def _effective_validate_num_workers(self) -> int | None:
         """Worker count for the validation pool: the explicit override, else ``num_workers``."""
@@ -1166,21 +1381,25 @@ class Trainer:
         val_task_ce_sums: dict[str, list[float]] = {}
         val_split_ce_sums: dict[str, list[float]] = {}
 
+        # Data-parallel: each rank validates its share of the examples from its own stream, and the sums and counts
+        # below are added over the ranks: the single-process numbers up to the order of summation.
+        rank_size = size
+        if self.dist.enabled:
+            if size is None or size % self.dist.world_size != 0:
+                raise ValueError(
+                    f"A data-parallel run validates val_size examples split evenly over its {self.dist.world_size} "
+                    f"ranks; val_size is {size}.")
+            rank_size = size // self.dist.world_size
+
         with torch.no_grad():
-            if size is None:
+            if rank_size is None:
                 steps = len(self.val_dataset) // batch_size
             else:
-                steps = size // batch_size
+                steps = rank_size // batch_size
 
-            pbar = tqdm(total=steps, leave=False, position=1, disable=not verbose, desc="Validating", smoothing=0.0)
-            for batch in self.val_dataset.iterate(
-                    size=size,
-                    batch_size=batch_size,
-                    num_workers=self._effective_validate_num_workers(),
-                    max_seq_len=self.decoder_max_seq_len,
-                    # Validation runs many times over the same settings; each cold start
-                    # would make every worker re-parse the holdout catalogs.
-                    keep_alive=True):
+            pbar = tqdm(total=steps, leave=False, position=1, disable=not (verbose and self.dist.is_main),
+                        desc="Validating", smoothing=0.0)
+            for batch in self._validation_batches(rank_size, batch_size):
                 batch = self.val_dataset.collate(batch, device=self.device)
                 self._apply_prompt_mask(batch)
                 self._apply_task_mask(batch)
@@ -1226,6 +1445,12 @@ class Trainer:
                 pbar.update(1)
             pbar.close()
 
+        if self.dist.enabled:
+            (val_ce_sum, val_z_sum, val_tokens, val_logit_scale_sums, val_task_ce_sums, val_split_ce_sums,
+             val_outlier_scores, val_outlier_labels) = self._reduce_validation(
+                val_ce_sum, val_z_sum, val_tokens, val_logit_scale_sums, val_task_ce_sums, val_split_ce_sums,
+                val_outlier_scores, val_outlier_labels)
+
         # The helpers accumulate on the device; one read-back each, zero-count segments dropped.
         val_logit_scale_sums = [float(v) for v in val_logit_scale_sums]
         val_task_ce_sums = {name: [float(c_sum), int(count)] for name, (c_sum, count) in val_task_ce_sums.items() if int(count) > 0}
@@ -1266,12 +1491,52 @@ class Trainer:
         outlier_metrics["val_loss"] = val_composite
 
         # Log averaged validation metrics (positional when the feature is off, see _log_metrics)
+        if not self.dist.is_main:
+            return
         if outlier_metrics is not None:
             self._log_validation_metrics(step, avg_val_ce_loss, extra=outlier_metrics)
         else:
             self._log_validation_metrics(step, avg_val_ce_loss)
 
+    def _reduce_validation(self, ce_sum: torch.Tensor, z_sum: torch.Tensor, tokens: torch.Tensor,
+                           logit_scale_sums: list[Any], task_sums: dict[str, list[Any]],
+                           split_sums: dict[str, list[Any]], outlier_scores: list[torch.Tensor],
+                           outlier_labels: list[torch.Tensor]) -> tuple[Any, ...]:
+        """One validation pass's sums and counts added over the ranks (one float64 all-reduce over the union of the
+        ranks' segment names), and the outlier scores and labels gathered from every rank."""
+        task_keys = sorted({key for keys in all_gather_objects(sorted(task_sums), self.dist) for key in keys})
+        split_keys = sorted({key for keys in all_gather_objects(sorted(split_sums), self.dist) for key in keys})
+
+        def scalar(value: Any) -> torch.Tensor:
+            return torch.as_tensor(value, dtype=torch.float64, device=self.device).reshape(())
+
+        parts = [scalar(ce_sum), scalar(z_sum), scalar(tokens)] + [scalar(value) for value in logit_scale_sums]
+        for sums, keys in ((task_sums, task_keys), (split_sums, split_keys)):
+            for key in keys:
+                entry = sums.get(key, [0.0, 0.0])
+                parts += [scalar(entry[0]), scalar(entry[1])]
+        vector = all_reduce_sum_(torch.stack(parts), self.dist)
+        offset = 3 + len(logit_scale_sums)
+        reduced_task = {key: [vector[offset + 2 * i], vector[offset + 2 * i + 1]] for i, key in enumerate(task_keys)}
+        offset += 2 * len(task_keys)
+        reduced_split = {key: [vector[offset + 2 * i], vector[offset + 2 * i + 1]] for i, key in enumerate(split_keys)}
+        gathered = all_gather_objects((outlier_scores, outlier_labels), self.dist)
+        scores = [part for rank_scores, _ in gathered for part in rank_scores]
+        labels = [part for _, rank_labels in gathered for part in rank_labels]
+        return (vector[0], vector[1], vector[2], [vector[3 + i] for i in range(len(logit_scale_sums))],
+                reduced_task, reduced_split, scores, labels)
+
     def _save_checkpoint(self, step: int, checkpoint_directory: str) -> None:
+        """Persist ``step``'s checkpoint (see :meth:`_write_checkpoint`).
+
+        In a data-parallel run rank 0 writes it alone, since every rank holds the same state, and every rank waits
+        until it is complete.
+        """
+        if self.dist.is_main:
+            self._write_checkpoint(step, checkpoint_directory)
+        barrier(self.dist)
+
+    def _write_checkpoint(self, step: int, checkpoint_directory: str) -> None:
         """Persist model weights, optimiser state, and config for ``step``.
 
         Parameters
@@ -1288,7 +1553,8 @@ class Trainer:
             torch.save(self.lr_scheduler.state_dict(), os.path.join(save_directory, "lr_scheduler.pt"))
         if self.scaler is not None:
             torch.save(self.scaler.state_dict(), os.path.join(save_directory, "scaler.pt"))
-        torch.save({"step": step, "total_pflops": self.total_pflops}, os.path.join(save_directory, "training_state.pt"))
+        torch.save({"step": step, "total_pflops": self.total_pflops, "global_batch": self.batch_size},
+                   os.path.join(save_directory, "training_state.pt"))
         save_config(
             load_config(self.config, resolve_paths=True),
             directory=save_directory,
@@ -1356,6 +1622,12 @@ class Trainer:
                         resume_step = None
 
                 self.total_pflops = float(training_state.get("total_pflops", self.total_pflops))
+                # A resume keeps the global batch; the number of ranks may change (each holds the whole state).
+                global_batch = training_state.get("global_batch")
+                if global_batch is not None and int(global_batch) != int(self.batch_size):
+                    raise ValueError(
+                        f"The checkpoint was trained at a global batch of {global_batch}; this run's batch_size is "
+                        f"{self.batch_size}. A resume keeps the global batch (the number of ranks may change).")
 
         if resume_step is None:
             resume_step = self._infer_resume_step(checkpoint_directory)
