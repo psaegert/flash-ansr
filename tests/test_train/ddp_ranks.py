@@ -288,26 +288,37 @@ def scenario_streams(options: dict[str, Any], rank: int, world_size: int) -> dic
 
 def scenario_fixed_val(options: dict[str, Any], rank: int, world_size: int) -> dict[str, Any]:
     """Two validation passes over the fixed set ``val_dataset`` names, ``workers`` workers per rank, batches of
-    ``batch_size``: each pass's per-example record and logged metrics; the second pass's record is also written to
-    ``out_dir`` (rank 0)."""
+    ``batch_size``: each pass's per-example record, logged metrics and the number of batches this rank served; the
+    second pass's record is also written to ``out_dir`` (rank 0)."""
     trainer = make_trainer(options["config_dir"], val_dataset=options["val_dataset"])
     trainer.validate_num_workers = options["workers"]
     logged: list[dict[str, float]] = []
+    served = [0]
+    validation_batches = trainer._validation_batches
+
+    def counted(size: Any, batch_size: int) -> Any:
+        for batch in validation_batches(size, batch_size):
+            served[0] += 1
+            yield batch
+
+    trainer._validation_batches = counted  # type: ignore[method-assign]
 
     def capture(step: int, val_ce_loss: float, extra: dict[str, float] | None = None) -> None:
         logged.append({"val_ce_loss": float(val_ce_loss), **{k: float(v) for k, v in (extra or {}).items()}})
 
     trainer._log_validation_metrics = capture
     trainer._setup_training_state("cpu", verbose=False)
-    records = []
+    records, batches = [], []
     try:
         for step in (1, 2):
             trainer._val_record_directory = options["out_dir"] if step == 2 else None
+            served[0] = 0
             trainer._validate_step(step, None, options["batch_size"], verbose=False)
             records.append({key: value.copy() for key, value in trainer.last_val_per_example.items()})
+            batches.append(served[0])
     finally:
         trainer._release_datasets()
-    return {"records": records, "logged": logged}
+    return {"records": records, "logged": logged, "batches": batches}
 
 
 SCENARIOS = {"step": scenario_step, "newton_schulz": scenario_newton_schulz, "save": scenario_save,
