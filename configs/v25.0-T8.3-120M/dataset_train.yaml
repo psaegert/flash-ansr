@@ -26,8 +26,8 @@ source:
     n_support: prior
     n_validation: 0
     noise:
-      # Structure x shape x level noise model with errors in x and error bars (design/T8.3_NOISE_AND_ERROR_BARS.md;
-      # the families live in symbolic_data.noise_registry, so this needs the symbolic-data release that has it). The
+      # Structure x shape x level noise model with errors in x and error bars (symbolic-data's docs/noise.md; the
+      # flash-ansr side: design/T8.3_NOISE_AND_ERROR_BARS.md). The families live in symbolic_data.noise_registry. The
       # bars are the noise's 16/84 % quantiles, quoted from the reading for value-dependent structures (proportional,
       # power), so a bar never gives the clean value away. Levels are the standardized scale (1.4826 MAD = 1)
       # relative to the robust spread of the clean values.
