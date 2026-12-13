@@ -226,8 +226,8 @@ def _score_or_inf(result: Mapping[str, Any]) -> float:
 
 def price_realized(simplipy_engine: Any, refiner: Refiner, expression_tokens: Sequence[str]) -> float | None:
     """The MDL price (milli-bits) of the REALIZED expression: the fitted constants substituted into
-    the skeleton, priced certified / f64 / canon default -- the ranking currency
-    (mode= and canon= written out, never inherited). ``None`` for an
+    the skeleton, priced certified in strict mode -- the ranking currency (certified= and mode= written
+    out, never inherited from the engine's defaults). ``None`` for an
     unpriceable candidate: it keeps its fvu and its place in the scalar ranking, the scorer decides
     what a missing price means. A partially substituted expression (a leftover ``<constant>``,
     which `transform` leaves in place when there are fewer fitted values than sites) is refused
