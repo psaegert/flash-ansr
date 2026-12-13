@@ -28,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Changed defaults, for a config that leaves a key out: `pre_encoder_bits` 32 -> 64, `sanitize_input_num`
     false -> true, `encoder_absent_inputs` and the dataset's `absent_inputs` `nan_bits` -> `zero`, the three
     encoder norms `none` -> `rms_set`, `encoder_mask_query_norms` false -> true, `optional_condition`
-    false -> true, and `decoder_use_rope_self_attn` false -> true. Every T8.3 config already wrote these values,
-    so the T8.3 models and golden fixtures are unchanged.
+    false -> true, `decoder_use_rope_self_attn` false -> true, and the optimizer block's `input_projections`
+    `adamw` -> `adamuon`. Every T8.3 config already wrote these values, so the T8.3 models and golden fixtures are
+    unchanged.
 - **A self-attention block (SAB) builds no key/value norm.** Its fused `w_qkv` reads only the query stream, so its
   `norm_kv` was computed each forward and discarded, and it never received a gradient. ISAB and PMA keep theirs, since
   their cross-attention reads the key/value stream. Outputs are unchanged (the T8.3 golden fixtures hold bit for bit).
@@ -45,13 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every role from it; models name only their output heads (`output_projections()`). `FlashANSRModel.parameter_roles`,
   the hand-written list it replaces, is removed. Learned constant tensors (inducing points, seed vectors, the null
   memory) get their own role, `constant`, in the same AdamW group as before.
-- **The dense input projections move to AdaMuon for new runs.** The encoder's projection of the support rows and the
-  decoder's projection of numeric tokens were on AdamW as "input embeddings". They are dense maps over an
-  always-active bit vector, so they get orthogonalized updates: AdamW's sign-like steps there shift every instance's
-  encoding alike. The optimizer block's
-  `input_projections` selects the grouping. It defaults to `adamw`, the old grouping, so existing configs and
-  checkpoints resume and reproduce unchanged. A fresh run must set `adamuon`: the trainer refuses it otherwise
-  (`FRESH_RUN_TRAIN_SETTINGS`), unless `legacy_train_settings` names the key with a reason. The T8.3 config sets it.
+- **The dense input projections are on AdaMuon.** The encoder's projection of the support rows and the decoder's
+  projection of numeric tokens were on AdamW as "input embeddings". They are dense maps over an always-active bit
+  vector, so they get orthogonalized updates: AdamW's sign-like steps there shift every instance's encoding alike.
+  The optimizer block's `input_projections` has one value, `adamuon`: written with it, the key is ignored; `adamw`
+  or any other value is refused by name. A checkpoint trained before the rule does not resume: its optimizer state
+  does not fit the groups, and the error says why. flash-ansr 0.20.2 is the last release that builds that grouping.
 - **Requires simplipy 0.16, which writes every number as one token.** The spelling first shipped in simplipy 0.15.2,
   which was yanked on 2026-12-08 and returns as the 0.16 minor release.
   - Examples: `* 4/9 x1`, `pow x1 3/2`, `+ x1 1/1.01`. Before, a numeric ratio in a product stayed split
@@ -130,12 +130,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Evaluating a candidate on `X` (`FlashANSR.predict`, `FitResult.predict`, `Candidate.evaluate`) never hands NaN to
   the expression: a row that misses a variable the expression reads gets NaN without being evaluated. This holds for
   every model.
-- `regroup_adamuon_state` carries an AdaMuon checkpoint's optimizer state from one `input_projections` grouping to
-  the other: tensors that keep their update keep their moments, the moved ones start fresh.
 - `module_grad_norms: true` in train.yaml logs every module's gradient norm before clipping, every step, as
   `grad_norm/<module>` (module paths cut to `module_grad_norm_depth` components, default 3). Off by default.
-- A checkpoint whose optimizer state does not fit the run's groups now fails with a message that names
-  `input_projections` and `regroup_adamuon_state`.
+- A checkpoint whose AdaMuon optimizer state does not fit the run's groups now fails with a message that names the
+  grouping before the role rule and the release that builds it.
 
 ### Removed
 - **The prefix decoder** (`decoder_data_mode: prefix`), which carried the encoder memory in the decoder's own

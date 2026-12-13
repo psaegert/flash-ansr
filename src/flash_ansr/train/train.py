@@ -27,7 +27,7 @@ from flash_ansr.data.missing_values import record_trained_with_missing_values, s
 from flash_ansr.utils.config_io import load_config, save_config, unfold_config
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.removed import PIN_0202, refuse_removed
-from flash_ansr.train.optimizers import build_optimizer
+from flash_ansr.train.optimizers import AdaMuon, build_optimizer
 from flash_ansr.train.schedules import pw_linear_schedule
 
 # ---------------------------------------------------------------------------
@@ -356,8 +356,6 @@ class Trainer:
 
         self.model = model
         self.optimizer = optimizer
-        # The AdaMuon grouping (optimizers.INPUT_PROJECTIONS); None for an optimizer without roles.
-        self.optimizer_input_projections = getattr(optimizer, "input_projections", None)
         self.amp_dtype = amp_dtype
         self.scaler = scaler
         self.lr_scheduler = lr_scheduler
@@ -1376,13 +1374,12 @@ class Trainer:
         try:
             self.optimizer.load_state_dict(torch.load(optimizer_state_path, map_location=map_location))
         except ValueError as error:
-            if self.optimizer_input_projections is None:
+            if not isinstance(self.optimizer, AdaMuon):
                 raise
             raise ValueError(
                 f"{error}\nThe checkpoint's optimizer state does not fit the optimizer's parameter groups. A checkpoint "
-                f"saved under the other AdaMuon grouping resumes with the optimizer.kwargs.input_projections it was "
-                f"trained with (this run: {self.optimizer_input_projections!r}), or is carried over with "
-                f"flash_ansr.train.optimizers.regroup_adamuon_state.") from error
+                f"trained before the optimizer role rule kept the input projections on AdamW; flash-ansr 0.20.2 is the "
+                f"last release that builds that grouping.") from error
 
         resume_step: int | None = None
         if os.path.isfile(training_state_path):

@@ -368,13 +368,6 @@ class FlashANSRModel(nn.Module):
             heads.append(self.outlier_head[-1])
         return heads
 
-    def input_projections(self) -> list[nn.Linear]:
-        """The dense layers that read the model's raw numeric input: the encoder's projection of the
-        support rows and the decoder's projection of numeric tokens. Under the role rule they are
-        hidden matrices like any dense map; models trained before the rule kept them on AdamW, which
-        ``input_projections: adamw`` in the optimizer config reproduces."""
-        return [self.encoder.embedding, self.numeric_embedding]
-
     @classmethod
     def from_config(cls, config: dict[str, Any] | str) -> "FlashANSRModel":
         """Instantiate a model from a config dict or a path to a config file.

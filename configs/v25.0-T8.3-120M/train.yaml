@@ -66,7 +66,6 @@ optimizer:
     eps: 1.0e-8
     # The role rule (optimizers.ROLE_RULE): the dense input projections are AdaMuon matrices like every other dense
     # map. AdamW's sign-like steps on them would shift every instance's encoding alike.
-    input_projections: adamuon
 
 # Constant learning rate after warmup, open-ended. The cooldown is a separate run that resumes a checkpoint with a
 # schedule of its own (linear from this run's value at that step to 0); the scheduler keeps its step count across

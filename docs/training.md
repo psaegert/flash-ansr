@@ -128,7 +128,6 @@ optimizer:
     lr: 1                  # multiplied by lr_schedule
     weight_decay: 0.1      # AdaMuon: the hidden weight matrices
     adam_weight_decay: 0.01  # AdamW side: lookup tables, learned constants, the heads' final projections
-    input_projections: adamuon  # the role rule (below); required for a fresh run
     betas: [0.9, 0.95]     # the AdamW side
     momentum: 0.95         # AdaMuon's coefficient for both of its moments
     nesterov: true
@@ -153,10 +152,8 @@ The rule covers the layers that read the raw numeric input too: the encoder's pr
 support rows and the decoder's projection of numeric tokens. Both are dense maps over an
 always-active bit vector, not lookup tables. On AdamW, a run of coherent sign-like steps there
 shifts every instance's encoding alike and can erase what the encoding says about the data.
-Models trained before the rule kept them on AdamW; `input_projections: adamw` in the optimizer
-block reproduces that (it is the default, so old configs and checkpoints resume unchanged); the
-current recipe sets `input_projections: adamuon`. `regroup_adamuon_state` carries a checkpoint's optimizer state
-from one grouping to the other: unmoved tensors keep their moments, moved ones start fresh.
+Models trained before the rule kept them on AdamW; flash-ansr 0.20.2 is the last release that
+builds that grouping, and the optimizer block's `input_projections` refuses any value but `adamuon`.
 
 `module_grad_norms: true` logs the gradient norm of every module before clipping, every step, as
 `grad_norm/<module>` (the module path cut to `module_grad_norm_depth` components, default 3, so
