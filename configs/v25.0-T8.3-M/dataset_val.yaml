@@ -14,9 +14,10 @@
 #     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
 #   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.
 #
-# Validation stream: the same generative shape, noise model and stated complexity as training, but no distractors
-# and no changes of units, so validation CE reads a simpler mix than training. Conditioned throughout
-# (condition_dropout 0), so validation CE stays a pure conditioned metric.
+# Validation reads the training mix: the training stream's generative shape, noise model and stated complexity, and
+# its per-example draws at the training rates (condition dropout 0.1, changes of units, distractors). Every per-task
+# training curve then has a validation twin over the same mix, conditioned and unconditioned alike
+# (ce_split/val/expression/data_cond and /data_uncond).
 source:
   catalog: './catalog_train.yaml'
   sampling:
@@ -63,6 +64,7 @@ source:
         min_count: 1                        # Hoeting, Raftery & Madigan 1996
 tokenizer: './tokenizer.yaml'
 target_dialect: 'tagged'
+condition_dropout: 0.1
 complexity_block:
   p_present: 0.4
   # The stated complexity comes in three forms, a third each: exact; a mean and a spread (sigma log-normal in
@@ -76,5 +78,18 @@ complexity_block:
   bounds:
     median: 20000
     log_sd: 1.0
+# Changes of units along each law's own dimensional symmetry (flash_ansr.data.units): half the instances keep their
+# units (p_identity 1/2), the rest move by integer powers of two up to 2^+-100.
+units_block:
+  p_identity: 0.5
+  log2_scale_max: 100
+  log2_literal_max: 100
+  max_redraws: 400
+
+# Distractors: unused input columns that keep their drawn values, at the training rates.
+distractor_block:
+  p_instance: 0.2
+  p_continue: 0.5
+
 # Error bars: emit each point's lower/upper bars for the encoder (model: encoder_error_bars).
 error_bars: true

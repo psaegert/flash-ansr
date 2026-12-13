@@ -1459,8 +1459,8 @@ class Trainer:
                 data_tensor = assemble_data(batch['x_tensors'], batch['y_tensors'], batch.get('err_tensors'), error_bars=bool(getattr(self.model, 'encoder_error_bars', False)))
 
                 with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype):
-                    # val keeps unconditional_prob=0.0 -> condition_mask is all-True (== None == fully
-                    # conditioned), so val CE stays a pure conditioned metric comparable across runs.
+                    # condition_mask carries the validation set's own condition flags (all True, or None, when
+                    # it drops none); _ce_split_metrics splits the CE by branch.
                     logits = self.model(batch['input_ids'], data_tensor, input_num=batch.get('input_num', None), data_attn_mask=batch['data_attn_mask'].to(self.device), condition_mask=batch.get('condition_mask', None))
                     flat_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
                     flat_labels = batch['labels'].reshape(-1)

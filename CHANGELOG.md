@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The T8.3 validation recipe reads the training mix.** `dataset_val.yaml` takes the training stream's per-example
+  draws at the training rates: condition dropout 0.1, changes of units (`units_block`) and distractors
+  (`distractor_block`). Every per-task training curve then has a validation twin over the same mix, the conditioned
+  and unconditioned branches split as in training (`ce_split/val/expression/data_cond`, `/data_uncond`).
 - **Options of the T8.3 recipe that have one value now.** A config that writes the value is accepted and the key
   ignored; any other value is refused with a message that names the key (flash-ansr 0.20.2 is the last release that
   builds the others); an absent key means the value. The T8.3 configs no longer write these keys.

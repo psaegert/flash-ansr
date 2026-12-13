@@ -73,7 +73,14 @@ def test_training_uses_the_margin_cross_entropy():
 def test_the_training_stream_carries_arm_uh():
     block = validate_units_block(_load("dataset_train.yaml")["units_block"])
     assert block == {"p_identity": 0.5, "log2_scale_max": 100, "log2_literal_max": 100, "max_redraws": 400}
-    assert "units_block" not in _load("dataset_val.yaml")
+
+
+def test_validation_reads_the_training_mix():
+    # the training stream's recipe and per-example draws at the training rates, so each training curve has a
+    # validation twin over the same mix; a fixed set adds only the file it is served from
+    train, val = _load("dataset_train.yaml"), _load("dataset_val.yaml")
+    assert {key: value for key, value in val.items() if key != "fixed_set"} == train
+    assert val["condition_dropout"] == 0.1
 
 
 def test_the_catalog_has_the_new_operators_and_the_coherence_prior():
@@ -165,15 +172,14 @@ def test_the_decoder_holds_512_tokens_and_the_trunk_at_most_5m_steps():
     assert float(train["lr_schedule"][-1][1]) == float(train["lr_schedule"][-2][1]) == 1e-4
 
 
-def test_the_streams_state_three_complexity_forms_and_training_has_distractors():
+def test_the_streams_state_three_complexity_forms_and_carry_distractors():
     train, val = _load("dataset_train.yaml"), _load("dataset_val.yaml")
     for stream in (train, val):
         block = stream["complexity_block"]
         assert block["forms"] == {"exact": 1, "spread": 1, "bounds": 1}
         assert block["spread"] == block["bounds"] == {"median": 20000, "log_sd": 1.0}
         assert "p_hypothesize" not in block   # the complexity is stated only
-    assert train["distractor_block"] == {"p_instance": 0.2, "p_continue": 0.5}
-    assert "distractor_block" not in val
+    assert train["distractor_block"] == val["distractor_block"] == {"p_instance": 0.2, "p_continue": 0.5}
     assert "<range>" in _load("tokenizer.yaml")["special_tokens"]
 
 
