@@ -17,6 +17,7 @@ import torch_optimizer
 from torch import Tensor, nn
 
 from flash_ansr.removed import refuse_changed
+from flash_ansr.train.distributed import SINGLE, DistContext, sharded_stack_map
 
 # Quintic Newton-Schulz coefficients (Jordan et al. 2024, the Muon iteration): fast convergence of
 # the singular values into a band around 1 rather than exact orthogonality.
@@ -184,6 +185,11 @@ class AdaMuon(torch.optim.Optimizer):
     ``lr`` is shared by all groups: the RMS-aligned rescaling makes the AdamW schedule the right
     schedule for the Muon groups too (the paper's point), so the trainer's ``lr: 1`` times the
     piecewise-linear schedule applies unchanged.
+
+    In a data-parallel job the trainer sets ``dist`` to the job's context: each rank then orthogonalizes its share of
+    every shape's stack and the shares are gathered, so every rank applies the same update and the state stays
+    identical across ranks. At one process (``dist`` is :data:`~flash_ansr.train.distributed.SINGLE`) the step is
+    unchanged.
     """
 
     def __init__(
@@ -215,6 +221,7 @@ class AdaMuon(torch.optim.Optimizer):
         # An Adam group that states no weight_decay of its own decays at the AdamW rate, not at
         # the Muon rate the group defaults would give it (set before the base class builds groups).
         self.adam_weight_decay = float(adam_weight_decay)
+        self.dist: DistContext = SINGLE
         super().__init__(params, defaults)
         for group in self.param_groups:
             if group["use_muon"]:
@@ -273,7 +280,8 @@ class AdaMuon(torch.optim.Optimizer):
             by_shape.setdefault(tuple(sign.shape), []).append(i)
         for indices in by_shape.values():
             stacked = torch.stack([signs[i] for i in indices])
-            ortho = newton_schulz_orthogonalize_batched(stacked, steps=ns_steps)
+            ortho = sharded_stack_map(
+                stacked, lambda share: newton_schulz_orthogonalize_batched(share, steps=ns_steps), self.dist)
             for j, i in enumerate(indices):
                 orthos[i] = ortho[j].to(params[i].dtype)
         orthos_list = [o for o in orthos if o is not None]
