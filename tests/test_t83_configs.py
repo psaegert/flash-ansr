@@ -33,13 +33,11 @@ def _load(name: str, size: str = "120M") -> dict:
         return yaml.safe_load(f)
 
 
-def test_the_model_has_no_gates_or_qk_norm_and_carries_every_fix():
+def test_the_model_writes_no_removed_or_fixed_option():
     model = _load("model.yaml")
     # the removed attention options are not even written as false: the config names only what the model has
     assert not set(model) & set(REMOVED_MODEL_KEYS)
     assert not set(FIXED_MODEL_SETTINGS) & set(model), "an option with one value is not written"
-    fixes = {"encoder_mask_query_norms": True, "head_fp32": True}
-    assert {key: model[key] for key in fixes} == fixes
     assert model["simplipy_engine"] == ENGINE
 
 

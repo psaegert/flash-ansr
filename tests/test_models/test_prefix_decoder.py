@@ -130,7 +130,7 @@ class TestForward:
         assert not torch.allclose(captured[0][:, last_token], captured[1][:, last_token])
 
     def test_null_memory_routing(self, tokenizer, engine) -> None:  # type: ignore[no-untyped-def]
-        model, kwargs = _model(tokenizer, engine, optional_condition=True)
+        model, kwargs = _model(tokenizer, engine)
         tokens, data = _batch(tokenizer, kwargs)
         with torch.no_grad():
             conditioned = model(tokens, data, condition_mask=torch.tensor([True, True]))

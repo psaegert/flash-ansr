@@ -23,7 +23,7 @@
 #
 # v25.0-T8-120M: the v25.0-T8-20M training recipe verbatim (AdaMuon, z-loss 1e-4, no pre-logits
 # LayerNorm, 1.5M steps with the T7 schedule, batch 128) on the 120M shape of
-# ./model.yaml, whose head runs in float32 under mixed precision (head_fp32). The 20M
+# ./model.yaml, whose head runs in float32 under mixed precision. The 20M
 # config's own header is kept below for the reasoning behind the recipe.
 #
 # v25.0-T8-20M: the T7-20M recipe with three changes. In T7-20M the pre-logits LayerNorm's gain and
@@ -34,7 +34,7 @@
 #      heads' projections and every bias or norm gain stay on AdamW. The RMS alignment reuses T7's
 #      learning-rate schedule unchanged.
 #   2. z-loss 1e-4 (PaLM's log^2 Z, fp32): the restoring force on the logit-offset direction.
-#   3. No pre-logits LayerNorm (model.yaml head_pre_logits_norm: false): it moved the drift, it
+#   3. No pre-logits LayerNorm: it moved the drift, it
 #      did not remove it.
 # Everything else is T7-20M's verbatim: the data pins (catalog_train.yaml with the depth and width
 # priors on the plain sampler, symbolic-data 0.18.0, simplipy 0.14.6), the 20M shape, 1.5M steps

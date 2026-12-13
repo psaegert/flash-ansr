@@ -103,10 +103,24 @@ FIXED_MODEL_SETTINGS: dict[str, Any] = {
     "sanitize_input_num": True,
     # an input the encoder is not given reads as all-zero bits
     "encoder_absent_inputs": "zero",
+    # every encoder attention block is pre-norm with mask-aware RMS set norms, which read a padded set's valid rows
+    "encoder_attn_norm": "rms_set",
+    "encoder_ffn_norm": "rms_set",
+    "encoder_output_norm": "rms_set",
+    "encoder_block_norm_position": "pre",
+    "encoder_mask_query_norms": True,
+    # the head has no LayerNorm before the logit projection and runs in float32 outside autocast
+    "head_pre_logits_norm": False,
+    "head_fp32": True,
+    # the model carries the learned unconditioned memory (null_memory), initialized from its own generator
+    "optional_condition": True,
+    "null_memory_init_seed": 0,
 }
 
 #: The width of the bit encoding of every input number, the numeric dtype's.
 PRE_ENCODER_BITS = 64
+#: The seed of the local generator that initializes the learned unconditioned memory (``null_memory``).
+NULL_MEMORY_INIT_SEED = 0
 
 # Per-row pad the spill-guard uses, DELIBERATELY LARGER than suggest_batch_size_dims's cap overhead (1.6)
 # so the guard is an INDEPENDENT backstop: a guard self-consistent with the cap could never catch a cap
@@ -143,9 +157,6 @@ class FlashANSRModel(nn.Module):
         encoder_n_seeds: int = 1,
         encoder_ffn_hidden_dim: int = 2048,
         encoder_dropout: float = 0.1,
-        encoder_attn_norm: str = "none",
-        encoder_ffn_norm: str = "none",
-        encoder_output_norm: str = "none",
 
         decoder_input_dim: int = 512,
         decoder_model_dim: int = 512,
@@ -163,17 +174,11 @@ class FlashANSRModel(nn.Module):
         decoder_use_rope_cross_attn: bool = False,
 
         decoder_block_norm_position: str = "pre",
-        encoder_block_norm_position: str = "pre",
 
         use_checkpointing: bool = False,
 
-        optional_condition: bool = False,
-        null_memory_init_seed: int = 0,
         outlier_head: bool = False,
-        head_pre_logits_norm: bool = False,
-        head_fp32: bool = True,
 
-        encoder_mask_query_norms: bool = False,
         encoder_error_bars: bool = False,
         trained_with_missing_values: bool = False,
 
@@ -225,12 +230,7 @@ class FlashANSRModel(nn.Module):
             n_seeds=encoder_n_seeds,
             ffn_hidden_dim=encoder_ffn_hidden_dim,
             dropout=encoder_dropout,
-            attn_norm=encoder_attn_norm,
-            ffn_norm=encoder_ffn_norm,
-            output_norm=encoder_output_norm,
-            norm_position=encoder_block_norm_position,
             use_checkpointing=use_checkpointing,
-            mask_query_norms=encoder_mask_query_norms,
         )
 
         if self.encoder.output_dim != decoder_model_dim:
@@ -261,26 +261,16 @@ class FlashANSRModel(nn.Module):
             data_norm_type=decoder_data_norm,
         )
 
-        # Optional LayerNorm between the head MLP and the logit projection. The T4
-        # divergence forensics (2026-09-01) localized the v25 grad-norm runaway to a
-        # mutual amplification between this projection's byte-token rows and the head's
-        # internal activations (||h|| 22 -> 207 over 500k steps at byte positions; the
-        # trunk is protected by decoder.output_norm, the head MLP re-amplifies). The norm
-        # bounds h and removes the amplifier structurally. Default False so existing
-        # checkpoints load unchanged.
-        self.head_pre_logits_norm = bool(head_pre_logits_norm)
-        head_layers: list[nn.Module] = [
+        # The next-token head: an MLP and the logit projection, with no LayerNorm between them. A norm there
+        # carries the loss-flat logit-offset drift in its own gain and bias instead of removing it; the z-loss is
+        # the restoring force, and decoder.output_norm bounds the activations the head reads. The head runs in
+        # float32 under mixed precision (see _logits): a bf16 logit at |logit| ~ 24 has a resolution of 0.125,
+        # which the cross-entropy, the z-loss and the sampling temperature all see.
+        self.next_token_head = nn.Sequential(
             nn.Linear(decoder_model_dim, decoder_model_dim),
             nn.GELU(),
-            nn.Dropout(p=decoder_dropout)]
-        if self.head_pre_logits_norm:
-            head_layers.append(nn.LayerNorm(decoder_model_dim))
-        head_layers.append(nn.Linear(decoder_model_dim, len(self.tokenizer)))
-        self.next_token_head = nn.Sequential(*head_layers)
-        # The head runs in float32 under mixed precision (see _logits): a bf16 logit at
-        # |logit| ~ 24 has a resolution of 0.125, which the cross-entropy, the z-loss and the
-        # sampling temperature all see. Compute-only, so every checkpoint loads unchanged.
-        self.head_fp32 = bool(head_fp32)
+            nn.Dropout(p=decoder_dropout),
+            nn.Linear(decoder_model_dim, len(self.tokenizer)))
 
         # Per-point outlier head (noise mixture): a small MLP over the encoder's post-ISAB
         # per-point representations (pre-pooling), trained with BCE against the source's
@@ -300,20 +290,14 @@ class FlashANSRModel(nn.Module):
 
         self.memory: torch.Tensor | None = None
 
-        # Optional condition (classifier-free guidance), default OFF -> exactly the original behavior.
-        # When enabled, the model carries a learned `null_memory` and `forward` accepts a per-example
-        # `condition_mask` (True = conditioned, use the (X, y) encoder memory; False = unconditioned, use
-        # `null_memory`). Conditioning is thus a FIRST-CLASS, DATA-DRIVEN input mode: the data marks each
-        # example conditioned or not, and train/inference are symmetric (NO self.training gating, NOT a
-        # train-time dropout). The `null_memory` parameter is created ONLY when enabled, so existing
-        # checkpoints/configs load unchanged, and is initialized from a LOCAL generator so enabling the
-        # feature consumes zero global RNG. (PROPOSAL_cfg_condition_dropout.md)
-        self.optional_condition = bool(optional_condition)
-        self.null_memory_init_seed = int(null_memory_init_seed)
-        if self.optional_condition:
-            _null_gen = torch.Generator(device="cpu").manual_seed(self.null_memory_init_seed)
-            null_init = torch.randn(1, encoder_n_seeds, self.encoder.output_dim, generator=_null_gen) * 0.01
-            self.null_memory = nn.Parameter(null_init)
+        # The learned unconditioned memory (classifier-free guidance). `forward` takes a per-example
+        # `condition_mask` (True = conditioned: the (X, y) encoder memory; False = unconditioned: `null_memory`).
+        # The data marks each example, and training and inference treat it alike (no self.training gating, not a
+        # train-time dropout). `null_memory` is initialized from a local generator, so building it consumes no
+        # global RNG.
+        _null_gen = torch.Generator(device="cpu").manual_seed(NULL_MEMORY_INIT_SEED)
+        null_init = torch.randn(1, encoder_n_seeds, self.encoder.output_dim, generator=_null_gen) * 0.01
+        self.null_memory = nn.Parameter(null_init)
 
     @property
     def device(self) -> torch.device:
@@ -445,13 +429,13 @@ class FlashANSRModel(nn.Module):
 
         # Validate the required keys up front so a missing/renamed field yields one clear, actionable
         # error instead of an opaque bare KeyError from deep inside the constructor call below. Keys
-        # read via .get(...) with a default (optional_condition, the *_norm_position
-        # and rope-optional flags, ...) are intentionally NOT required here.
+        # read via .get(...) with a default (the decoder's *_norm_position and rope-optional
+        # flags, ...) are intentionally NOT required here.
         required_keys: tuple[str, ...] = (
             "simplipy_engine", "tokenizer", "pre_encoder_noise_scale",
             "encoder_max_n_variables", "encoder_dim", "encoder_n_heads", "encoder_n_isab",
             "encoder_n_sab", "encoder_n_inducing_points", "encoder_n_seeds", "encoder_ffn_hidden_dim",
-            "encoder_dropout", "encoder_attn_norm", "encoder_ffn_norm", "encoder_output_norm",
+            "encoder_dropout",
             "decoder_input_dim", "decoder_model_dim", "decoder_n_layers", "decoder_n_heads",
             "decoder_max_seq_len", "decoder_ffn_hidden_dim", "decoder_dropout",
             "decoder_block_self_attn_norm", "decoder_block_ffn_norm",
@@ -501,9 +485,6 @@ class FlashANSRModel(nn.Module):
             encoder_n_seeds=config_["encoder_n_seeds"],
             encoder_ffn_hidden_dim=config_["encoder_ffn_hidden_dim"],
             encoder_dropout=config_["encoder_dropout"],
-            encoder_attn_norm=config_["encoder_attn_norm"],
-            encoder_ffn_norm=config_["encoder_ffn_norm"],
-            encoder_output_norm=config_["encoder_output_norm"],
 
             decoder_input_dim=config_["decoder_input_dim"],
             decoder_model_dim=config_["decoder_model_dim"],
@@ -521,17 +502,11 @@ class FlashANSRModel(nn.Module):
             decoder_use_rope_cross_attn=config_.get("decoder_use_rope_cross_attn", False),
 
             decoder_block_norm_position=config_.get("decoder_block_norm_position", "pre"),
-            encoder_block_norm_position=config_.get("encoder_block_norm_position", "pre"),
 
             use_checkpointing=config_["use_checkpointing"],
 
-            optional_condition=config_.get("optional_condition", False),
-            null_memory_init_seed=config_.get("null_memory_init_seed", 0),
             outlier_head=config_.get("outlier_head", False),
-            head_pre_logits_norm=config_.get("head_pre_logits_norm", False),
-            head_fp32=config_.get("head_fp32", True),
 
-            encoder_mask_query_norms=config_.get("encoder_mask_query_norms", False),
             encoder_error_bars=config_.get("encoder_error_bars", False),
             trained_with_missing_values=config_.get("trained_with_missing_values", False),
 
@@ -542,13 +517,10 @@ class FlashANSRModel(nn.Module):
     def _logits(self, decoder_output: torch.Tensor) -> torch.Tensor:
         """The next-token logits from the decoder's output.
 
-        With ``head_fp32`` the head (its MLP and the logit projection) runs outside autocast in the
-        dtype of its own weights -- float32 under mixed-precision training, where the trunk runs in
-        bf16 -- so the logits the loss, the z-loss and the sampler see carry float32 resolution.
-        Without it the head follows the ambient autocast dtype like every other layer.
+        The head (its MLP and the logit projection) runs outside autocast in the dtype of its own
+        weights -- float32 under mixed-precision training, where the trunk runs in bf16 -- so the
+        logits the loss, the z-loss and the sampler see carry float32 resolution.
         """
-        if not self.head_fp32:
-            return self.next_token_head(decoder_output)
         weight_dtype = self.next_token_head[-1].weight.dtype
         with torch.autocast(device_type=decoder_output.device.type, enabled=False):
             return self.next_token_head(decoder_output.to(weight_dtype))
@@ -626,7 +598,7 @@ class FlashANSRModel(nn.Module):
             The next-token logits, or ``(logits, past_key_values)`` when ``use_cache`` is True.
         """
         if memory is not None:
-            # Never register a passed nn.Parameter (e.g. an optional-condition model's `null_memory`)
+            # Never register a passed nn.Parameter (e.g. `null_memory`)
             # as the 'memory' attribute: nn.Module.__setattr__ would move it into `_parameters` and the
             # next plain-tensor forward would raise. A detached view keeps the cross-attention math
             # identical (inference reads memory read-only; the train-time null routing uses torch.where
@@ -644,11 +616,6 @@ class FlashANSRModel(nn.Module):
         # routes gradients to the encoder for conditioned rows and to `null_memory` for unconditioned
         # rows. `condition_mask=None` -> every example conditioned (backward-compatible default).
         if condition_mask is not None:
-            if not self.optional_condition:
-                raise ValueError(
-                    "condition_mask was provided but this model has no `null_memory` "
-                    "(set optional_condition=True in the model config to enable the unconditional mode)."
-                )
             cm = condition_mask.to(device=self.memory.device, dtype=torch.bool).view(-1, 1, 1)
             self.memory = torch.where(cm, self.memory, self.null_memory.to(self.memory.dtype))
 
@@ -952,7 +919,7 @@ class FlashANSRModel(nn.Module):
         # The dynamic path below is byte-unchanged when the resolved value is False.
         static_decode = self._resolve_static_decode(static_decode)
 
-        # Classifier-free guidance (optional-condition models only). The guidance weight w combines the
+        # Classifier-free guidance. The guidance weight w combines the
         # conditioned next-token logits (real (X, y) encoder memory) with the unconditioned logits (the
         # learned `null_memory`):  guided = uncond + w * (cond - uncond).
         #   w == 1 -> pure conditioned decode (byte-identical to the plain path; the cond fast-path);
@@ -964,11 +931,6 @@ class FlashANSRModel(nn.Module):
         guided = False
         uncond_memory: torch.Tensor | None = None
         if guidance_weight is not None:
-            if not self.optional_condition:
-                raise ValueError(
-                    "guidance_weight was provided but this model has no `null_memory` "
-                    "(set optional_condition=True in the model config to enable guided decoding)."
-                )
             guidance_weight = float(guidance_weight)
             # `.detach()` is load-bearing: `null_memory` is an nn.Parameter and `.to()` returns it
             # unchanged when already on the target device, so assigning it to `self.memory` inside
@@ -1335,7 +1297,7 @@ class FlashANSRModel(nn.Module):
 
                 static_cache = StaticKVCache(
                     n_layers=n_layers, batch=bsz, n_heads=n_heads, head_dim=head_dim,
-                    # the K/V's own dtype, not the logits': the head runs in fp32 (head_fp32) while the
+                    # the K/V's own dtype, not the logits': the head runs in fp32 while the
                     # layers write bf16 K/V under autocast, which an fp32 buffer would store at twice the memory
                     max_len=max_len + self.decoder.prefix_len, device=device, dtype=prefill_cache[0][0][0].dtype)
                 static_cache.seed_from_dynamic(prefill_cache)

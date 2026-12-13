@@ -47,7 +47,6 @@ def model_fp32_head(tokenizer):  # type: ignore[no-untyped-def]
 
     cfg = load_config(get_path("configs", "test", "model.yaml"))
     kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
-    kwargs['head_fp32'] = True   # as every released model: the logits stay fp32 under autocast
     torch.manual_seed(0x24C2)
     return FlashANSRModel(simplipy_engine=SimpliPyEngine.load("base", install=True),
                           tokenizer=tokenizer, **kwargs).eval()

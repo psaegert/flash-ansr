@@ -3,10 +3,6 @@ tokenizer: './tokenizer.yaml'
 
 pre_encoder_noise_scale: 0.1
 
-# The encoder and head settings of the current recipe.
-encoder_mask_query_norms: true
-head_fp32: true
-
 encoder_max_n_variables: 11
 encoder_dim: 128
 encoder_n_heads: 4
@@ -16,9 +12,6 @@ encoder_n_inducing_points: 32
 encoder_n_seeds: 32
 encoder_ffn_hidden_dim: 128
 encoder_dropout: 0.1
-encoder_attn_norm: 'rms_set'
-encoder_ffn_norm: 'rms_set'
-encoder_output_norm: 'rms_set'
 
 decoder_input_dim: 128
 decoder_model_dim: 128

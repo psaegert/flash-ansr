@@ -39,7 +39,7 @@ from symbolic_data.token_ops import normalize_skeleton
 from flash_ansr._refine_pool import RecoverableForkPool
 from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
-from flash_ansr.preprocessing import CapabilityUnavailable, PromptPrefix, prepare_prompt_prefix
+from flash_ansr.preprocessing import PromptPrefix, prepare_prompt_prefix
 from flash_ansr.removed import IEEE754_SPAN_TOKEN, ieee754_vocabulary_refusal
 from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
@@ -1620,7 +1620,7 @@ class FlashANSR(BaseEstimator):
 
     def _inference_autocast(self) -> Any:
         """The context every inference forward runs in: bf16 autocast on the model's CUDA device when
-        :attr:`precision` is ``'bf16'``, else a no-op. The output head stays fp32 inside it (``head_fp32``)."""
+        :attr:`precision` is ``'bf16'``, else a no-op. The output head stays fp32 inside it."""
         if self.precision == 'bf16':
             return torch.autocast(device_type='cuda', dtype=torch.bfloat16)
         return contextlib.nullcontext()
@@ -1654,11 +1654,6 @@ class FlashANSR(BaseEstimator):
                 f"This checkpoint's vocabulary has no {NUMERAL_FRACTION_TOKEN}, so it is not a {NUMERALS_FORMAT!r} "
                 f"model, the one constants format this version serves. A checkpoint from before the IEEE-754 "
                 f"constants format runs on a 0.14.x release.")
-        guidance_weight = getattr(self.generation_config, 'guidance_weight', None)
-        if guidance_weight is not None and not getattr(self.flash_ansr_model, 'optional_condition', False):
-            raise CapabilityUnavailable(
-                "guidance_weight needs a model trained with optional_condition=True (the learned "
-                "null_memory); this checkpoint has no unconditioned mode.")
 
     def _truncate_input(self, X: np.ndarray | torch.Tensor | pd.DataFrame) -> np.ndarray | torch.Tensor | pd.DataFrame:
         """Limit input features to the number of variables seen during training.

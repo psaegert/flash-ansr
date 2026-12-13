@@ -208,12 +208,13 @@ class TestParameterRoles:
 
 
 def _rule_test_model():  # type: ignore[no-untyped-def]
-    """The test config with every optional part on (null memory, outlier head), so each kind of parameter occurs."""
+    """The test config with the outlier head on (the null memory is always there), so each kind of parameter
+    occurs."""
     from simplipy import SimpliPyEngine
     from flash_ansr.model.flash_ansr_model import FlashANSRModel
     cfg = load_config(get_path("configs", "test", "model.yaml"))
     kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
-    kwargs.update(optional_condition=True, outlier_head=True)
+    kwargs.update(outlier_head=True)
     tokenizer = Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
     torch.manual_seed(0)
     return FlashANSRModel(simplipy_engine=SimpliPyEngine.load("base", install=True), tokenizer=tokenizer, **kwargs)
