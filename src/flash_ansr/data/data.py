@@ -830,6 +830,9 @@ class FlashANSRDataset:
                     if value is not None:
                         self.stream_counters[counter_key] = (
                             self.stream_counters.get(counter_key, 0) + int(value))
+                # Skipped placeholders, every key in every batch (streaming.placeholder_counter_keys).
+                for counter_key, value in metadata_and_constants.get("placeholder_counts", {}).items():
+                    self.stream_counters[counter_key] = self.stream_counters.get(counter_key, 0) + int(value)
 
                 batch_dict = {
                     "x_tensors": torch.from_numpy(self._stream.buffers["x_tensors"][completed_slot_idx]),

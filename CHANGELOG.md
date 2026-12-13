@@ -100,6 +100,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   start is unchanged. See "Several GPUs on one node" in `docs/training.md`.
 - **Checkpoints record the global batch** (`global_batch` in `training_state.pt`), and a resume at another
   `batch_size` is refused. A checkpoint written before has no record and resumes as before.
+- **The stream counts the problems the source could not realize.** symbolic-data yields a placeholder for an entry
+  it could not realize, and the worker skips it. `n_placeholders_skipped` counts these skips, logged with the other
+  stream counters (`data/` on wandb); `placeholders_skipped_reason/max_trials_exhausted` and `/entry_error` split
+  the count by reason. A placeholder that names its skeleton (symbolic-data 0.21.1 names it for generated entries)
+  also counts once under `placeholders_skipped_op/<operator>` for each catalog operator in that skeleton, so the
+  per-operator counts overlap; one that names none counts under `placeholders_skipped_unnamed`.
 - **`FlashANSRDataset.last_batch_worker`** names the stream worker that filled the batch `iterate` yielded last
   (diagnostics); each worker reports its index with the batches it fills.
 - **`FlashANSRDataset.iterate(seed=...)` makes the stream reproducible.** Worker `i` draws from the generator seeded

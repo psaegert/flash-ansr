@@ -49,6 +49,39 @@ TASK_SEGMENT_EXPRESSION = 0
 TASK_SEGMENT_COMPLEXITY = 1
 
 
+#: The placeholder counters' reasons: symbolic-data's placeholder for an entry that exhausted its realization trials,
+#: and every other reason (an entry that raised a permanent catalog error, whose message names it).
+PLACEHOLDER_REASONS = ("max_trials_exhausted", "entry_error")
+
+
+def placeholder_counter_keys(catalog: object) -> list[str]:
+    """The stream counters for skipped placeholders: problems the source could not realize (symbolic-data's
+    placeholder protocol), which the worker skips. ``n_placeholders_skipped`` counts them; the ``reason`` keys split
+    that count by :data:`PLACEHOLDER_REASONS`. A placeholder that names its skeleton (symbolic-data >= 0.21.1, for
+    generated entries) also counts once under each catalog operator its skeleton holds, so the per-operator counts
+    overlap and do not sum to the total; one that names none counts under ``placeholders_skipped_unnamed``. The keys
+    are fixed by the catalog, so every batch reports the same keys, zeros included."""
+    operators = sorted(getattr(catalog, "operator_weights", None) or {})
+    return ["n_placeholders_skipped",
+            *(f"placeholders_skipped_reason/{reason}" for reason in PLACEHOLDER_REASONS),
+            "placeholders_skipped_unnamed",
+            *(f"placeholders_skipped_op/{operator}" for operator in operators)]
+
+
+def count_placeholder(counts: dict[str, int], problem: Any) -> None:
+    """Add one skipped placeholder to ``counts`` (keyed by :func:`placeholder_counter_keys`)."""
+    counts["n_placeholders_skipped"] += 1
+    reason = "max_trials_exhausted" if problem.placeholder_reason == "max_trials_exhausted" else "entry_error"
+    counts[f"placeholders_skipped_reason/{reason}"] += 1
+    if problem.skeleton is None:
+        counts["placeholders_skipped_unnamed"] += 1
+        return
+    for token in set(problem.skeleton):
+        key = f"placeholders_skipped_op/{token}"
+        if key in counts:
+            counts[key] += 1
+
+
 def draw_condition_mask(rng: np.random.Generator, condition_dropout: float) -> bool:
     """One per-instance condition-dropout draw (e.g. 10% condition dropout).
 
@@ -418,6 +451,7 @@ def _producer_worker(
         held_out_fn = _held_out
     noise_spec = getattr(source, "noise_spec", None)
     task_blocks_on = complexity_cfg is not None
+    placeholder_keys = placeholder_counter_keys(catalog)
 
     if "<expression>" in tokenizer and "</expression>" not in tokenizer:
         warnings.warn(
@@ -474,11 +508,13 @@ def _producer_worker(
             distractor_counts = {"n_distractor_instances": 0, "n_distractor_columns": 0,
                                  "n_distractor_scale_fallbacks": 0}
             missing_counts = {"n_missing_instances": 0, "n_missing_values": 0}
+            placeholder_counts = dict.fromkeys(placeholder_keys, 0)
 
             i = 0
             while i < batch_size:
                 problem = next(problem_iter)
                 if problem.is_placeholder:
+                    count_placeholder(placeholder_counts, problem)
                     continue
 
                 x_support = problem.x_support
@@ -847,6 +883,8 @@ def _producer_worker(
             # Instances whose tagged canonicalization folded a degenerate sub-expression to a non-finite spelling
             # while filling THIS batch.
             payload["n_dropped_nonfinite"] = n_dropped_nonfinite
+            # Problems the source could not realize, skipped while filling THIS batch (placeholder_counter_keys).
+            payload["placeholder_counts"] = placeholder_counts
             payload["worker"] = worker_config.index
             result_queue.put((slot_idx, payload))
     except Exception as exc:  # noqa: BLE001 - a dead worker must not become a silent hang
