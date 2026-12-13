@@ -1,4 +1,4 @@
-# v25.0-T8.3-120M: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
+# v25.0-T8.3-XS: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
 # complexity in three forms, the 13 new operators) with:
 #   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
 #     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
@@ -8,7 +8,8 @@
 #   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
 #     complexity is stated only (as a control), never hypothesized;
 #   - erfc and harmonic at weight 0.01 each;
-#   - decoder_max_seq_len 256; a longer training sequence stops the stream (no truncation);
+#   - decoder_max_seq_len 512, an empirical value, not a bound (model.yaml); a longer training sequence stops
+#     the stream (no truncation);
 #   - T8's attention (no output gates, no QK-norm); every dense input projection under AdaMuon; absent inputs read as
 #     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
 #   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.

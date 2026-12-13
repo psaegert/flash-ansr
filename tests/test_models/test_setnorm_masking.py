@@ -104,7 +104,7 @@ def test_the_test_config_encodes_a_set_independently_of_its_padding() -> None:
     """The encoder memory of an n-point set zero-padded to 1,024 rows behind a row mask, as every training batch
     pads it, equals that of the same set unpadded, as inference passes it."""
     config = load_config(get_path("configs", "test", "model.yaml"))
-    config["tokenizer"] = get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml")
+    config["tokenizer"] = get_path("configs", "v25.0-T8.3-M", "tokenizer.yaml")
     model = FlashANSRModel.from_config(config).eval()
     n, rows, d = 16, 1024, model.encoder_max_n_variables
     x = torch.randn(1, n, d, dtype=torch.float64, generator=torch.Generator().manual_seed(0))

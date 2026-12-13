@@ -12,7 +12,7 @@ Repository: [https://github.com/psaegert/srbf](https://github.com/psaegert/srbf)
 
 ## Evaluation configs
 
-flash-ansr no longer ships evaluation configs. The `configs/` tree holds the training bundle of the current recipe (`v25.0-T8.3-120M`) and the test suite's `test/` configs; the bundles of earlier releases are in the repository at their release tags (e.g. [v0.19.1](https://github.com/psaegert/flash-ansr/tree/v0.19.1/configs)). Evaluation configs and benchmark assets live in the srbf package, which drives them via `FlashANSR.fit()`.
+flash-ansr no longer ships evaluation configs. The `configs/` tree holds the training bundles of the current recipe (`v25.0-T8.3-XS`, `-S`, `-M` and `-L`: one recipe at four sizes) and the test suite's `test/` configs; the bundles of earlier releases are in the repository at their release tags (e.g. [v0.19.1](https://github.com/psaegert/flash-ansr/tree/v0.19.1/configs)). Evaluation configs and benchmark assets live in the srbf package, which drives them via `FlashANSR.fit()`.
 
 ## What stays in flash-ansr
 

@@ -304,7 +304,7 @@ class TestFit:
 
 class TestRealRunConfig:
     def test_the_t83_tokenizer_serves_the_format(self) -> None:
-        tokenizer = Tokenizer.from_config(get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml"))
+        tokenizer = Tokenizer.from_config(get_path("configs", "v25.0-T8.3-M", "tokenizer.yaml"))
         assert tokenizer.constants_format == numerals.CONSTANTS_FORMAT
         assert len(tokenizer) == 170
         for token in ("<mask_fittable>", "<predict_y>", "<noise>", "<hypothesize>", "<ieee754>", "<b00>"):
@@ -314,8 +314,8 @@ class TestRealRunConfig:
         """The operator side is every token a tagged target of the catalog's engine can hold, and
         nothing else; the special side is the format's numbers, the complexity control, the expression wrappers,
         <pad>, <bos> and <eos>."""
-        config = load_config(get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml"))
-        catalog = load_config(get_path("configs", "v25.0-T8.3-120M", "catalog_train.yaml"))
+        config = load_config(get_path("configs", "v25.0-T8.3-M", "tokenizer.yaml"))
+        catalog = load_config(get_path("configs", "v25.0-T8.3-M", "catalog_train.yaml"))
         assert catalog["simplipy_engine"] == "acj-4-llm_0.16"
         assert set(config["operators"]) == tagged_target_tokens(engine.operator_arity)
         assert set(config["special_tokens"]) == {

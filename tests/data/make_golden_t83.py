@@ -4,7 +4,7 @@ Run from the tree whose behaviour is to be frozen (CPU, one thread):
 
     python tests/data/make_golden_t83.py
 
-Three records, each built from ``configs/v25.0-T8.3-120M`` as it stands:
+Three records, each built from ``configs/v25.0-T8.3-M`` as it stands:
 
 - **stream:** the first ``STREAM_N`` sequences of a one-worker training stream at ``STREAM_SEED`` (holdout list off,
   as the census runs it). Per sequence: a hash of every integer tensor the collated batch carries, and the moments
@@ -44,7 +44,7 @@ import torch
 import yaml
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-CONFIG_DIR = os.path.join(REPO_ROOT, "configs", "v25.0-T8.3-120M")
+CONFIG_DIR = os.path.join(REPO_ROOT, "configs", "v25.0-T8.3-M")
 GOLDEN_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden_t83.pt")
 if os.path.join(REPO_ROOT, "src") not in sys.path:
     sys.path.insert(0, os.path.join(REPO_ROOT, "src"))

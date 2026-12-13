@@ -220,7 +220,7 @@ torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
 - Training uses [automatic mixed precision (AMP)](https://docs.pytorch.org/docs/stable/amp.html) and [torch.compile](https://huggingface.co/docs/transformers/en/perf_torch_compile)
 
 ## Adding a new config
-- Copy a full run bundle (e.g. `configs/v25.0-T8.3-120M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
+- Copy a full run bundle (e.g. `configs/v25.0-T8.3-M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
 - Update paths and tokenizer/operator choices; ensure special prompt tokens exist before enabling prompt features.
 - Prefer cloning configs instead of mutating in-place to keep saved YAMLs portable.
 
