@@ -199,11 +199,9 @@ class FlashANSRDataset:
         # dataset; keep 0.0 on val so validation CE stays a pure conditioned metric.
         #
         # `condition_dropout` is the v24 canonical name for the same probability (10% condition
-        # dropout: the model has to learn to predict unconditionally). In this
-        # cross-attention architecture a dropped instance routes to the model's learned null_memory
-        # (see streaming.draw_condition_mask); under a self-attn-only decoder it
-        # becomes span omission -- the data tokens omitted from the sequence -- the cleaner
-        # formulation. Both spellings accepted; giving both with different values is an error.
+        # dropout: the model has to learn to predict unconditionally). A dropped instance routes to
+        # the model's learned null_memory (see streaming.draw_condition_mask). Both spellings
+        # accepted; giving both with different values is an error.
         if condition_dropout is not None:
             condition_dropout = float(condition_dropout)
             if unconditional_prob and float(unconditional_prob) != condition_dropout:

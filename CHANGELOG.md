@@ -18,13 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The head and the unconditioned memory: `head_pre_logits_norm: false`, `head_fp32: true`,
     `optional_condition: true` and `null_memory_init_seed: 0`. Every model carries the learned `null_memory`, so
     `guidance_weight` is no longer refused at load.
+  - The decoder: `decoder_block_self_attn_norm`, `decoder_block_cross_attn_norm`, `decoder_block_ffn_norm`,
+    `decoder_cross_attn_kv_norm` and `decoder_output_norm` are `rms`, `decoder_block_norm_position: pre`,
+    `decoder_use_rope_self_attn: true`, `decoder_use_rope_cross_attn: false`, `decoder_data_mode: cross_attention`
+    and `decoder_data_norm: rms`. Every block is pre-norm with RMSNorm, has RoPE on self-attention only, and
+    cross-attends to the RMS-normalized encoder memory.
   - The data (dataset config and `FlashANSRDataset`): `absent_inputs: zero` and `padding: zero`. Random padding
     needed `nan_bits` absent inputs, so it went with them.
   - Changed defaults, for a config that leaves a key out: `pre_encoder_bits` 32 -> 64, `sanitize_input_num`
     false -> true, `encoder_absent_inputs` and the dataset's `absent_inputs` `nan_bits` -> `zero`, the three
-    encoder norms `none` -> `rms_set`, `encoder_mask_query_norms` false -> true, and `optional_condition`
-    false -> true. Every T8.3 config already wrote these values, so the T8.3 models and golden fixtures are
-    unchanged.
+    encoder norms `none` -> `rms_set`, `encoder_mask_query_norms` false -> true, `optional_condition`
+    false -> true, and `decoder_use_rope_self_attn` false -> true. Every T8.3 config already wrote these values,
+    so the T8.3 models and golden fixtures are unchanged.
 - **A self-attention block (SAB) builds no key/value norm.** Its fused `w_qkv` reads only the query stream, so its
   `norm_kv` was computed each forward and discarded, and it never received a gradient. ISAB and PMA keep theirs, since
   their cross-attention reads the key/value stream. Outputs are unchanged (the T8.3 golden fixtures hold bit for bit).
@@ -133,6 +138,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `input_projections` and `regroup_adamuon_state`.
 
 ### Removed
+- **The prefix decoder** (`decoder_data_mode: prefix`), which carried the encoder memory in the decoder's own
+  sequence instead of cross-attending to it, with its `data_tags`, `prefix_len` and attention-mask path. flash-ansr
+  0.20.2 is the last release that builds it.
+- **The post-norm blocks** of the encoder and the decoder, and the norm factory `get_norm_layer` with the norm types
+  only it built (`OriginalSetNorm`, `SetNormBase`, LayerNorm and identity norms). The encoder builds
+  `RMSSetNorm`s and the decoder `RMSNorm`s directly; `MAB`, `ISAB`, `PMA`, `SAB`, `SetTransformer`,
+  `TransformerDecoderBlock` and `TransformerDecoder` no longer take norm-type, norm-position, RoPE or data-mode
+  arguments.
 - **The fresh-run check**: `FRESH_RUN_SETTINGS`, `FRESH_RUN_TRAIN_SETTINGS`, the trainer's refusal of a fresh
   run built without them, and the `legacy_model_settings` / `legacy_train_settings` overrides. Every option it
   covered now has one value (below), so there is nothing left to check. A train config that sets one of the two

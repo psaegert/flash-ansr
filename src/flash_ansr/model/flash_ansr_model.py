@@ -115,6 +115,18 @@ FIXED_MODEL_SETTINGS: dict[str, Any] = {
     # the model carries the learned unconditioned memory (null_memory), initialized from its own generator
     "optional_condition": True,
     "null_memory_init_seed": 0,
+    # every decoder block is pre-norm with RMSNorm, RoPE on self-attention only, and cross-attends to the memory,
+    # which is RMS-normalized once
+    "decoder_block_self_attn_norm": "rms",
+    "decoder_block_cross_attn_norm": "rms",
+    "decoder_block_ffn_norm": "rms",
+    "decoder_cross_attn_kv_norm": "rms",
+    "decoder_output_norm": "rms",
+    "decoder_block_norm_position": "pre",
+    "decoder_use_rope_self_attn": True,
+    "decoder_use_rope_cross_attn": False,
+    "decoder_data_mode": "cross_attention",
+    "decoder_data_norm": "rms",
 }
 
 #: The width of the bit encoding of every input number, the numeric dtype's.
@@ -135,10 +147,7 @@ class FlashANSRModel(nn.Module):
     Couples a :class:`~flash_ansr.model.encoders.SetTransformer` set encoder (fed by an IEEE-754
     bit pre-encoder) with an autoregressive :class:`~flash_ansr.model.decoders.TransformerDecoder`,
     and exposes the top-k-p sampling routine used to generate candidate
-    expression skeletons. ``decoder_data_mode`` selects how the encoder memory reaches the
-    decoder: cross-attention in every block (v25 and earlier) or, since v26, as a prefix of the
-    decoder's own sequence (``tokens[0] <data> memory </data> tokens[1:]``, bidirectional over the
-    data block, causal over the expression, no cross-attention).
+    expression skeletons. Every decoder block cross-attends to the encoder memory.
     """
 
     def __init__(
@@ -165,15 +174,6 @@ class FlashANSRModel(nn.Module):
         decoder_max_seq_len: int = 4096,
         decoder_ffn_hidden_dim: int = None,
         decoder_dropout: float = 0.1,
-        decoder_block_self_attn_norm: str = "rms",
-        decoder_block_cross_attn_norm: str = "rms",
-        decoder_block_ffn_norm: str = "rms",
-        decoder_cross_attn_kv_norm: str = "rms",
-        decoder_output_norm: str = "rms",
-        decoder_use_rope_self_attn: bool = False,
-        decoder_use_rope_cross_attn: bool = False,
-
-        decoder_block_norm_position: str = "pre",
 
         use_checkpointing: bool = False,
 
@@ -181,19 +181,8 @@ class FlashANSRModel(nn.Module):
 
         encoder_error_bars: bool = False,
         trained_with_missing_values: bool = False,
-
-        decoder_data_mode: str = "cross_attention",
-        decoder_data_norm: str = "rms",
     ) -> None:
         super().__init__()
-
-        # How the data reaches the expression tokens (see decoders/transformer.py): the v25
-        # cross-attention decoder, or the v26 prefix decoder that carries the encoder memory in
-        # its own sequence, bidirectional over the data block, no cross-attention. The default
-        # keeps every existing checkpoint loading unchanged.
-        if decoder_data_mode not in ("cross_attention", "prefix"):
-            raise ValueError(f"decoder_data_mode must be 'cross_attention' or 'prefix', got {decoder_data_mode!r}")
-        self.decoder_data_mode = decoder_data_mode
 
         self.simplipy_engine = simplipy_engine
         self.tokenizer = tokenizer
@@ -247,18 +236,7 @@ class FlashANSRModel(nn.Module):
             max_seq_len=decoder_max_seq_len,
             ffn_hidden_dim=decoder_ffn_hidden_dim,
             dropout=decoder_dropout,
-            block_self_attn_norm_type=decoder_block_self_attn_norm,
-            block_cross_attn_norm_type=decoder_block_cross_attn_norm,
-            block_ffn_norm_type=decoder_block_ffn_norm,
-            cross_attn_kv_norm_type=decoder_cross_attn_kv_norm,
-            output_norm_type=decoder_output_norm,
-            use_rope_self_attn=decoder_use_rope_self_attn,
-            use_rope_cross_attn=decoder_use_rope_cross_attn,
-            block_norm_position=decoder_block_norm_position,
             use_checkpointing=use_checkpointing,
-            data_mode=decoder_data_mode,
-            memory_len=encoder_n_seeds,
-            data_norm_type=decoder_data_norm,
         )
 
         # The next-token head: an MLP and the logit projection, with no LayerNorm between them. A norm there
@@ -325,13 +303,10 @@ class FlashANSRModel(nn.Module):
         """Whether the static-shape decode path (`_sample_top_kp_static`) is faithful for THIS model.
 
         Returns ``(ok, reason)``; ``reason`` names the first failing precondition (empty when ok). The
-        static path was VALIDATED (greedy bit-identical + stochastic-logit gate) ONLY for the deployed
-        config: every decoder layer pre-norm, RoPE-self / no-cross-RoPE.
-        The static forward enforces some of these (cross-RoPE raises inside ``forward_static_*``;
-        self-RoPE is applied conditionally on ``use_rope``), but a post-norm or otherwise-untested config
-        could diverge with NO error. So this is a POSITIVE, every-layer capability gate -- only run the path
-        on a config it was validated for -- broader than the inside raises, which remain a hard backstop.
-        Pure attribute reads; the deployed default and the cert harness both gate on this."""
+        static path was VALIDATED (greedy bit-identical + stochastic-logit gate) for the decoder's one
+        form: every layer pre-norm, RoPE on self-attention, none on cross-attention. This is a POSITIVE,
+        every-layer capability gate on that form. Pure attribute reads; the deployed default and the
+        cert harness both gate on this."""
         decoder = getattr(self, 'decoder', None)
         if decoder is None or not getattr(decoder, 'layers', None):
             return False, "no decoder layers"
@@ -341,13 +316,11 @@ class FlashANSRModel(nn.Module):
         except AttributeError:
             return False, "decoder_max_seq_len unavailable"
         for i, layer in enumerate(decoder.layers):
-            if getattr(layer, 'norm_position', 'pre') != 'pre':
-                return False, f"layer {i} is post-norm (static decode assumes pre-norm)"
             sa = getattr(layer, 'self_attention', None)
             ca = getattr(layer, 'cross_attention', None)
             if sa is None:
                 return False, f"layer {i} missing self attention"
-            if ca is None and getattr(layer, 'use_cross_attention', True):
+            if ca is None:
                 return False, f"layer {i} missing cross attention"
             if not getattr(sa, 'use_rope', False):
                 return False, f"layer {i} self-attention has no RoPE (static applies it unconditionally)"
@@ -429,22 +402,16 @@ class FlashANSRModel(nn.Module):
 
         # Validate the required keys up front so a missing/renamed field yields one clear, actionable
         # error instead of an opaque bare KeyError from deep inside the constructor call below. Keys
-        # read via .get(...) with a default (the decoder's *_norm_position and rope-optional
-        # flags, ...) are intentionally NOT required here.
+        # read via .get(...) with a default (outlier_head, encoder_error_bars, ...) are
+        # intentionally NOT required here.
         required_keys: tuple[str, ...] = (
             "simplipy_engine", "tokenizer", "pre_encoder_noise_scale",
             "encoder_max_n_variables", "encoder_dim", "encoder_n_heads", "encoder_n_isab",
             "encoder_n_sab", "encoder_n_inducing_points", "encoder_n_seeds", "encoder_ffn_hidden_dim",
             "encoder_dropout",
             "decoder_input_dim", "decoder_model_dim", "decoder_n_layers", "decoder_n_heads",
-            "decoder_max_seq_len", "decoder_ffn_hidden_dim", "decoder_dropout",
-            "decoder_block_self_attn_norm", "decoder_block_ffn_norm",
-            "decoder_output_norm", "decoder_use_rope_self_attn", "use_checkpointing",
+            "decoder_max_seq_len", "decoder_ffn_hidden_dim", "decoder_dropout", "use_checkpointing",
         )
-        # The cross-attention keys describe sublayers the prefix decoder does not have.
-        data_mode = config_.get("decoder_data_mode", "cross_attention")
-        if data_mode == "cross_attention":
-            required_keys += ("decoder_block_cross_attn_norm", "decoder_cross_attn_kv_norm", "decoder_use_rope_cross_attn")
         # A removed architecture option is refused by name when a config turns it on: building the model without it
         # would silently be a different model. Set to false (as older configs write it), the key is ignored.
         enabled_removed = [key for key in REMOVED_MODEL_KEYS if config_.get(key, False)]
@@ -493,15 +460,6 @@ class FlashANSRModel(nn.Module):
             decoder_max_seq_len=config_["decoder_max_seq_len"],
             decoder_ffn_hidden_dim=config_["decoder_ffn_hidden_dim"],
             decoder_dropout=config_["decoder_dropout"],
-            decoder_block_self_attn_norm=config_["decoder_block_self_attn_norm"],
-            decoder_block_cross_attn_norm=config_.get("decoder_block_cross_attn_norm", "rms"),
-            decoder_block_ffn_norm=config_["decoder_block_ffn_norm"],
-            decoder_cross_attn_kv_norm=config_.get("decoder_cross_attn_kv_norm", "rms"),
-            decoder_output_norm=config_["decoder_output_norm"],
-            decoder_use_rope_self_attn=config_["decoder_use_rope_self_attn"],
-            decoder_use_rope_cross_attn=config_.get("decoder_use_rope_cross_attn", False),
-
-            decoder_block_norm_position=config_.get("decoder_block_norm_position", "pre"),
 
             use_checkpointing=config_["use_checkpointing"],
 
@@ -509,9 +467,6 @@ class FlashANSRModel(nn.Module):
 
             encoder_error_bars=config_.get("encoder_error_bars", False),
             trained_with_missing_values=config_.get("trained_with_missing_values", False),
-
-            decoder_data_mode=data_mode,
-            decoder_data_norm=config_.get("decoder_data_norm", "rms"),
         )
 
     def _logits(self, decoder_output: torch.Tensor) -> torch.Tensor:
@@ -704,9 +659,7 @@ class FlashANSRModel(nn.Module):
         """Static-shape (graph-capturable) single-token decode step. Mirrors ``forward`` (numeric
         embedding routing identical) but the decoder writes K/V into ``static_cache`` at ``position``
         and reads the full buffer under a causal mask, instead of the dynamic cat-grow path. Returns
-        logits only (the cache is mutated in place). Deployed decoder configuration only (see static_kv.py).
-        ``position`` is the token's index; the prefix decoder's cache holds the data prefix in front
-        of the tokens, so the slot written is ``position + decoder.prefix_len``."""
+        logits only (the cache is mutated in place). ``position`` is the token's index (see static_kv.py)."""
         self.memory = memory
         if input_num is not None:
             input_num_pre_encodings = self.pre_encoder_numeric_tokens(input_num)
@@ -722,7 +675,7 @@ class FlashANSRModel(nn.Module):
         else:
             numeric_embeddings = None
 
-        decoder_output = self.decoder.forward_static(input_tokens, self.memory, numeric_embeddings, static_cache, position + self.decoder.prefix_len)
+        decoder_output = self.decoder.forward_static(input_tokens, self.memory, numeric_embeddings, static_cache, position)
         return self._logits(decoder_output)
 
     def complexity_prefix(self, mu: "float | int | None" = None, *,
@@ -1253,7 +1206,7 @@ class FlashANSRModel(nn.Module):
                 # an independent backstop). decoder_max_seq_len + fp32 (4 B): the deployed path is fp32; under
                 # half/autocast this over-projects (safe). The auto cap (0.7 of avail) stays well under this.
                 _chunk0 = min(int(batch_size), int(draws))
-                _per_row = 2 * n_layers * n_heads * head_dim * (self.decoder_max_seq_len + self.decoder.prefix_len) * 4 * _GUARD_OVERHEAD
+                _per_row = 2 * n_layers * n_heads * head_dim * self.decoder_max_seq_len * 4 * _GUARD_OVERHEAD
                 if _chunk0 * _per_row > _VRAM_GUARD_FRACTION * _avail:
                     raise RuntimeError(
                         f"static decode batch={_chunk0} projected {_chunk0 * _per_row / 1024**3:.1f} GB > "
@@ -1299,7 +1252,7 @@ class FlashANSRModel(nn.Module):
                     n_layers=n_layers, batch=bsz, n_heads=n_heads, head_dim=head_dim,
                     # the K/V's own dtype, not the logits': the head runs in fp32 while the
                     # layers write bf16 K/V under autocast, which an fp32 buffer would store at twice the memory
-                    max_len=max_len + self.decoder.prefix_len, device=device, dtype=prefill_cache[0][0][0].dtype)
+                    max_len=max_len, device=device, dtype=prefill_cache[0][0][0].dtype)
                 static_cache.seed_from_dynamic(prefill_cache)
                 del prefill_cache
 

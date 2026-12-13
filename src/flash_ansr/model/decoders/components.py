@@ -6,7 +6,7 @@ from torch import nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from flash_ansr.model.common import FeedForward, get_norm_layer
+from flash_ansr.model.common import FeedForward, RMSNorm
 
 
 class RotaryEmbedding(nn.Module):
@@ -121,11 +121,7 @@ class Attention(nn.Module):
         is_causal: bool = False,
         past_key_value: Tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
-        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """``attn_mask`` (boolean, True = attend, broadcastable to ``(B, H, L, S)``) replaces the
-        ``is_causal`` flag when given: the prefix decoder's data block attends bidirectionally while
-        the expression tokens stay causal, a pattern the flag cannot express."""
         batch_size_q, seq_len_q, _ = query.shape
 
         q = self.w_q(query)
@@ -147,12 +143,8 @@ class Attention(nn.Module):
                 k = torch.cat([past_key_value[0], k], dim=2)
                 v = torch.cat([past_key_value[1], v], dim=2)
         elif past_key_value is not None:
-            # Static KV from cache (cross-attention reuse): skip K/V computation
+            # Static KV from cache (cross-attention reuse, which has no RoPE): skip K/V computation
             k, v = past_key_value
-            if self.use_rope:
-                cos, sin = rope_emb
-                q = (q * cos) + (rotate_half(q) * sin)
-                q = q.type_as(query)
         else:
             raise ValueError("Either key_value or past_key_value must be provided")
 
@@ -181,8 +173,7 @@ class Attention(nn.Module):
             q,
             k,
             v,
-            attn_mask=attn_mask,
-            is_causal=(is_causal and attn_mask is None) if past_key_value is None else False,
+            is_causal=is_causal if past_key_value is None else False,
             dropout_p=self.dropout if self.training else 0.0,
         )
 
@@ -228,8 +219,6 @@ class Attention(nn.Module):
     ) -> torch.Tensor:
         """Cross-attention against the STATIC encoder memory: K/V are computed once and cached in
         ``ca_holder`` (a 1-element list), reused every decode step. Cross-attn uses no RoPE."""
-        if self.use_rope:
-            raise NotImplementedError("static cross-attention with RoPE is not supported (cross-attn is RoPE-free)")
         batch_size_q, seq_len_q, _ = query.shape
         cached = ca_holder[0]
         if cached is None:
@@ -252,7 +241,8 @@ class Attention(nn.Module):
 
 
 class TransformerDecoderBlock(nn.Module):
-    """Transformer decoder block with optional RoPE, checkpointing, and pre/post-norm."""
+    """Pre-norm transformer decoder block: RoPE self-attention, cross-attention to the encoder memory
+    (no RoPE) and a feed-forward network, each behind an RMSNorm, with optional checkpointing."""
 
     def __init__(
         self,
@@ -261,35 +251,17 @@ class TransformerDecoderBlock(nn.Module):
         ffn_hidden_dim: Optional[int] = None,
         dropout: float = 0.0,
         use_checkpointing: bool = False,
-        use_rope_self_attn: bool = False,
-        use_rope_cross_attn: bool = False,
-        self_attn_norm_type: str = "rms",
-        cross_attn_norm_type: str = "rms",
-        ffn_norm_type: str = "rms",
-        norm_position: str = "pre",
-        use_cross_attention: bool = True,
     ):
         super().__init__()
         self.use_checkpointing = use_checkpointing
-        # The prefix decoder (v26) reads the data from its own sequence: no cross-attention
-        # sublayer at all, the block is self-attention + FFN.
-        self.use_cross_attention = bool(use_cross_attention)
 
-        norm_position_l = norm_position.lower()
-        if norm_position_l not in ("pre", "post"):
-            raise ValueError(f"norm_position must be 'pre' or 'post', got {norm_position!r}")
-        self.norm_position = norm_position_l
+        self.self_attn_norm = RMSNorm(dim)
+        self.self_attention = Attention(dim=dim, n_heads=n_heads, dropout=dropout, use_rope=True)
 
-        self.self_attn_norm = get_norm_layer(self_attn_norm_type, dim)
-        self.self_attention = Attention(dim=dim, n_heads=n_heads, dropout=dropout, use_rope=use_rope_self_attn)
+        self.cross_attn_norm = RMSNorm(dim)
+        self.cross_attention = Attention(dim=dim, n_heads=n_heads, dropout=dropout, use_rope=False)
 
-        self.cross_attn_norm: nn.Module | None = None
-        self.cross_attention: Attention | None = None
-        if self.use_cross_attention:
-            self.cross_attn_norm = get_norm_layer(cross_attn_norm_type, dim)
-            self.cross_attention = Attention(dim=dim, n_heads=n_heads, dropout=dropout, use_rope=use_rope_cross_attn)
-
-        self.ffn_norm = get_norm_layer(ffn_norm_type, dim)
+        self.ffn_norm = RMSNorm(dim)
         self.ffn = FeedForward(dim=dim, hidden_dim=ffn_hidden_dim, dropout=dropout)
 
     def _forward(
@@ -299,60 +271,28 @@ class TransformerDecoderBlock(nn.Module):
         rope_emb: Tuple[torch.Tensor, torch.Tensor],
         past_key_value: Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]] | None = None,
         use_cache: bool = False,
-        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]]:
         sa_past = past_key_value[0] if past_key_value is not None else None
         ca_past = past_key_value[1] if past_key_value is not None else None
 
-        if self.norm_position == "pre":
-            normed_x = self.self_attn_norm(x)
-            sa_out = self.self_attention(normed_x, normed_x, rope_emb=rope_emb, is_causal=True, past_key_value=sa_past, use_cache=use_cache, attn_mask=attn_mask)
-            if use_cache:
-                sa_out, sa_cache = sa_out
-            x = x + sa_out
+        normed_x = self.self_attn_norm(x)
+        sa_out = self.self_attention(normed_x, normed_x, rope_emb=rope_emb, is_causal=True, past_key_value=sa_past, use_cache=use_cache)
+        if use_cache:
+            sa_out, sa_cache = sa_out
+        x = x + sa_out
 
-            if self.use_cross_attention:
-                assert self.cross_attention is not None and self.cross_attn_norm is not None
-                # When cross-attention cache is available, pass key_value=None to reuse cached K/V
-                ca_key_value = None if ca_past is not None else encoder_memory
-                ca_out = self.cross_attention(self.cross_attn_norm(x), ca_key_value, rope_emb=rope_emb, past_key_value=ca_past, use_cache=use_cache)
-                if use_cache:
-                    ca_out, ca_cache = ca_out
-                x = x + ca_out
-            elif use_cache:
-                ca_cache = self._empty_cross_cache(x)
+        # When cross-attention cache is available, pass key_value=None to reuse cached K/V
+        ca_key_value = None if ca_past is not None else encoder_memory
+        ca_out = self.cross_attention(self.cross_attn_norm(x), ca_key_value, rope_emb=rope_emb, past_key_value=ca_past, use_cache=use_cache)
+        if use_cache:
+            ca_out, ca_cache = ca_out
+        x = x + ca_out
 
-            x = x + self.ffn(self.ffn_norm(x))
-        else:
-            # Post-norm: x = norm(x + sublayer(x))
-            sa_out = self.self_attention(x, x, rope_emb=rope_emb, is_causal=True, past_key_value=sa_past, use_cache=use_cache, attn_mask=attn_mask)
-            if use_cache:
-                sa_out, sa_cache = sa_out
-            x = self.self_attn_norm(x + sa_out)
-
-            if self.use_cross_attention:
-                assert self.cross_attention is not None and self.cross_attn_norm is not None
-                ca_key_value = None if ca_past is not None else encoder_memory
-                ca_out = self.cross_attention(x, ca_key_value, rope_emb=rope_emb, past_key_value=ca_past, use_cache=use_cache)
-                if use_cache:
-                    ca_out, ca_cache = ca_out
-                x = self.cross_attn_norm(x + ca_out)
-            elif use_cache:
-                ca_cache = self._empty_cross_cache(x)
-
-            x = self.ffn_norm(x + self.ffn(x))
+        x = x + self.ffn(self.ffn_norm(x))
 
         if use_cache:
             return x, (sa_cache, ca_cache)
         return x
-
-    def _empty_cross_cache(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """A zero-length cross-attention K/V pair. A block without cross-attention still returns the
-        per-layer cache in the ``((sa_k, sa_v), (ca_k, ca_v))`` shape every decode loop indexes, so
-        the loops gather, concatenate and seed the static cache without a special case; a
-        zero-length pair costs nothing and is never read."""
-        empty = x.new_zeros(x.shape[0], self.self_attention.n_heads, 0, self.self_attention.head_dim)
-        return empty, empty
 
     def forward(
         self,
@@ -361,7 +301,6 @@ class TransformerDecoderBlock(nn.Module):
         rope_emb: Tuple[torch.Tensor, torch.Tensor],
         past_key_value: Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]] | None = None,
         use_cache: bool = False,
-        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | Tuple[torch.Tensor, Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]]:
         if self.training and self.use_checkpointing:
             cos, sin = rope_emb
@@ -373,11 +312,11 @@ class TransformerDecoderBlock(nn.Module):
                 sin: torch.Tensor,
             ) -> torch.Tensor:
                 # _forward returns a bare Tensor when use_cache is unset (the ckpt path never caches).
-                return cast(torch.Tensor, self._forward(x, encoder_memory, (cos, sin), attn_mask=attn_mask))
+                return cast(torch.Tensor, self._forward(x, encoder_memory, (cos, sin)))
 
             return checkpoint(ckpt_fn, x, encoder_memory, cos, sin, use_reentrant=False)
 
-        return self._forward(x, encoder_memory, rope_emb, past_key_value=past_key_value, use_cache=use_cache, attn_mask=attn_mask)
+        return self._forward(x, encoder_memory, rope_emb, past_key_value=past_key_value, use_cache=use_cache)
 
     def forward_static(
         self,
@@ -389,18 +328,13 @@ class TransformerDecoderBlock(nn.Module):
         position: int,
         attn_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Pre-norm static decode step (pre-norm, RoPE-self only;
-        the caller capability-gates the rest). Mirrors the pre-norm branch of ``_forward`` but with
-        position-indexed in-place KV writes instead of the dynamic cat-grow + active-row gather."""
-        if self.norm_position != "pre":
-            raise NotImplementedError("static decode supports pre-norm only")
+        """Static decode step. Mirrors ``_forward`` but with position-indexed in-place KV writes
+        instead of the dynamic cat-grow + active-row gather."""
         normed_x = self.self_attn_norm(x)
         sa_out = self.self_attention.forward_static_self(normed_x, rope_emb, sa_buf[0], sa_buf[1], position, attn_mask)
         x = x + sa_out
-        if self.use_cross_attention:
-            assert self.cross_attention is not None and self.cross_attn_norm is not None
-            ca_out = self.cross_attention.forward_static_cross(self.cross_attn_norm(x), encoder_memory, ca_holder)
-            x = x + ca_out
+        ca_out = self.cross_attention.forward_static_cross(self.cross_attn_norm(x), encoder_memory, ca_holder)
+        x = x + ca_out
         x = x + self.ffn(self.ffn_norm(x))
         return x
 
