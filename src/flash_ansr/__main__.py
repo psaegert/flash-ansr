@@ -94,7 +94,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                     entity=args.entity,
                     name=args.name,
                     steps=config['steps'],
-                    preprocess=config.get('preprocess', False),
                     device=config['device'],
                     compile_mode=config.get('compile_mode'),
                     checkpoint_interval=args.checkpoint_interval,

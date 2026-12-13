@@ -174,24 +174,6 @@ def test_collate_labels_are_unmasked_shifted_inputs(tokenizer: Tokenizer) -> Non
     assert collated["labels"].tolist() == collated["input_ids"][:, 1:].tolist()
 
 
-def test_dataset_with_preprocessor_prompting_is_guarded(tokenizer: Tokenizer) -> None:
-    """The prompt serializer rebuilds the expression body from the raw skeleton and would
-    silently discard the target serialization: iterate(preprocess=True) must refuse."""
-    from flash_ansr.preprocessing import FlashANSRPreprocessor
-
-    source = _placeholder_source()
-    preprocessor = FlashANSRPreprocessor(
-        simplipy_engine=source.catalog.simplipy_engine,
-        tokenizer=tokenizer,
-        catalog=source.catalog,
-        prompt_config=load_config(get_path("configs", "test", "dataset_train.yaml"))["preprocessor"]["prompt"],
-    )
-    with FlashANSRDataset(source=source, tokenizer=tokenizer, target_dialect="tagged",
-                          preprocessor=preprocessor) as dataset:
-        with pytest.raises(NotImplementedError):
-            next(iter(dataset.iterate(steps=1, batch_size=2, preprocess=True)))
-
-
 # ---------------------------------------------------------------------------
 # Loss mask: CE terms whose TARGET token is <float> are exactly zero
 # ---------------------------------------------------------------------------

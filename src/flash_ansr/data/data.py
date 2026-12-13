@@ -1,10 +1,9 @@
 """The :class:`FlashANSRDataset` training-data wrapper.
 
 Wraps a :class:`symbolic_data.ProblemSource` (backed by a catalog) so that on-the-fly sampled or
-pre-generated symbolic-regression problems can be tokenized, preprocessed and collated into the
+pre-generated symbolic-regression problems can be tokenized and collated into the
 padded tensor batches consumed during training.
 """
-import copy
 import math
 import os
 import time
@@ -38,7 +37,6 @@ from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from symbolic_data import LampleChartonCatalog, ProblemSource
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, is_off, refuse_changed, refuse_removed
-from flash_ansr.preprocessing import FlashANSRPreprocessor
 from flash_ansr.utils.config_io import load_config, save_config
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.metrics import (
@@ -98,6 +96,7 @@ REMOVED_DATASET_KEYS: dict[str, str] = {
     "mask_block": ("the mask modes and the <predict_constants> block were removed: in the one output format every "
                    "free parameter is a <constant>; " + T8_ERA_PIN),
     "noise_block": "the noise block was removed; " + NEVER_RELEASED,
+    "preprocessor": "training-time prompt preprocessing was removed: flash-ansr 0.20.2 already refused it at the first batch. Prompts at inference are unaffected.",
 }
 
 #: Options that have one value now, each with that value: written with it, the key is ignored; any other value is
@@ -146,8 +145,8 @@ def _validate_complexity_spread(raw: Any) -> dict[str, float]:
 class FlashANSRDataset:
     """Dataset wrapper for amortized neural symbolic regression training.
 
-    Manages skeleton sampling, support point generation, optional prompt
-    preprocessing, and collation into model-ready batches. Can also compile
+    Manages skeleton sampling, support point generation and collation into
+    model-ready batches. Can also compile
     streaming output into an on-disk `datasets.Dataset` for deterministic
     iteration.
 
@@ -158,9 +157,6 @@ class FlashANSRDataset:
         + support points) from its underlying generative catalog.
     tokenizer : Tokenizer
         Tokenizer used for expression serialization and padding.
-    preprocessor : FlashANSRPreprocessor, optional
-        Prompt-aware preprocessor; when provided, prompt metadata can be
-        injected during sampling or in worker processes.
 
     Notes
     -----
@@ -175,7 +171,6 @@ class FlashANSRDataset:
         self,
         source: ProblemSource,
         tokenizer: Tokenizer,
-        preprocessor: FlashANSRPreprocessor | None = None,
         unconditional_prob: float = 0.0,
         condition_dropout: float | None = None,
         target_dialect: "str | None" = TARGET_DIALECT_TAGGED,
@@ -193,7 +188,6 @@ class FlashANSRDataset:
             raise TypeError(f"FlashANSRDataset got unexpected keyword arguments {unknown}")
         self.source = source
         self.tokenizer = tokenizer
-        self.preprocessor = preprocessor
         # Fraction of generated examples emitted UNCONDITIONED (no condition) -> first-class optional
         # condition (CFG). 0.0 = every example conditioned (original behavior). Set only on the TRAIN
         # dataset; keep 0.0 on val so validation CE stays a pure conditioned metric.
@@ -317,9 +311,6 @@ class FlashANSRDataset:
             error_bars=self.error_bars,
             missing_values=self.missing_values,
         )
-        self._preprocessor_prompt_config = (
-            copy.deepcopy(preprocessor.prompt_config) if preprocessor is not None else None
-        )
 
     def __del__(self) -> None:  # pragma: no cover - defensive cleanup
         # __init__ validates before it builds the stream, so a rejected config leaves the
@@ -366,7 +357,7 @@ class FlashANSRDataset:
         Returns
         -------
         FlashANSRDataset
-            Dataset wrapper with tokenizer and optional preprocessor wired.
+            Dataset wrapper with its tokenizer wired.
         """
         config_ = load_config(config)
 
@@ -428,20 +419,9 @@ class FlashANSRDataset:
 
         tokenizer = Tokenizer.from_config(config_["tokenizer"])
 
-        preprocessor_cfg = config_.get("preprocessor") if isinstance(config_, dict) else None
-        preprocessor: FlashANSRPreprocessor | None = None
-        if preprocessor_cfg is not None:
-            preprocessor = FlashANSRPreprocessor.from_config(
-                preprocessor_cfg,
-                simplipy_engine=source_obj.catalog.simplipy_engine,
-                tokenizer=tokenizer,
-                catalog=source_obj.catalog,
-            )
-
         return cls(
             source=source_obj,
             tokenizer=tokenizer,
-            preprocessor=preprocessor,
             unconditional_prob=config_.get("unconditional_prob", 0.0),
             # v24 canonical key for the same probability; the constructor rejects a conflict.
             condition_dropout=config_.get("condition_dropout"),
@@ -591,13 +571,6 @@ class FlashANSRDataset:
             )
         )
 
-    @staticmethod
-    def _inject_preprocessed_fields(batch: dict[str, Any], samples: list[dict[str, Any]]) -> None:
-        if not samples:
-            return
-        for key in samples[0].keys():
-            batch[key] = [sample[key] for sample in samples]
-
     def _compute_expression_metrics(self, batch: dict[str, Any], metrics: Sequence[str] | str) -> None:
         expressions = batch.get("expression")
         x_tensors = batch.get("x_tensors")
@@ -682,7 +655,6 @@ class FlashANSRDataset:
         max_n_support: int | None,
         num_workers: int | None,
         tokenizer_oov: Literal["unk", "raise"],
-        worker_preprocess: bool,
         unconditional_prob: float = 0.0,
         seed: int | None = None,
     ) -> None:
@@ -694,8 +666,6 @@ class FlashANSRDataset:
             max_n_support=max_n_support,
             num_workers=num_workers,
             tokenizer_oov=tokenizer_oov,
-            worker_preprocess=worker_preprocess,
-            preprocessor_prompt_config=self._preprocessor_prompt_config,
             unconditional_prob=unconditional_prob,
             seed=seed,
         )
@@ -713,8 +683,6 @@ class FlashANSRDataset:
         max_seq_len: int = 512,
         max_n_support: int | None = None,
         n_per_equation: int = 1,
-        preprocess: bool = False,
-        preprocess_in_worker: bool | None = None,
         include_metrics: Sequence[str] | str | None = None,
         tokenizer_oov: Literal["unk", "raise"] = "raise",
         num_workers: int | None = None,
@@ -744,10 +712,6 @@ class FlashANSRDataset:
             Upper bound for support points; used for padding.
         n_per_equation : int, default 1
             Number of datasets to draw per skeleton before moving on.
-        preprocess : bool, default False
-            Whether to run the preprocessor on generated batches.
-        preprocess_in_worker : bool, optional
-            Force preprocessing inside workers (True), main process (False), or auto-select (None).
         include_metrics : Sequence[str] or str or None, default None
             Metrics to compute for each sampled expression. Supported values: "fisher", "hessian".
         tokenizer_oov : {"unk", "raise"}, default "raise"
@@ -783,36 +747,6 @@ class FlashANSRDataset:
 
         tqdm_kwargs = dict(tqdm_kwargs) if tqdm_kwargs else {}
 
-        if preprocess:
-            # The prompt serializer rebuilds the expression body from the RAW skeleton
-            # (PromptFeatures.expression_tokens), which would silently discard the mixed
-            # constant serialization. Refuse loudly until the prompt path is threaded.
-            raise NotImplementedError(
-                "preprocess=True is not supported yet: prompt serialization would rebuild the "
-                "expression body from the raw skeleton and drop the mixed constant forms."
-            )
-
-        use_worker_preprocess = False
-        if preprocess:
-            if self.preprocessor is None:
-                if preprocess_in_worker:
-                    warnings.warn(
-                        "worker preprocessing requested but no preprocessor configured; falling back to main process.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-            else:
-                if preprocess_in_worker is None:
-                    use_worker_preprocess = True
-                else:
-                    use_worker_preprocess = bool(preprocess_in_worker)
-
-        if self._stream.is_initialized and self._stream.worker_preprocess_enabled != use_worker_preprocess:
-            raise RuntimeError(
-                "Cannot switch worker preprocessing mode while workers are active. "
-                "Call `dataset.shutdown()` before iterating with a new mode."
-            )
-
         if self.data is not None:
             if include_metrics:
                 warnings.warn(
@@ -843,7 +777,6 @@ class FlashANSRDataset:
             max_n_support=max_n_support,
             num_workers=num_workers,
             tokenizer_oov=tokenizer_oov,
-            worker_preprocess=use_worker_preprocess,
             unconditional_prob=effective_unconditional_prob,
             seed=seed,
         )
@@ -917,16 +850,6 @@ class FlashANSRDataset:
                     batch_dict["outlier_mask"] = torch.from_numpy(
                         self._stream.buffers["outlier_mask"][completed_slot_idx]).to(torch.bool)
                 batch_dict.update(metadata_fields)
-
-                preprocessed_batch = metadata_and_constants.get("preprocessed")
-                if preprocess:
-                    if use_worker_preprocess:
-                        if preprocessed_batch is not None:
-                            self._inject_preprocessed_fields(batch_dict, preprocessed_batch)
-                        elif self.preprocessor:
-                            batch_dict = self.preprocessor.format(batch_dict)
-                    elif self.preprocessor:
-                        batch_dict = self.preprocessor.format(batch_dict)
 
                 self._collator.ensure_numeric_channel(batch_dict)
 

@@ -138,6 +138,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   grouping before the role rule and the release that builds it.
 
 ### Removed
+- **Training-time prompt preprocessing.** `preprocess` and `worker_preprocess` in train.yaml, the dataset config's
+  `preprocessor` block and `FlashANSRDataset(preprocessor=...)` are refused by name when on and ignored when written
+  off; the `preprocess` and `preprocess_in_worker` arguments of `Trainer.run`, `Trainer.run_training` and
+  `FlashANSRDataset.iterate` are gone. flash-ansr 0.20.2 already refused `preprocess=True` at the first batch.
+  Prompts at inference (`PromptSerializer`, `FlashANSRPreprocessor.serialize_prompt_prefix`) are unchanged.
 - **`gradient_checkpointing` in train.yaml.** The trainer never read it; gradient checkpointing is the model option
   `use_checkpointing`. Written `false`, as older configs write it, the key is ignored; `true` is refused by name.
 - **The prefix decoder** (`decoder_data_mode: prefix`), which carried the encoder memory in the decoder's own

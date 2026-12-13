@@ -29,7 +29,6 @@ class TestTrain(unittest.TestCase):
             verbose=True,
             steps=steps,
             device=device,
-            preprocess=False,
             checkpoint_interval=None,
             checkpoint_directory=None,
             wandb_mode="disabled",
@@ -111,9 +110,9 @@ def test_gradients_accumulate_across_calls_when_not_stepping() -> None:
     batch = _make_dummy_batch()
 
     with mock.patch('torch.autocast', lambda *args, **kwargs: contextlib.nullcontext()):
-        trainer._train_step(batch=batch, step=0, preprocess=False, do_optimizer_step=False)
+        trainer._train_step(batch=batch, step=0, do_optimizer_step=False)
         after_one = _grads(trainer)
-        trainer._train_step(batch=batch, step=1, preprocess=False, do_optimizer_step=False)
+        trainer._train_step(batch=batch, step=1, do_optimizer_step=False)
         after_two = _grads(trainer)
 
     assert after_one, "no gradients after the first accumulation call"
@@ -129,7 +128,7 @@ def test_no_parameter_update_when_not_stepping() -> None:
     before = [p.detach().clone() for p in trainer.model.parameters()]
 
     with mock.patch('torch.autocast', lambda *args, **kwargs: contextlib.nullcontext()):
-        trainer._train_step(batch=_make_dummy_batch(), step=0, preprocess=False, do_optimizer_step=False)
+        trainer._train_step(batch=_make_dummy_batch(), step=0, do_optimizer_step=False)
 
     for was, now in zip(before, trainer.model.parameters()):
         assert torch.equal(was, now), "parameters moved despite do_optimizer_step=False"
@@ -140,7 +139,7 @@ def test_step_clears_gradients_for_the_next_cycle() -> None:
     trainer = _build_dummy_trainer()
 
     with mock.patch('torch.autocast', lambda *args, **kwargs: contextlib.nullcontext()):
-        trainer._train_step(batch=_make_dummy_batch(), step=0, preprocess=False, do_optimizer_step=True)
+        trainer._train_step(batch=_make_dummy_batch(), step=0, do_optimizer_step=True)
 
     for grad in _grads(trainer):
         assert torch.count_nonzero(grad) == 0, "gradients survived an optimizer step"

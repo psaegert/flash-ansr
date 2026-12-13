@@ -103,6 +103,8 @@ REMOVED_TRAIN_KEYS: dict[str, str] = {
     "legacy_train_settings": "the fresh-run check it overrode was removed: every option it covered has one value; "
                              + PIN_0202,
     "gradient_checkpointing": "the trainer never read it: gradient checkpointing is the model option use_checkpointing.",
+    "preprocess": "training-time prompt preprocessing was removed: flash-ansr 0.20.2 already refused it at the first batch. Prompts at inference are unaffected.",
+    "worker_preprocess": "training-time prompt preprocessing was removed: flash-ansr 0.20.2 already refused it at the first batch. Prompts at inference are unaffected.",
 }
 
 #: Trainer options that have one value: written with it, the key is ignored; any other value is refused by name
@@ -376,11 +378,6 @@ class Trainer:
         self.num_workers = num_workers
         self.validate_num_workers = validate_num_workers
         self.device = torch.device("cpu")  # Updated during ``run``
-        default_worker_preprocess = self.train_dataset.preprocessor is not None
-        if isinstance(self.config, dict) and 'worker_preprocess' in self.config:
-            self.worker_preprocess = bool(self.config.get('worker_preprocess'))
-        else:
-            self.worker_preprocess = default_worker_preprocess
 
         # Metrics and Loss Functions
         self.metrics_ignore_index = int(self.model.tokenizer["<pad>"])
@@ -517,8 +514,6 @@ class Trainer:
         else:
             raise ValueError(f"val_dataset must be a dict or path to a file or directory, not {config_['val_dataset']}")
 
-        config_.setdefault('preprocess', False)
-
         return cls(
             model=model,
             optimizer=optimizer,
@@ -574,7 +569,6 @@ class Trainer:
     def run_training(
             self,
             steps: int,
-            preprocess: bool = False,
             device: str = "cpu",
             compile_mode: str | None = None,
             checkpoint_interval: int | None = None,
@@ -582,7 +576,6 @@ class Trainer:
             validate_interval: int | None = None,
             validate_size: int | None = None,
             validate_batch_size: int = 128,
-            preprocess_in_worker: bool | None = None,
             resume_from: str | None = None,
             resume_step: int | None = None,
             verbose: bool = False) -> FlashANSRModel:
@@ -592,8 +585,6 @@ class Trainer:
         ----------
         steps : int
             Number of optimisation steps to perform.
-        preprocess : bool, default=False
-            Whether to run dataset preprocessing before each batch.
         device : str, default='cpu'
             Target device identifier passed to :func:`torch.device`.
         compile_mode : str or None, optional
@@ -608,11 +599,6 @@ class Trainer:
             Limit the number of validation examples processed.
         validate_batch_size : int, default=128
             Batch size used for validation passes.
-        preprocess_in_worker : bool or None, optional
-            When ``True`` run dataset preprocessing inside producer workers
-            instead of the main process. Defaults to the trainer configuration
-            when ``None`` (which enables worker preprocessing whenever the
-            dataset has a preprocessor).
         resume_from : str or None, optional
             Path to a checkpoint directory from which to resume.
         resume_step : int or None, optional
@@ -626,10 +612,6 @@ class Trainer:
         FlashANSRModel
             The trained model instance.
         """
-
-        worker_preprocess = self.worker_preprocess if preprocess_in_worker is None else bool(preprocess_in_worker)
-        if not preprocess:
-            worker_preprocess = False
 
         try:
             self._setup_training_state(device, verbose=verbose)
@@ -659,18 +641,16 @@ class Trainer:
                     self.train_dataset.iterate(
                         steps=remaining_steps,
                         batch_size=self.batch_size,
-                        preprocess=preprocess,
-                        preprocess_in_worker=worker_preprocess,
                         num_workers=self.num_workers,
                         max_seq_len=self.decoder_max_seq_len)):
                 global_step = step_offset + local_step
-                self._train_step(batch, global_step, preprocess, do_optimizer_step=True)
+                self._train_step(batch, global_step, do_optimizer_step=True)
 
                 pbar.update(1)
 
                 human_step = global_step + 1
                 if validate_interval is not None and ((human_step % validate_interval == 0) or (human_step == steps)):
-                    self._validate_step(human_step, validate_size, validate_batch_size, preprocess, worker_preprocess, verbose)
+                    self._validate_step(human_step, validate_size, validate_batch_size, verbose)
 
                 if checkpoint_interval is not None and checkpoint_directory is not None and (human_step % checkpoint_interval == 0):
                     self._save_checkpoint(human_step, checkpoint_directory)
@@ -696,7 +676,6 @@ class Trainer:
             entity: str,
             name: str,
             steps: int,
-            preprocess: bool = False,
             device: str = "cpu",
             compile_mode: str | None = None,
             checkpoint_interval: int | None = None,
@@ -707,7 +686,6 @@ class Trainer:
             wandb_mode: Literal['online', 'offline', 'disabled'] = 'disabled',
             wandb_watch_log: Literal['gradients', 'parameters', 'all'] | None = None,
             wandb_watch_log_freq: int = 1000,
-            preprocess_in_worker: bool | None = None,
             num_workers: int | None = None,
             validate_num_workers: int | None = None,
             resume_from: str | None = None,
@@ -725,8 +703,6 @@ class Trainer:
             Run name displayed in W&B.
         steps : int
             Number of training iterations to execute.
-        preprocess : bool, default=False
-            Whether to preprocess dataset batches.
         device : str, default='cpu'
             Torch device string (for example ``"cpu"`` or ``"cuda"``).
         compile_mode : str or None, optional
@@ -748,10 +724,6 @@ class Trainer:
             W&B ``watch`` setting controlling what to log.
         wandb_watch_log_freq : int, default=1000
             Frequency (steps) for W&B gradient/parameter logging.
-        preprocess_in_worker : bool or None, optional
-            When ``True`` run preprocessing inside dataset workers. Defaults to
-            the trainer configuration when omitted (which enables worker
-            preprocessing when available).
         num_workers : int or None, optional
             Number of worker processes for data generation.
         validate_num_workers : int or None, optional
@@ -793,7 +765,6 @@ class Trainer:
 
             return self.run_training(
                 steps=steps,
-                preprocess=preprocess,
                 device=device,
                 compile_mode=compile_mode,
                 checkpoint_interval=checkpoint_interval,
@@ -801,7 +772,6 @@ class Trainer:
                 validate_interval=validate_interval,
                 validate_size=validate_size,
                 validate_batch_size=validate_batch_size,
-                preprocess_in_worker=preprocess_in_worker,
                 resume_from=resume_from,
                 resume_step=resume_step,
                 verbose=verbose
@@ -935,7 +905,7 @@ class Trainer:
         weight = valid.to(per_point.dtype)
         return (per_point * weight).sum() / weight.sum().clamp_min(1.0)
 
-    def _train_step(self, batch: dict[str, torch.Tensor], step: int, preprocess: bool, do_optimizer_step: bool = True) -> None:
+    def _train_step(self, batch: dict[str, torch.Tensor], step: int, do_optimizer_step: bool = True) -> None:
         """Perform a single optimisation step with optional gradient accumulation.
 
         Parameters
@@ -944,8 +914,6 @@ class Trainer:
             Batched tensors produced by the training dataset.
         step : int
             Zero-indexed global training step.
-        preprocess : bool
-            Whether to preprocess batch data prior to collation.
         do_optimizer_step : bool, default=True
             When ``False`` skip the optimiser update (useful for gradient
             accumulation across micro-batches).
@@ -1167,7 +1135,7 @@ class Trainer:
         """Worker count for the validation pool: the explicit override, else ``num_workers``."""
         return self.num_workers if self.validate_num_workers is None else self.validate_num_workers
 
-    def _validate_step(self, step: int, size: int | None, batch_size: int, preprocess: bool, worker_preprocess: bool, verbose: bool) -> None:
+    def _validate_step(self, step: int, size: int | None, batch_size: int, verbose: bool) -> None:
         """Evaluate the model on the validation split and log aggregate metrics.
 
         Parameters
@@ -1178,10 +1146,6 @@ class Trainer:
             Optional limit on the number of validation examples.
         batch_size : int
             Number of samples per validation batch.
-        preprocess : bool
-            Whether to preprocess validation batches.
-        worker_preprocess : bool
-            Whether preprocessing should run inside dataset workers.
         verbose : bool
             If ``True`` display a validation progress bar.
         """
@@ -1206,8 +1170,6 @@ class Trainer:
             for batch in self.val_dataset.iterate(
                     size=size,
                     batch_size=batch_size,
-                    preprocess=preprocess,
-                    preprocess_in_worker=worker_preprocess,
                     num_workers=self._effective_validate_num_workers(),
                     max_seq_len=self.decoder_max_seq_len,
                     # Validation runs many times over the same settings; each cold start

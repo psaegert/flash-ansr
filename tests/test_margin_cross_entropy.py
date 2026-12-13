@@ -101,5 +101,5 @@ def test_a_training_step_runs_with_the_margin_form(tmp_path):
     trainer = _trainer(tmp_path, cross_entropy="margin")
     with mock.patch("wandb.init"), mock.patch("wandb.log"):
         trainer.run(project_name="neural-symbolic-regression-test", entity="psaegert", name="pytest-margin-ce",
-                    verbose=False, steps=1, device="cpu", preprocess=False, checkpoint_interval=None,
+                    verbose=False, steps=1, device="cpu", checkpoint_interval=None,
                     checkpoint_directory=None, wandb_mode="disabled")

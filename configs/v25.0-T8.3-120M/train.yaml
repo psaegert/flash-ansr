@@ -90,7 +90,6 @@ validate_num_workers: 6
 val_size: 8_192
 
 compile_mode: 'reduce-overhead'
-preprocess: false
 
 wandb_watch_log: null
 wandb_watch_log_freq: 1000

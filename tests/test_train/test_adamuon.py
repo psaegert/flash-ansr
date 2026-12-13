@@ -353,7 +353,7 @@ class TestTrainerIntegration:
             assert isinstance(trainer.optimizer, AdaMuon)
             assert trainer.z_loss_weight == pytest.approx(1e-4)
             trainer.run(project_name="neural-symbolic-regression-test", entity="psaegert", name="pytest-adamuon",
-                        verbose=False, steps=2, device="cpu", preprocess=False, checkpoint_interval=None,
+                        verbose=False, steps=2, device="cpu", checkpoint_interval=None,
                         checkpoint_directory=None, wandb_mode="disabled", validate_size=4, validate_interval=1)
         keys = {k for entry in logged if isinstance(entry, dict) for k in entry}
         for key in ("train_z_loss", "train_log_z", "train_logit_absmean", "head_row_norm_max"):

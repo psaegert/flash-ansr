@@ -27,7 +27,6 @@ from flash_ansr.data.serialization import (
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils.cpus import available_cores
 from flash_ansr.utils.numeric import NUMERIC_DTYPE_NP
-from flash_ansr.preprocessing import FlashANSRPreprocessor
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, fittable_slots, literal_numerals, mask_literals_positional, numeral_value)
 from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
@@ -75,9 +74,7 @@ class WorkerConfig:
     n_per_equation: int
     batch_size: int
     tokenizer_oov: Literal["unk", "raise"]
-    worker_preprocess: bool
     max_seq_len: int
-    preprocessor_prompt_config: dict[str, Any] | None
     unconditional_prob: float = 0.0
     complexity_block: dict[str, Any] | None = None
     units_block: dict[str, Any] | None = None
@@ -131,7 +128,6 @@ class SharedMemoryWorkerPool:
         self._workers: list[BaseProcess] = []
         self._num_workers = 0
         self.pool_size = 0
-        self.worker_preprocess_enabled = False
         self._is_initialized = False
         self._init_signature: dict[str, Any] | None = None
 
@@ -149,8 +145,6 @@ class SharedMemoryWorkerPool:
         max_n_support: int | None = None,
         num_workers: int | None = None,
         tokenizer_oov: Literal["unk", "raise"] = "raise",
-        worker_preprocess: bool = False,
-        preprocessor_prompt_config: dict[str, Any] | None = None,
         unconditional_prob: float = 0.0,
         seed: int | None = None,
     ) -> None:
@@ -165,7 +159,6 @@ class SharedMemoryWorkerPool:
             "max_n_support": max_n_support,
             "num_workers": num_workers,
             "tokenizer_oov": tokenizer_oov,
-            "worker_preprocess": worker_preprocess,
             "unconditional_prob": unconditional_prob,
             "seed": seed,
         }
@@ -179,7 +172,6 @@ class SharedMemoryWorkerPool:
             return
         self._init_signature = signature
 
-        self.worker_preprocess_enabled = worker_preprocess
         self._num_workers = available_cores() if num_workers is None else num_workers
         self.pool_size = self._num_workers * prefetch_factor
 
@@ -255,9 +247,7 @@ class SharedMemoryWorkerPool:
             n_per_equation=n_per_equation,
             batch_size=batch_size,
             tokenizer_oov=tokenizer_oov,
-            worker_preprocess=worker_preprocess,
             max_seq_len=max_seq_len,
-            preprocessor_prompt_config=preprocessor_prompt_config,
             unconditional_prob=unconditional_prob,
             complexity_block=self.complexity_block,
             units_block=self.units_block,
@@ -313,7 +303,6 @@ class SharedMemoryWorkerPool:
             self._workers.clear()
             self._num_workers = 0
             self.pool_size = 0
-            self.worker_preprocess_enabled = False
 
     def acquire_slot(self) -> int:
         """Reserve a buffer slot for a forthcoming job."""
@@ -375,13 +364,11 @@ def _producer_worker(
     tokenizer = worker_config.tokenizer
     batch_size = worker_config.batch_size
     tokenizer_oov = worker_config.tokenizer_oov
-    worker_preprocess = worker_config.worker_preprocess
     max_seq_len = worker_config.max_seq_len
-    prompt_config = worker_config.preprocessor_prompt_config
     unconditional_prob = worker_config.unconditional_prob
 
     # Each worker builds its own ProblemSource (and thus its own catalog/engine) from the picklable
-    # config, driven by this worker's rng. `catalog` is reused for the preprocessor + variables.
+    # config, driven by this worker's rng. `catalog` is reused for the engine and the variables.
     source = ProblemSource(worker_config.source_config, rng=worker_rng)
     catalog = source.catalog
     # The worker's own catalog gets the same holdout-family check as the parent's (FlashANSRDataset.from_config).
@@ -441,15 +428,6 @@ def _producer_worker(
             RuntimeWarning,
             stacklevel=2,
         )
-    preprocessor: FlashANSRPreprocessor | None = None
-    if worker_preprocess and prompt_config is not None:
-        preprocessor = FlashANSRPreprocessor(
-            simplipy_engine=simplipy_engine,
-            tokenizer=tokenizer,
-            catalog=catalog,
-            prompt_config=prompt_config,
-            rng=worker_rng,
-        )
 
     shms = {name: shared_memory.SharedMemory(name=cfg["name"]) for name, cfg in shm_configs.items()}
     pools = {name: np.ndarray(cfg["shape"], dtype=cfg["dtype"], buffer=shms[name].buf) for name, cfg in shm_configs.items()}
@@ -485,7 +463,6 @@ def _producer_worker(
 
             constants_batch = []
             metadata_batch = []
-            preprocessed_batch: list[dict[str, Any]] | None = [] if preprocessor is not None else None
             n_dropped_nonfinite = 0
             n_numerals_out_of_set = 0
             n_skipped_task_blocks = 0
@@ -849,19 +826,11 @@ def _producer_worker(
 
                 constants_batch.append(literals)
                 metadata_batch.append(metadata)
-                if preprocessed_batch is not None and preprocessor is not None:
-                    instance = {
-                        "input_ids": list(input_ids),
-                        "skeletons": list(metadata.get("skeleton", [])),
-                    }
-                    preprocessed_batch.append(preprocessor._format_single(instance))
 
                 i += 1
             payload: dict[str, Any] = {"metadata": metadata_batch, "constants": constants_batch}
             if task_blocks_on:
                 payload["n_skipped_task_blocks"] = n_skipped_task_blocks
-            if preprocessed_batch is not None:
-                payload["preprocessed"] = preprocessed_batch
             if units_cfg is not None:
                 for status, count in units_counts.items():
                     payload[f"n_units_{status}"] = count

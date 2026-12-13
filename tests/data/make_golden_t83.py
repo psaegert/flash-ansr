@@ -296,7 +296,7 @@ def train_record(config_dir: str, batch: dict[str, Any]) -> dict[str, Any]:
         before = {name: parameter.detach().clone() for name, parameter in trainer.model.named_parameters()}
         rows = {key: value[:TRAIN_BATCH] for key, value in batch.items()}
         torch.manual_seed(0)
-        trainer._train_step(rows, 0, preprocess=False)
+        trainer._train_step(rows, 0)
         delta = {}
         for name, parameter in trainer.model.named_parameters():
             change = (parameter.detach() - before[name]).to(torch.float64)

@@ -90,6 +90,8 @@ class TestDatasetOptions:
                         "p_predict_constants_flagged": 0.5, "p_predict_constants_partial": 0.9},
          "mask modes and the <predict_constants> block.*" + PIN),
         ("noise_block", {"p_present": 0.1, "p_hypothesize": 0.25}, "noise block was removed; no released model"),
+        ("preprocessor", {"prompt": {"prompt_feature": {"prompt_probability": 1.0}}},
+         "training-time prompt preprocessing was removed: flash-ansr 0.20.2 already refused it"),
     ])
     def test_a_removed_block_is_refused(self, t83_tokenizer: Tokenizer, key: str, value: dict, removed: str) -> None:
         with pytest.raises(ValueError, match=f"FlashANSRDataset sets {key}=.*{removed}"):
@@ -99,7 +101,7 @@ class TestDatasetOptions:
         with pytest.raises(ValueError, match=f"dataset config sets {key}=.*{removed}"):
             FlashANSRDataset.from_config({"source": {}, "tokenizer": {}, key: value})
 
-    @pytest.mark.parametrize("key", ["predict_y_block", "residual_block", "mask_block", "noise_block"])
+    @pytest.mark.parametrize("key", ["predict_y_block", "residual_block", "mask_block", "noise_block", "preprocessor"])
     def test_a_removed_block_written_off_is_ignored(self, t83_tokenizer: Tokenizer, key: str) -> None:
         with FlashANSRDataset(source=_source(), tokenizer=t83_tokenizer, target_dialect="tagged",
                               **{key: None}):
