@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     false -> true, `decoder_use_rope_self_attn` false -> true, the optimizer block's `input_projections`
     `adamw` -> `adamuon`, and `cross_entropy` `softmax` -> `margin`. Every T8.3 config already wrote these values, so the T8.3 models and golden fixtures are
     unchanged.
+- **The validation losses are means over the validation set's supervised tokens.** `val_ce_loss`, `val_z_loss`
+  and `val_loss` averaged the per-batch means, each weighted by its batch's padded length, so they moved with the
+  batch size and the padding. Each is now a sum over every supervised token of the validation set divided by the
+  number of those tokens, and `val_ce_loss` is computed with `margin_cross_entropy`, the training loss's form (the
+  same value as the fused log-softmax up to rounding). A validation curve logged by an earlier version uses the old
+  definition: a comparison against one must recompute it or say so.
 - **A self-attention block (SAB) builds no key/value norm.** Its fused `w_qkv` reads only the query stream, so its
   `norm_kv` was computed each forward and discarded, and it never received a gradient. ISAB and PMA keep theirs, since
   their cross-attention reads the key/value stream. Outputs are unchanged (the T8.3 golden fixtures hold bit for bit).

@@ -256,9 +256,13 @@ def _z_loss(flat_logits: torch.Tensor, valid_labels: torch.Tensor) -> torch.Tens
     the restoring force on exactly that direction. Computed in fp32: bf16 logsumexp is the
     wrong tool at the offsets this loss exists to shrink.
     """
+    return _z_loss_sum(flat_logits, valid_labels) / valid_labels.to(torch.float32).sum().clamp_min(1.0)
+
+
+def _z_loss_sum(flat_logits: torch.Tensor, valid_labels: torch.Tensor) -> torch.Tensor:
+    """Sum of the squared log-partitions over the supervised positions, in fp32 (see ``_z_loss``)."""
     log_z = torch.logsumexp(flat_logits.float(), dim=-1)
-    valid = valid_labels.to(log_z.dtype)
-    return (log_z * log_z * valid).sum() / valid.sum().clamp_min(1.0)
+    return (log_z * log_z * valid_labels.to(log_z.dtype)).sum()
 
 
 def margin_cross_entropy(flat_logits: torch.Tensor, flat_labels: torch.Tensor, ignore_index: int) -> torch.Tensor:
@@ -381,7 +385,6 @@ class Trainer:
 
         # Metrics and Loss Functions
         self.metrics_ignore_index = int(self.model.tokenizer["<pad>"])
-        self.cross_entropy_loss = nn.CrossEntropyLoss(ignore_index=self.metrics_ignore_index)
         # Only wandb.watch(log='gradients'|'all') needs every parameter in the graph; the zero-loss
         # that guarantees it costs one reduction per parameter per step, so it is opt-in (see run()).
         self._touch_all_parameters = False
@@ -1151,9 +1154,12 @@ class Trainer:
         """
         self.model.eval()
 
-        val_ce_loss = 0.0
-        total_items = 0
-        val_z_loss = 0.0
+        # val_ce_loss and val_z_loss are means over every supervised token of the validation set: sums over the
+        # set divided by its token count, so neither the batch size nor the padding moves them. On the device
+        # until the one read-back below.
+        val_ce_sum = torch.zeros((), device=self.device, dtype=torch.float64)
+        val_z_sum = torch.zeros((), device=self.device, dtype=torch.float64)
+        val_tokens = torch.zeros((), device=self.device, dtype=torch.float64)
         val_logit_scale_sums: list[float] = [0.0, 0.0, 0.0]
         val_outlier_scores: list[torch.Tensor] = []
         val_outlier_labels: list[torch.Tensor] = []
@@ -1188,16 +1194,11 @@ class Trainer:
                     flat_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
                     flat_labels = batch['labels'].reshape(-1)
                     valid_labels = torch.ne(flat_labels, self.metrics_ignore_index)
-                    if not valid_labels.any():
-                        ce_loss = torch.zeros((), device=self.device, dtype=logits.dtype)
-                    else:
-                        ce_loss = self.cross_entropy_loss(flat_logits, flat_labels)
-
-                    # Accumulate metrics for each batch
-                    val_ce_loss += ce_loss.item() * flat_labels.shape[0]
-                    total_items += flat_labels.shape[0]
-                    if self.z_loss_weight > 0.0 and valid_labels.any():
-                        val_z_loss += _z_loss(flat_logits, valid_labels).item() * flat_labels.shape[0]
+                    # The training loss's form, margin_cross_entropy (its value; no gradient is taken here).
+                    val_ce_sum += margin_cross_entropy(flat_logits, flat_labels, self.metrics_ignore_index).sum().double()
+                    val_tokens += valid_labels.sum().double()
+                    if self.z_loss_weight > 0.0:
+                        val_z_sum += _z_loss_sum(flat_logits, valid_labels).double()
                     log_z_sum, absmean_sum, n_positions = _logit_scale(flat_logits, valid_labels)
                     val_logit_scale_sums[0] += log_z_sum
                     val_logit_scale_sums[1] += absmean_sum
@@ -1230,8 +1231,8 @@ class Trainer:
         val_task_ce_sums = {name: [float(c_sum), int(count)] for name, (c_sum, count) in val_task_ce_sums.items() if int(count) > 0}
         val_split_ce_sums = {name: [float(c_sum), int(count)] for name, (c_sum, count) in val_split_ce_sums.items() if int(count) > 0}
 
-        # Calculate average metrics
-        avg_val_ce_loss = val_ce_loss / total_items if total_items > 0 else 0.0
+        n_tokens = float(val_tokens)
+        avg_val_ce_loss = float(val_ce_sum) / n_tokens if n_tokens > 0 else 0.0
 
         outlier_metrics: dict[str, float] | None = None
         if val_task_ce_sums:
@@ -1256,7 +1257,7 @@ class Trainer:
             val_composite = avg_val_ce_loss + self.outlier_loss_weight * outlier_metrics["val_outlier_loss"]
         outlier_metrics = dict(outlier_metrics or {})
         if self.z_loss_weight > 0.0:
-            avg_val_z_loss = val_z_loss / total_items if total_items > 0 else 0.0
+            avg_val_z_loss = float(val_z_sum) / n_tokens if n_tokens > 0 else 0.0
             outlier_metrics["val_z_loss"] = avg_val_z_loss
             val_composite = val_composite + self.z_loss_weight * avg_val_z_loss
         if val_logit_scale_sums[2] > 0:

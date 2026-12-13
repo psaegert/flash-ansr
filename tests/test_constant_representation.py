@@ -239,7 +239,6 @@ def test_float_target_loss_is_exactly_zero(tokenizer: Tokenizer) -> None:
     trainer.model = model
     trainer.device = torch.device("cpu")
     trainer.metrics_ignore_index = pad_id
-    trainer.cross_entropy_loss = torch.nn.CrossEntropyLoss(ignore_index=pad_id)
 
     formatter = BatchFormatter(tokenizer=tokenizer)
     batch = formatter.collate(_float_mask_batch(tokenizer), device="cpu")
@@ -260,7 +259,7 @@ def test_float_target_loss_is_exactly_zero(tokenizer: Tokenizer) -> None:
         _pipeline_masks(trainer, work)
         flat_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
         flat_labels = work["labels"].reshape(-1)
-        total = trainer.cross_entropy_loss(flat_logits, flat_labels)
+        total = torch.nn.functional.cross_entropy(flat_logits, flat_labels, ignore_index=pad_id)
         per_position = torch.nn.functional.cross_entropy(
             flat_logits, flat_labels, ignore_index=pad_id, reduction="none"
         ).reshape(labels.shape)

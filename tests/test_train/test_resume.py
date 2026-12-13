@@ -37,7 +37,6 @@ def _build_resume_trainer(with_scheduler: bool = True, scaler_enabled: bool = Tr
     trainer.config = {}
     trainer.device = torch.device("cpu")
     trainer.metrics_ignore_index = -100
-    trainer.cross_entropy_loss = torch.nn.CrossEntropyLoss(ignore_index=-100)
     trainer.total_pflops = 0.0
     trainer.encoder_parameters = 1
     trainer.decoder_parameters = 1
