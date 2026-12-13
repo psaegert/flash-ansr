@@ -88,6 +88,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`flash_ansr.data.serialization.tagged_target_tokens`). The explicit dialect still requires every engine operator.
 
 ### Added
+- **Data-parallel training on the GPUs of one node.** `torchrun --standalone --nproc_per_node=N -m flash_ansr train`
+  runs one process per GPU (`NPROC_PER_NODE=N scripts/train.sh` does the same). `batch_size` is the global batch:
+  each rank draws its share from its own stream. Every loss is normalized by its count over all ranks, so N ranks
+  take the single-process step up to the order of summation, and AdaMuon splits each shape's Newton-Schulz stack
+  over the ranks. Each rank draws its own dropout masks and pre-encoder noise, and its stream workers draw from
+  fresh OS entropy, as in one process. Rank 0 logs and writes checkpoints in the single-process format, which resume at any number of
+  ranks with the same global batch (bit for bit at the same number; a resumed run draws new streams); validation
+  is split over the ranks. A data-parallel run refuses gradient accumulation, a global batch that does not split
+  evenly, pre-compiled datasets and finite catalogs. A run that `torchrun` did not
+  start is unchanged. See "Several GPUs on one node" in `docs/training.md`.
+- **Checkpoints record the global batch** (`global_batch` in `training_state.pt`), and a resume at another
+  `batch_size` is refused. A checkpoint written before has no record and resumes as before.
+- **`FlashANSRDataset.last_batch_worker`** names the stream worker that filled the batch `iterate` yielded last
+  (diagnostics); each worker reports its index with the batches it fills.
 - **`FlashANSRDataset.iterate(seed=...)` makes the stream reproducible.** Worker `i` draws from the generator seeded
   `(seed, i)`, so the same settings and worker count write the same instances. With one worker the batch order is
   reproducible too; with several, the order still depends on timing. `None` (the default) draws fresh entropy, as before.

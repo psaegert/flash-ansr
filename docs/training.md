@@ -178,6 +178,43 @@ long before it costs loss.
 - The trainer infers the global step from `training_state.pt` or the folder name (`checkpoint_<step>`). If you renamed the folder or the metadata is missing, supply `--resume-step <step>` to realign the optimizer and LR schedule.
 - The run keeps training until the target `steps` from the config are reached, so keep that value consistent when resuming.
 
+### Several GPUs on one node
+`flash_ansr train` runs data-parallel when `torchrun` starts it, one process per GPU (NCCL; gloo on the CPU):
+```bash
+torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
+-c "./configs/my_model/train.yaml" \
+-o "./models/ansr-models/my_model" \
+-v \
+-ci 250000 \
+-vi 10000
+```
+`NPROC_PER_NODE=4 ./scripts/train.sh <config>` does the same.
+
+- `batch_size` stays the global batch. Each of the N ranks draws `batch_size / N` examples per step from its own data
+  stream; `-w/--num_workers` is the worker count of each rank's stream. No stream is seeded: every worker is its own
+  process and draws every problem from a generator it creates from fresh OS entropy, so the workers of a rank, and the
+  ranks, draw independent problems.
+- Every rank holds the whole model and optimizer state. DistributedDataParallel averages the gradients (in fp32), and
+  each loss is normalized by its count over all ranks (supervised tokens; valid points for the outlier loss), so N
+  ranks take the step one process takes at the whole batch, up to the order of summation. AdaMuon splits each
+  shape's Newton-Schulz stack over the ranks and gathers the results.
+- Rank r re-seeds torch with its initial seed + r once DDP has broadcast the weights, so each rank draws its own
+  dropout masks and pre-encoder noise.
+- The logged values describe the global batch. Rank 0 logs to W&B, prints and writes the checkpoints, which have the
+  single-process format: a checkpoint resumes at any number of ranks with the same `batch_size`, and a resume at
+  another global batch is refused (`training_state.pt` records it). A checkpoint holds no stream state, so a resumed
+  run draws new streams, as a single-process resume does.
+- At its own world size a checkpoint resumes bit for bit. At another, the run continues from the same state, and each
+  step then sums in the new world size's order. Under AdaMuon that can part the trajectories at the scale of the
+  learning rate: it orthogonalizes sign(momentum), and an entry at rounding level can change sign.
+- Validation splits `val_size` evenly over the ranks: each rank draws its share from its own stream, and the ranks
+  add their sums and counts.
+- Refused by name: a `batch_size` that does not split evenly over the ranks, `gradient_accumulation_steps` other than
+  1, a pre-compiled dataset, which would give every rank the same batches, and a finite catalog (a frozen or
+  declarative set), which every stream worker enumerates from its first entry.
+- With `compile_mode`, the wrapped training forward is compiled. CUDA graphs (`reduce-overhead`) and DDP's gradient
+  communication can conflict; if they do, use `max-autotune-no-cudagraphs`.
+
 ## Data loader/runtime tips
 - `FlashANSRDataset` wraps a `ProblemSource` and uses multiprocessing; call `dataset.shutdown()` if you exit to minimize chances of hanging processes.
 - Training uses [automatic mixed precision (AMP)](https://docs.pytorch.org/docs/stable/amp.html) and [torch.compile](https://huggingface.co/docs/transformers/en/perf_torch_compile)
