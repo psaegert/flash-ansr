@@ -4,6 +4,7 @@ Wraps a :class:`symbolic_data.ProblemSource` (backed by a catalog) so that on-th
 pre-generated symbolic-regression problems can be tokenized and collated into the
 padded tensor batches consumed during training.
 """
+import collections
 import math
 import os
 import time
@@ -30,6 +31,7 @@ from flash_ansr.data.serialization import (
 from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
+from flash_ansr.data.fixed_set import FIXED_SET_META_KEY, FixedSet
 from flash_ansr.data.missing_values import MISSING_COUNTER_KEYS, validate_missing_values
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils import numerals
@@ -38,6 +40,7 @@ from symbolic_data import LampleChartonCatalog, ProblemSource
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, is_off, refuse_changed, refuse_removed
 from flash_ansr.utils.config_io import load_config, save_config
+from flash_ansr.utils.cpus import available_cores
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.metrics import (
     build_expression_callable,
@@ -179,6 +182,7 @@ class FlashANSRDataset:
         distractor_block: "dict[str, Any] | None" = None,
         error_bars: bool = False,
         missing_values: "dict[str, Any] | None" = None,
+        fixed_set: FixedSet | None = None,
         **removed: Any,
     ) -> None:
         refuse_removed(removed, REMOVED_DATASET_KEYS, where="FlashANSRDataset")
@@ -188,6 +192,9 @@ class FlashANSRDataset:
             raise TypeError(f"FlashANSRDataset got unexpected keyword arguments {unknown}")
         self.source = source
         self.tokenizer = tokenizer
+        #: A fixed set (flash_ansr.data.fixed_set) this dataset serves instead of drawing from ``source``; ``source``
+        #: still supplies the catalog's engine, variables and support bound.
+        self.fixed_set = fixed_set
         # Fraction of generated examples emitted UNCONDITIONED (no condition) -> first-class optional
         # condition (CFG). 0.0 = every example conditioned (original behavior). Set only on the TRAIN
         # dataset; keep 0.0 on val so validation CE stays a pure conditioned metric.
@@ -421,6 +428,18 @@ class FlashANSRDataset:
 
         tokenizer = Tokenizer.from_config(config_["tokenizer"])
 
+        # A fixed set: the file (relative to the config) and its sha256, checked against the file and against the
+        # recipe the file was built from (flash_ansr.data.fixed_set).
+        fixed_set = None
+        if FIXED_SET_META_KEY in config_:
+            block = config_[FIXED_SET_META_KEY]
+            if not isinstance(block, dict) or set(block) != {"path", "sha256"}:
+                raise ValueError(f"{FIXED_SET_META_KEY} takes exactly the keys 'path' and 'sha256', got {block!r}")
+            path = substitute_root_path(str(block["path"]))
+            if isinstance(config, str) and not os.path.isabs(path):
+                path = os.path.join(os.path.dirname(substitute_root_path(config)), path)
+            fixed_set = FixedSet.open(os.path.normpath(path), str(block["sha256"]), config_)
+
         return cls(
             source=source_obj,
             tokenizer=tokenizer,
@@ -433,6 +452,7 @@ class FlashANSRDataset:
             distractor_block=config_.get("distractor_block"),
             error_bars=bool(config_.get("error_bars", False)),
             missing_values=config_.get("missing_values"),
+            fixed_set=fixed_set,
         )
 
     def save(
@@ -659,6 +679,7 @@ class FlashANSRDataset:
         tokenizer_oov: Literal["unk", "raise"],
         unconditional_prob: float = 0.0,
         seed: int | None = None,
+        fixed_shares: "list[Any] | None" = None,
     ) -> None:
         self._stream.initialize(
             prefetch_factor=prefetch_factor,
@@ -670,6 +691,7 @@ class FlashANSRDataset:
             tokenizer_oov=tokenizer_oov,
             unconditional_prob=unconditional_prob,
             seed=seed,
+            fixed_shares=fixed_shares,
         )
 
     def shutdown(self) -> None:
@@ -695,8 +717,9 @@ class FlashANSRDataset:
         tqdm_kwargs: dict[str, Any] | None = None,
         verbose: bool = False,
         seed: int | None = None,
+        shard: tuple[int, int] = (0, 1),
     ) -> Generator[dict[str, Any], None, None]:
-        """Stream batches of synthetic data.
+        """Stream batches of synthetic data, or serve one pass of a fixed set.
 
         Parameters
         ----------
@@ -738,6 +761,12 @@ class FlashANSRDataset:
             entropy. With more than one worker the ORDER of the batches still depends on timing; one worker gives
             a reproducible stream. Training runs do not seed their stream, and no training config sets this:
             every run draws fresh entropy.
+        shard : (int, int), default (0, 1)
+            A fixed set only: ``(rank, world_size)`` of a data-parallel run. Rank ``rank`` serves its workers' shares
+            of the file (flash_ansr.data.fixed_set), so the ranks together serve every entry once.
+
+        A fixed set yields exactly one pass: ``size`` is ``None`` or the file's size, ``steps`` is ``None``, and each
+        batch carries ``index``, the file indices of its rows. The last batch of a worker's share can be short.
 
         Yields
         ------
@@ -763,6 +792,20 @@ class FlashANSRDataset:
             yield from tqdm(self.data, **precompiled_kwargs)
             return
 
+        if self.fixed_set is not None:
+            yield from self._iterate_fixed(
+                size=size, steps=steps, batch_size=batch_size, max_seq_len=max_seq_len, max_n_support=max_n_support,
+                n_per_equation=n_per_equation, include_metrics=include_metrics, tokenizer_oov=tokenizer_oov,
+                num_workers=num_workers, prefetch_factor=prefetch_factor, persistent=persistent,
+                unconditional_prob=unconditional_prob, keep_alive=keep_alive, tqdm_kwargs=tqdm_kwargs,
+                verbose=verbose, seed=seed, shard=shard)
+            return
+        if getattr(self.source, "mode", "generate") != "generate":
+            # Every stream worker would enumerate a finite catalog from its first entry, so a pool of several
+            # workers repeats entries, and one worker fails when the catalog runs out.
+            raise ValueError(
+                "this dataset reads a finite catalog, which streams only as a fixed set: build the file with "
+                "scripts/build_val_file.py and serve it with a `fixed_set: {path, sha256}` block")
         if steps is None and size is None:
             raise ValueError("Either size or steps must be specified.")
 
@@ -812,68 +855,8 @@ class FlashANSRDataset:
                         f"A data worker failed: {metadata_and_constants['worker_error']}\n"
                         f"{metadata_and_constants.get('worker_traceback', '')}")
 
-                metadata_batch = metadata_and_constants["metadata"]
-                self.last_batch_worker = metadata_and_constants.get("worker")
-                metadata_fields: dict[str, list[Any]] = {}
-                if metadata_batch:
-                    for key in metadata_batch[0]:
-                        metadata_fields[key] = [entry[key] for entry in metadata_batch]
-
-                # Worker health counters ("counted, never silent" -- audit 2026-08-24:
-                # they were shipped in the payload and read by nobody). Monotone sums
-                # over the run, logged by the trainer.
-                for counter_key in ("n_skipped_task_blocks",
-                                    "n_dropped_nonfinite", "n_numerals_out_of_set",
-                                    *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
-                                    *MISSING_COUNTER_KEYS):
-                    value = metadata_and_constants.get(counter_key)
-                    if value is not None:
-                        self.stream_counters[counter_key] = (
-                            self.stream_counters.get(counter_key, 0) + int(value))
-                # Skipped placeholders, every key in every batch (streaming.placeholder_counter_keys).
-                for counter_key, value in metadata_and_constants.get("placeholder_counts", {}).items():
-                    self.stream_counters[counter_key] = self.stream_counters.get(counter_key, 0) + int(value)
-
-                batch_dict = {
-                    "x_tensors": torch.from_numpy(self._stream.buffers["x_tensors"][completed_slot_idx]),
-                    "y_tensors": torch.from_numpy(self._stream.buffers["y_tensors"][completed_slot_idx]),
-                    "data_attn_mask": torch.from_numpy(self._stream.buffers["data_attn_mask"][completed_slot_idx]).to(torch.bool),
-                    "input_ids": torch.from_numpy(self._stream.buffers["input_ids"][completed_slot_idx]),
-                    "constants": [
-                        torch.from_numpy(c)
-                        for c in metadata_and_constants["constants"]
-                    ],
-                }
-                # clone(), NOT .to() or a bare view: the pool recycles the ring slot on refill, and dereferencing a
-                # view after the next batch is a hard SIGSEGV, not an exception. Anything that outlives its batch
-                # must COPY (outlier_mask's bool cast copies).
-                if self._stream.error_bars:
-                    batch_dict["err_tensors"] = torch.from_numpy(
-                        self._stream.buffers["err_tensors"][completed_slot_idx]).clone()
-                # T0 contract (key present <=> feature on): the contamination labels are
-                # emitted only when the source runs a noise mixture.
-                if getattr(self._stream.source, "noise_spec", None) is not None:
-                    batch_dict["outlier_mask"] = torch.from_numpy(
-                        self._stream.buffers["outlier_mask"][completed_slot_idx]).to(torch.bool)
-                batch_dict.update(metadata_fields)
-
-                self._collator.ensure_numeric_channel(batch_dict)
-
-                if include_metrics:
-                    self._compute_expression_metrics(batch_dict, include_metrics)
-
-                if persistent:
-                    cloned_batch: dict[str, Any] = {}
-                    for key, value in batch_dict.items():
-                        if isinstance(value, torch.Tensor):
-                            cloned_batch[key] = value.clone()
-                        elif key == "constants" and isinstance(value, list):
-                            cloned_batch[key] = [tensor.clone() for tensor in value]
-                        elif key == "constants":
-                            cloned_batch[key] = value
-                        else:
-                            cloned_batch[key] = value
-                    batch_dict = cloned_batch
+                batch_dict = self._assemble_batch(completed_slot_idx, metadata_and_constants, include_metrics,
+                                                  persistent)
 
                 yield batch_dict
 
@@ -891,6 +874,141 @@ class FlashANSRDataset:
             # abandoned generator leaves jobs in flight, so that case still shuts down.
             if not (keep_alive and drained):
                 self.shutdown()
+
+    def _iterate_fixed(self, *, size: int | None, steps: int | None, batch_size: int, max_seq_len: int,
+                       max_n_support: int | None, n_per_equation: int, include_metrics: "Sequence[str] | str | None",
+                       tokenizer_oov: Literal["unk", "raise"], num_workers: int | None, prefetch_factor: int,
+                       persistent: bool, unconditional_prob: float | None, keep_alive: bool,
+                       tqdm_kwargs: dict[str, Any], verbose: bool, seed: int | None,
+                       shard: tuple[int, int]) -> Generator[dict[str, Any], None, None]:
+        """One pass of the fixed set: this rank's workers each serve their share, in batches of ``batch_size``."""
+        assert self.fixed_set is not None
+        if steps is not None or (size is not None and size != self.fixed_set.size):
+            raise ValueError(f"a fixed set is served whole, one pass of its {self.fixed_set.size} entries: pass "
+                             f"size=None or size={self.fixed_set.size} and no steps (got size={size}, steps={steps})")
+        if seed is not None:
+            raise ValueError("a fixed set seeds its own per-example draws; iterate it without seed")
+        if n_per_equation != 1:
+            raise ValueError("a fixed set serves each entry once: n_per_equation must be 1")
+        rank, world_size = shard
+        if not 0 <= rank < world_size:
+            raise ValueError(f"shard {shard} names no rank of the run")
+        workers = available_cores() if num_workers is None else int(num_workers)
+        shares = self.fixed_set.shares(rank, world_size, workers)
+        self._initialize_stream(
+            prefetch_factor=prefetch_factor, batch_size=batch_size, n_per_equation=1, max_seq_len=max_seq_len,
+            max_n_support=max_n_support, num_workers=workers, tokenizer_oov=tokenizer_oov,
+            unconditional_prob=self.unconditional_prob if unconditional_prob is None else float(unconditional_prob),
+            fixed_shares=shares)
+        # Each worker's jobs: its share in file order, cut into batches. A worker refills only its own jobs, so at
+        # most `prefetch_factor` slots per worker are in flight and the pool's slots always suffice.
+        jobs = [collections.deque(share.indices[k:k + batch_size] for k in range(0, len(share.indices), batch_size))
+                for share in shares]
+        total = sum(len(queue) for queue in jobs)
+        progress_kwargs = dict(tqdm_kwargs or {})
+        progress_kwargs.setdefault("total", total)
+        progress_kwargs.setdefault("desc", "Fixed set")
+        progress_kwargs.setdefault("disable", not verbose)
+        pbar = tqdm(**progress_kwargs)
+        drained = False
+        try:
+            for _ in range(prefetch_factor):
+                for worker, queue in enumerate(jobs):
+                    if queue:
+                        self._stream.submit_share_job(self._stream.acquire_slot(), worker, queue.popleft())
+            for _ in range(total):
+                completed_slot_idx, payload = self._stream.get_completed_slot()
+                if payload is None:
+                    raise RuntimeError("Worker returned empty payload.")
+                if "worker_error" in payload:
+                    raise RuntimeError(f"A data worker failed: {payload['worker_error']}\n"
+                                       f"{payload.get('worker_traceback', '')}")
+                batch_dict = self._assemble_batch(completed_slot_idx, payload, include_metrics, persistent,
+                                                  n_rows=len(payload["metadata"]))
+                batch_dict["index"] = torch.tensor(payload["indices"], dtype=torch.long)
+                yield batch_dict
+                pbar.update(1)
+                self._stream.release_slot(completed_slot_idx)
+                worker = int(payload["worker"])
+                if jobs[worker]:
+                    self._stream.submit_share_job(self._stream.acquire_slot(), worker, jobs[worker].popleft())
+            drained = True
+        finally:
+            pbar.close()
+            if not (keep_alive and drained):
+                self.shutdown()
+
+    def _assemble_batch(self, completed_slot_idx: int, metadata_and_constants: dict[str, Any],
+                        include_metrics: "Sequence[str] | str | None", persistent: bool,
+                        n_rows: int | None = None) -> dict[str, Any]:
+        """The batch a worker wrote into slot ``completed_slot_idx``, with its counters added to ``stream_counters``.
+        ``n_rows`` keeps the slot's first rows only (a fixed set's short batch); ``None`` keeps the whole slot."""
+        def rows(buffer: np.ndarray) -> np.ndarray:
+            return buffer if n_rows is None else buffer[:n_rows]
+
+        metadata_batch = metadata_and_constants["metadata"]
+        self.last_batch_worker = metadata_and_constants.get("worker")
+        metadata_fields: dict[str, list[Any]] = {}
+        if metadata_batch:
+            for key in metadata_batch[0]:
+                metadata_fields[key] = [entry[key] for entry in metadata_batch]
+
+        # Worker health counters ("counted, never silent" -- audit 2026-08-24:
+        # they were shipped in the payload and read by nobody). Monotone sums
+        # over the run, logged by the trainer.
+        for counter_key in ("n_skipped_task_blocks",
+                            "n_dropped_nonfinite", "n_numerals_out_of_set",
+                            *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
+                            *MISSING_COUNTER_KEYS):
+            value = metadata_and_constants.get(counter_key)
+            if value is not None:
+                self.stream_counters[counter_key] = (
+                    self.stream_counters.get(counter_key, 0) + int(value))
+        # Skipped placeholders, every key in every batch (streaming.placeholder_counter_keys).
+        for counter_key, value in metadata_and_constants.get("placeholder_counts", {}).items():
+            self.stream_counters[counter_key] = self.stream_counters.get(counter_key, 0) + int(value)
+
+        batch_dict = {
+            "x_tensors": torch.from_numpy(rows(self._stream.buffers["x_tensors"][completed_slot_idx])),
+            "y_tensors": torch.from_numpy(rows(self._stream.buffers["y_tensors"][completed_slot_idx])),
+            "data_attn_mask": torch.from_numpy(rows(self._stream.buffers["data_attn_mask"][completed_slot_idx])).to(torch.bool),
+            "input_ids": torch.from_numpy(rows(self._stream.buffers["input_ids"][completed_slot_idx])),
+            "constants": [
+                torch.from_numpy(c)
+                for c in metadata_and_constants["constants"]
+            ],
+        }
+        # clone(), NOT .to() or a bare view: the pool recycles the ring slot on refill, and dereferencing a
+        # view after the next batch is a hard SIGSEGV, not an exception. Anything that outlives its batch
+        # must COPY (outlier_mask's bool cast copies).
+        if self._stream.error_bars:
+            batch_dict["err_tensors"] = torch.from_numpy(
+                rows(self._stream.buffers["err_tensors"][completed_slot_idx])).clone()
+        # T0 contract (key present <=> feature on): the contamination labels are
+        # emitted only when the source runs a noise mixture.
+        if getattr(self._stream.source, "noise_spec", None) is not None:
+            batch_dict["outlier_mask"] = torch.from_numpy(
+                rows(self._stream.buffers["outlier_mask"][completed_slot_idx])).to(torch.bool)
+        batch_dict.update(metadata_fields)
+
+        self._collator.ensure_numeric_channel(batch_dict)
+
+        if include_metrics:
+            self._compute_expression_metrics(batch_dict, include_metrics)
+
+        if persistent:
+            cloned_batch: dict[str, Any] = {}
+            for key, value in batch_dict.items():
+                if isinstance(value, torch.Tensor):
+                    cloned_batch[key] = value.clone()
+                elif key == "constants" and isinstance(value, list):
+                    cloned_batch[key] = [tensor.clone() for tensor in value]
+                elif key == "constants":
+                    cloned_batch[key] = value
+                else:
+                    cloned_batch[key] = value
+            batch_dict = cloned_batch
+        return batch_dict
 
     def _benchmark(self, n_samples: int, batch_size: int, verbose: bool = False) -> dict[str, Any]:
         iteration_times = []
@@ -915,6 +1033,8 @@ class FlashANSRDataset:
         }
 
     def __len__(self) -> int:
+        if self.fixed_set is not None:
+            return self.fixed_set.size
         if self.data is None:
             raise ValueError("No dataset to get the length of. Please generate or load a dataset first.")
 

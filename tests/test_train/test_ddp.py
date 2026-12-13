@@ -368,3 +368,95 @@ class TestRefusals:
 
     def test_the_settings_of_the_recipe_pass(self, trainer: Any) -> None:
         trainer._check_data_parallel_settings()
+
+
+class TestFixedValidation:
+    """Validation on a fixed set (flash_ansr.data.fixed_set): each example's expression CE is recorded; a second pass
+    of the same weights gives the same record bit for bit, ranks hold the same record, and two ranks of two workers
+    match one process of one worker within the validation tolerance (1e-6 relative). The set carries the training
+    stream's per-example draws (condition dropout, units, distractors), so both conditioning branches are in it."""
+
+    SIZE = 22
+    BATCH = 4
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def runs(cls, config_dir: str, tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+        import yaml
+
+        from flash_ansr.data.fixed_set_build import build_fixed_set
+        work = kit.stream_config_dir(str(tmp_path_factory.mktemp("fixed_val_set")))
+        with open(os.path.join(work, "dataset_train.yaml")) as handle:
+            train = yaml.safe_load(handle)
+        with open(os.path.join(work, "dataset_val.yaml")) as handle:
+            val = yaml.safe_load(handle)
+        val.update({key: train[key] for key in ("condition_dropout", "units_block", "distractor_block")})
+        recipe = os.path.join(work, "dataset_val_full.yaml")
+        with open(recipe, "w") as handle:
+            yaml.safe_dump(val, handle, sort_keys=False)
+        max_seq_len = int(kit.small_model_config()["decoder_max_seq_len"])
+        log = build_fixed_set(recipe, os.path.join(work, "val.npz"), size=cls.SIZE, seed=3, max_seq_len=max_seq_len,
+                              batch_size=cls.BATCH, num_workers=2)
+        served = os.path.join(work, "dataset_val_fixed.yaml")
+        with open(served, "w") as handle:
+            yaml.safe_dump(dict(val, fixed_set={"path": "./val.npz", "sha256": log["sha256"]}), handle, sort_keys=False)
+        out = str(tmp_path_factory.mktemp("fixed_val"))
+        options = {"config_dir": config_dir, "val_dataset": served, "batch_size": cls.BATCH}
+        single_dir, ddp_dir = os.path.join(out, "single"), os.path.join(out, "ddp")
+        return {"log": log,
+                "single": launch("fixed_val", single_dir, dict(options, workers=1, out_dir=single_dir), None)[0],
+                "ddp": launch("fixed_val", ddp_dir, dict(options, workers=2, out_dir=ddp_dir), 2),
+                "dirs": {"single": single_dir, "ddp": ddp_dir}}
+
+    @staticmethod
+    def assert_records_equal(actual: dict[str, Any], expected: dict[str, Any]) -> None:
+        import numpy as np
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            assert actual[key].dtype == expected[key].dtype and np.array_equal(actual[key], expected[key]), key
+
+    def test_the_record_covers_the_file_and_both_branches(self, runs: dict[str, Any]) -> None:
+        import numpy as np
+        record = runs["single"]["records"][0]
+        assert np.array_equal(record["index"], np.arange(self.SIZE))
+        assert (record["expression_tokens"] > 0).all()
+        assert record["conditioned"].any() and record["complexity_present"].any()
+
+    def test_a_second_pass_is_bitwise_equal(self, runs: dict[str, Any]) -> None:
+        for result in [runs["single"], *runs["ddp"]]:
+            self.assert_records_equal(result["records"][1], result["records"][0])
+
+    def test_the_ranks_hold_the_same_record(self, runs: dict[str, Any]) -> None:
+        for result in runs["ddp"][1:]:
+            for pass_index in range(2):
+                self.assert_records_equal(result["records"][pass_index], runs["ddp"][0]["records"][pass_index])
+
+    def test_two_ranks_of_two_workers_match_one_process(self, runs: dict[str, Any]) -> None:
+        import numpy as np
+        single, ddp = runs["single"]["records"][0], runs["ddp"][0]["records"][0]
+        for key in ("index", "expression_tokens", "conditioned", "complexity_present"):
+            assert np.array_equal(ddp[key], single[key]), key
+        np.testing.assert_allclose(ddp["expression_ce_sum"], single["expression_ce_sum"], rtol=1e-6, atol=0)
+        expected, actual = runs["single"]["logged"][0], runs["ddp"][0]["logged"][0]
+        assert actual.keys() == expected.keys()
+        for key, value in expected.items():
+            assert actual[key] == pytest.approx(value, rel=1e-6), key
+        assert runs["ddp"][1]["logged"] == []
+
+    def test_the_record_holds_the_terms_of_the_logged_curves(self, runs: dict[str, Any]) -> None:
+        record, logged = runs["single"]["records"][0], runs["single"]["logged"][0]
+        ce, tokens, conditioned = record["expression_ce_sum"], record["expression_tokens"], record["conditioned"]
+        assert ce.sum() / tokens.sum() == pytest.approx(logged["val_ce_expression"], rel=1e-6)
+        assert ce[conditioned].sum() / tokens[conditioned].sum() == pytest.approx(
+            logged["ce_split/val/expression/data_cond"], rel=1e-6)
+        if (~conditioned).any():
+            assert ce[~conditioned].sum() / tokens[~conditioned].sum() == pytest.approx(
+                logged["ce_split/val/expression/data_uncond"], rel=1e-6)
+
+    def test_rank_zero_writes_the_record(self, runs: dict[str, Any]) -> None:
+        import numpy as np
+        for name, result in (("single", runs["single"]), ("ddp", runs["ddp"][0])):
+            with np.load(os.path.join(runs["dirs"][name], "val_per_example", "step_2.npz")) as data:
+                assert str(data["fixed_set_sha256"]) == runs["log"]["sha256"]
+                self.assert_records_equal({key: data[key] for key in result["records"][1]}, result["records"][1])
+        assert not os.path.exists(os.path.join(runs["dirs"]["single"], "val_per_example", "step_1.npz"))

@@ -91,9 +91,9 @@ def test_the_stream_counts_the_placeholders_it_skips(tokenizer: Tokenizer) -> No
     assert total > 0
     assert counters["placeholders_skipped_reason/max_trials_exhausted"] == total
     assert counters["placeholders_skipped_reason/entry_error"] == 0
-    # Named (symbolic-data >= 0.21.1) or not, every skipped placeholder is log(-x1).
-    assert counters["placeholders_skipped_op/log"] + counters["placeholders_skipped_unnamed"] == total
-    assert counters["placeholders_skipped_op/log"] == counters["placeholders_skipped_op/neg"]
+    # Every skipped placeholder is log(-x1), named by its skeleton (a generated entry's placeholder names it).
+    assert counters["placeholders_skipped_unnamed"] == 0
+    assert counters["placeholders_skipped_op/log"] == counters["placeholders_skipped_op/neg"] == total
     assert counters["placeholders_skipped_op/sin"] == 0                   # every key reported, zeros included
     assert set(placeholder_counter_keys(_Catalog())) <= set(counters)
     assert torch.is_tensor(batches[0]["input_ids"])

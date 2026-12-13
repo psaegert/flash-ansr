@@ -8,6 +8,8 @@ initialisation and experiment logging.
 import copy
 import math
 import os
+
+import numpy as np
 from typing import Any, Iterator, Literal
 
 import torch
@@ -26,6 +28,7 @@ from flash_ansr.data.collate import mask_float_targets
 from flash_ansr.data.error_bars import assemble_data
 from flash_ansr.data.missing_values import record_trained_with_missing_values, shows_missing_values
 from flash_ansr.utils.config_io import load_config, save_config, unfold_config
+from flash_ansr.utils.cpus import available_cores
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.removed import PIN_0202, refuse_changed, refuse_removed
 from flash_ansr.train.optimizers import AdaMuon, build_optimizer
@@ -144,6 +147,25 @@ def _per_task_ce(logits: torch.Tensor, labels: torch.Tensor, segments: torch.Ten
         member = (valid & (flat_segments == segment_id)).to(ce.dtype)
         parts[name] = ((ce * member).sum(), member.sum())
     return parts
+
+
+def _per_example_expression_ce(batch: "dict[str, Any]", logits: torch.Tensor,
+                               ignore_index: int) -> "tuple[torch.Tensor, torch.Tensor]":
+    """Each row's expression CE sum (float64) and supervised expression-token count, the per-example terms of
+    ``val_ce_expression`` (every position is expression when the batch has no task segments)."""
+    labels = batch['labels']
+    segments = batch.get('task_segments')
+    seg = torch.zeros_like(labels) if segments is None else segments[..., 1:]
+    if seg.shape[-1] > labels.shape[-1]:
+        seg = seg[..., :labels.shape[-1]]
+    elif seg.shape[-1] < labels.shape[-1]:
+        labels = labels[..., :seg.shape[-1]]
+    n_rows, n_positions = labels.shape
+    ce = nn.functional.cross_entropy(
+        logits[:, :-1].reshape(-1, logits.shape[-1])[:labels.numel()],
+        labels.reshape(-1), reduction='none', ignore_index=ignore_index).reshape(n_rows, n_positions)
+    member = (labels != ignore_index) & (seg == 0)
+    return (ce.double() * member).sum(dim=1), member.sum(dim=1)
 
 
 def _ce_split_metrics(batch: "dict[str, Any]", logits: torch.Tensor,
@@ -621,6 +643,16 @@ class Trainer:
             else:
                 print("PYTORCH_CUDA_ALLOC_CONF is not set.")
 
+    def _check_fixed_sets(self, validate_size: int | None) -> None:
+        """Refuse a fixed set as training data, and a validation size other than a fixed validation set's own."""
+        if getattr(self.train_dataset, "fixed_set", None) is not None:
+            raise ValueError("train_dataset is a fixed set, which serves one pass of its file; training draws from a "
+                             "stream.")
+        fixed = getattr(self.val_dataset, "fixed_set", None)
+        if fixed is not None and validate_size is not None and int(validate_size) != fixed.size:
+            raise ValueError(f"val_dataset is a fixed set of {fixed.size} examples, validated whole on every pass; "
+                             f"val_size must be null or {fixed.size}, not {validate_size}.")
+
     def _check_data_parallel_settings(self) -> None:
         """Refuse by name, and on every rank alike, what a data-parallel run cannot do."""
         world = self.dist.world_size
@@ -637,11 +669,12 @@ class Trainer:
                 raise ValueError(
                     f"{name} is a pre-compiled dataset, which yields the same batches on every rank; a data-parallel "
                     f"run trains and validates on streams.")
-            if dataset is not None and getattr(getattr(dataset, "source", None), "mode", "generate") != "generate":
+            if (dataset is not None and getattr(dataset, "fixed_set", None) is None
+                    and getattr(getattr(dataset, "source", None), "mode", "generate") != "generate"):
                 raise ValueError(
                     f"{name} reads a finite catalog, which every stream worker enumerates from its first entry, so "
-                    f"the ranks would see the same entries; a data-parallel run trains and validates on generative "
-                    f"catalogs.")
+                    f"the ranks would see the same entries; serve it as a fixed set (`fixed_set: {{path, sha256}}`), "
+                    f"which splits its entries over the ranks.")
 
     def _resolve_decoder_max_seq_len(self) -> int:
         max_seq_len = getattr(self.model, 'decoder_max_seq_len', None)
@@ -706,6 +739,9 @@ class Trainer:
         """
 
         try:
+            self._check_fixed_sets(validate_size)
+            #: Where each validation pass's per-example record goes (``val_per_example/step_<k>.npz``), if anywhere.
+            self._val_record_directory = checkpoint_directory
             self._setup_training_state(device, verbose=verbose)
 
             step_offset = 0
@@ -1339,7 +1375,15 @@ class Trainer:
             max_seq_len=self.decoder_max_seq_len)
 
     def _validation_batches(self, size: int | None, batch_size: int) -> Iterator[dict[str, Any]]:
-        """This rank's validation stream: ``size`` examples (its share of ``val_size``), drawn as training draws."""
+        """This rank's validation stream: ``size`` examples (its share of ``val_size``), drawn as training draws; for a
+        fixed set, this rank's share of the file (``size`` unused)."""
+        if getattr(self.val_dataset, "fixed_set", None) is not None:
+            return self.val_dataset.iterate(
+                batch_size=batch_size,
+                num_workers=self._effective_validate_num_workers(),
+                max_seq_len=self.decoder_max_seq_len,
+                keep_alive=True,
+                shard=(self.dist.rank, self.dist.world_size))
         return self.val_dataset.iterate(
             size=size,
             batch_size=batch_size,
@@ -1380,11 +1424,15 @@ class Trainer:
         val_outlier_labels: list[torch.Tensor] = []
         val_task_ce_sums: dict[str, list[float]] = {}
         val_split_ce_sums: dict[str, list[float]] = {}
+        # A fixed set: each example's expression CE, saved per pass so two checkpoints compare paired by example.
+        fixed = getattr(self.val_dataset, "fixed_set", None)
+        per_example: list[tuple[torch.Tensor, ...]] = []
 
         # Data-parallel: each rank validates its share of the examples from its own stream, and the sums and counts
-        # below are added over the ranks: the single-process numbers up to the order of summation.
+        # below are added over the ranks: the single-process numbers up to the order of summation. A fixed set is
+        # split over the ranks by its own rule (flash_ansr.data.fixed_set).
         rank_size = size
-        if self.dist.enabled:
+        if self.dist.enabled and fixed is None:
             if size is None or size % self.dist.world_size != 0:
                 raise ValueError(
                     f"A data-parallel run validates val_size examples split evenly over its {self.dist.world_size} "
@@ -1392,7 +1440,11 @@ class Trainer:
             rank_size = size // self.dist.world_size
 
         with torch.no_grad():
-            if rank_size is None:
+            if fixed is not None:
+                workers = self._effective_validate_num_workers()
+                steps = fixed.n_batches(self.dist.rank, self.dist.world_size,
+                                        available_cores() if workers is None else int(workers), batch_size)
+            elif rank_size is None:
                 steps = len(self.val_dataset) // batch_size
             else:
                 steps = rank_size // batch_size
@@ -1441,9 +1493,22 @@ class Trainer:
                         entry = val_split_ce_sums.setdefault(name, [0.0, 0])
                         entry[0] += ce_sum
                         entry[1] += count
+                    if fixed is not None:
+                        ce_rows, token_rows = _per_example_expression_ce(
+                            batch, logits.detach(), self.metrics_ignore_index)
+                        condition_mask = batch.get('condition_mask')
+                        conditioned = (torch.ones_like(token_rows, dtype=torch.bool) if condition_mask is None
+                                       else torch.as_tensor(condition_mask, dtype=torch.bool, device=token_rows.device))
+                        variants = batch.get('complexity_variant')
+                        present = torch.tensor([variants is not None and variants[i] is not None
+                                                for i in range(len(token_rows))], dtype=torch.bool)
+                        per_example.append((batch['index'].detach(), ce_rows, token_rows, conditioned, present))
 
                 pbar.update(1)
             pbar.close()
+
+        if fixed is not None:
+            self._record_per_example(step, fixed.size, fixed.sha256, per_example)
 
         if self.dist.enabled:
             (val_ce_sum, val_z_sum, val_tokens, val_logit_scale_sums, val_task_ce_sums, val_split_ce_sums,
@@ -1499,6 +1564,37 @@ class Trainer:
             self._log_validation_metrics(step, avg_val_ce_loss, extra=outlier_metrics)
         else:
             self._log_validation_metrics(step, avg_val_ce_loss)
+
+    def _record_per_example(self, step: int, size: int, sha256: str, parts: list[tuple[torch.Tensor, ...]]) -> None:
+        """One fixed-set pass's per-example record, gathered from every rank and kept in file order as
+        ``last_val_per_example``: ``index``, ``expression_ce_sum`` (nats, float64), ``expression_tokens``,
+        ``conditioned`` and ``complexity_present``. Refused unless every entry of the file was evaluated exactly once.
+        Rank 0 writes it to ``<checkpoint_directory>/val_per_example/step_<step>.npz`` when the run has one."""
+        names = ("index", "expression_ce_sum", "expression_tokens", "conditioned", "complexity_present")
+        local = {name: (np.concatenate([part[k].cpu().numpy() for part in parts]) if parts else np.zeros(0))
+                 for k, name in enumerate(names)}
+        gathered = all_gather_objects(local, self.dist)
+        record = {name: np.concatenate([rank_record[name] for rank_record in gathered]) for name in names}
+        index = record["index"].astype(np.int64)
+        if len(index) != size or not np.array_equal(np.sort(index), np.arange(size)):
+            counts = np.bincount(index, minlength=size)
+            raise RuntimeError(
+                f"a fixed-set validation pass evaluated {len(index)} rows for {size} entries "
+                f"({int((counts == 0).sum())} entries missing, {int((counts > 1).sum())} repeated)")
+        order = np.argsort(index, kind="stable")
+        self.last_val_per_example = {
+            "index": index[order],
+            "expression_ce_sum": record["expression_ce_sum"].astype(np.float64)[order],
+            "expression_tokens": record["expression_tokens"].astype(np.int64)[order],
+            "conditioned": record["conditioned"].astype(bool)[order],
+            "complexity_present": record["complexity_present"].astype(bool)[order],
+        }
+        directory = getattr(self, "_val_record_directory", None)
+        if directory is not None and self.dist.is_main:
+            target = os.path.join(substitute_root_path(directory), "val_per_example")
+            os.makedirs(target, exist_ok=True)
+            payload: dict[str, Any] = {**self.last_val_per_example, "fixed_set_sha256": np.array(sha256)}
+            np.savez(os.path.join(target, f"step_{step}.npz"), **payload)
 
     def _reduce_validation(self, ce_sum: torch.Tensor, z_sum: torch.Tensor, tokens: torch.Tensor,
                            logit_scale_sums: list[Any], task_sums: dict[str, list[Any]],

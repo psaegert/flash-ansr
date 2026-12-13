@@ -75,8 +75,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`/ * 4 x1 9`), so it held two literals for one degree of freedom.
   - The fraction numeral `p/q` has a numerator that is an integer and a denominator that is an integer or a
     terminating decimal. It is one exact number: `1/1.01` is 100/101.
-- **Requires symbolic-data 0.21**, built on simplipy 0.16, the release with the structure x shape noise model,
-  errors in x and error bars that the T8.3 stream draws. symbolic-data 0.19 requires simplipy below 0.16, so the two
+- **Requires symbolic-data 0.21.1**, built on simplipy 0.16, the release with the structure x shape noise model,
+  errors in x and error bars that the T8.3 stream draws. 0.21.1 adds what the stream's counters and fixed sets use:
+  a placeholder names the skeleton it could not realize, and `ProblemCatalog.from_npz(path, indices=...)` reads
+  only the listed problems. symbolic-data 0.19 requires simplipy below 0.16, so the two
   pins could not be installed together.
 - **The default engine is `acj-4-llm_0.16`, and the mode formerly named `f64` is written `Mode.strict`.** simplipy
   0.16 refuses the 0.15 engine and the old mode names `f64` and `default`.
@@ -103,9 +105,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The stream counts the problems the source could not realize.** symbolic-data yields a placeholder for an entry
   it could not realize, and the worker skips it. `n_placeholders_skipped` counts these skips, logged with the other
   stream counters (`data/` on wandb); `placeholders_skipped_reason/max_trials_exhausted` and `/entry_error` split
-  the count by reason. A placeholder that names its skeleton (symbolic-data 0.21.1 names it for generated entries)
+  the count by reason. A placeholder that names its skeleton (symbolic-data names it for generated entries)
   also counts once under `placeholders_skipped_op/<operator>` for each catalog operator in that skeleton, so the
   per-operator counts overlap; one that names none counts under `placeholders_skipped_unnamed`.
+- **Fixed sets: a validation set stored in one file, served whole on every pass.** `scripts/build_val_file.py`
+  draws a dataset recipe once (seeded), drops by name the draws the stream cannot serve (a placeholder, by reason, or
+  a tagged form that is not finite; the domain rule is unchanged), writes the realized problems as a frozen
+  symbolic-data `.npz`, and writes a build log beside it: the seed, every dropped draw with its skeleton and reason,
+  counts by reason, the catalog and the files it names (e.g. a holdout list) by sha256, the package versions, and the
+  checks. A dataset config serves the file with `fixed_set: {path, sha256}`; the loader refuses a file with other
+  bytes and a config whose recipe differs from the one the file was built from, naming what differs.
+  - Each pass serves every entry exactly once over all ranks and workers: worker `w` of rank `r` serves the entries
+    `i` with `i % (world_size * num_workers) == r * num_workers + w`, in batches of at most `batch_size` (a share
+    that does not divide ends in a short batch), and each batch carries `index`, the file indices of its rows.
+  - The stream worker's own draws for an entry (the condition flag, the stated complexity, a change of units,
+    distractors, missing values) use a generator seeded from the file's seed and the entry's index, so an entry's
+    tokens and data are the same on every pass, in every worker and on every rank. The build serves the file three
+    times (two worker counts) and fails unless every entry's content is byte-identical.
+  - The trainer validates a fixed set whole: `val_size` must be null or the file's size, a data-parallel run splits
+    it over the ranks (a fixed set lifts the refusal of finite catalogs), and a fixed set is refused as training
+    data. Each pass records every example's expression cross-entropy (`index`, `expression_ce_sum`,
+    `expression_tokens`, `conditioned`, `complexity_present`), refused unless every entry was evaluated once;
+    rank 0 writes it to `<checkpoint_directory>/val_per_example/step_<k>.npz`, so two checkpoints compare paired by
+    example.
+  - A finite catalog outside a fixed set is refused by `iterate` (each stream worker would enumerate it from its
+    first entry).
 - **`FlashANSRDataset.last_batch_worker`** names the stream worker that filled the batch `iterate` yielded last
   (diagnostics); each worker reports its index with the batches it fills.
 - **`FlashANSRDataset.iterate(seed=...)` makes the stream reproducible.** Worker `i` draws from the generator seeded

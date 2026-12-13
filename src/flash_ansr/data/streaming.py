@@ -7,7 +7,7 @@ import warnings
 from dataclasses import dataclass, replace
 from multiprocessing import shared_memory
 from multiprocessing.process import BaseProcess
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Sequence
 
 import numpy as np
 
@@ -16,6 +16,7 @@ from symbolic_data import ProblemSource
 from simplipy.utils import substitute_constants
 from symbolic_data.token_ops import tagged_canonical
 
+from flash_ansr.data.fixed_set import FixedShare, example_rng, load_share
 from flash_ansr.data.holdout_family import holdout_family_error
 from flash_ansr.data.serialization import (
     COMPACT_CONSTANT_TOKEN,
@@ -54,11 +55,27 @@ TASK_SEGMENT_COMPLEXITY = 1
 PLACEHOLDER_REASONS = ("max_trials_exhausted", "entry_error")
 
 
+def write_target(engine: Any, problem: Any, mode: Any) -> "tuple[list[str], list[str], list[str], list[float], list[Any]]":
+    """The stream's target for one realized problem: its concrete expression, the tagged canonical form of it (in the
+    catalog's target canon ``mode``), the positional skeleton of that form with its literal values, and each literal
+    site's numeral. Raises ``NonFiniteExpressionError`` when the tagged form is not finite; the stream drops such a
+    problem (and the fixed-set build drops it by name).
+
+    The tagged canonical differs STRUCTURALLY from the prefix canonical (rational literal spellings, negative exponents
+    absorbed into pow, negation distributed into <sub> sections); see symbolic_data.token_ops.tagged_canonical.
+    np.pi and np.e stay symbolic tokens; every NUMERIC literal is extracted and spelled by its role."""
+    expression = substitute_constants(list(problem.skeleton), values=list(problem.constants), inplace=False)
+    target_expression = tagged_canonical(engine, expression, mode=mode)
+    skeleton, literal_values = mask_literals_positional(engine, target_expression, keep_specials=True)
+    site_numerals = literal_numerals(engine, target_expression, keep_specials=True)
+    return expression, target_expression, skeleton, literal_values, site_numerals
+
+
 def placeholder_counter_keys(catalog: object) -> list[str]:
     """The stream counters for skipped placeholders: problems the source could not realize (symbolic-data's
     placeholder protocol), which the worker skips. ``n_placeholders_skipped`` counts them; the ``reason`` keys split
-    that count by :data:`PLACEHOLDER_REASONS`. A placeholder that names its skeleton (symbolic-data >= 0.21.1, for
-    generated entries) also counts once under each catalog operator its skeleton holds, so the per-operator counts
+    that count by :data:`PLACEHOLDER_REASONS`. A placeholder that names its skeleton (a generated entry's does; a
+    declarative entry's names none) also counts once under each catalog operator its skeleton holds, so the per-operator counts
     overlap and do not sum to the total; one that names none counts under ``placeholders_skipped_unnamed``. The keys
     are fixed by the catalog, so every batch reports the same keys, zeros included."""
     operators = sorted(getattr(catalog, "operator_weights", None) or {})
@@ -118,6 +135,9 @@ class WorkerConfig:
     seed: tuple[int, int] | None = None
     #: The worker's index in its pool, reported with each batch it fills (diagnostics).
     index: int = 0
+    #: A fixed set's share (flash_ansr.data.fixed_set): the worker serves exactly these file entries, in the batches
+    #: its jobs name, instead of drawing from the source.
+    fixed_share: FixedShare | None = None
 
 
 #: Workers are SPAWNed, not forked. A trainer has CUDA initialised in the parent by the
@@ -158,6 +178,8 @@ class SharedMemoryWorkerPool:
         self._shms: dict[str, shared_memory.SharedMemory] = {}
         self.buffers: dict[str, np.ndarray] = {}
         self._work_queue: mp.Queue | None = None
+        #: The queue each worker reads: the shared work queue, or the worker's own for a fixed set.
+        self._worker_queues: list[mp.Queue] = []
         self._result_queue: mp.Queue | None = None
         self._available_slots_queue: mp.Queue | None = None
         self._workers: list[BaseProcess] = []
@@ -182,8 +204,12 @@ class SharedMemoryWorkerPool:
         tokenizer_oov: Literal["unk", "raise"] = "raise",
         unconditional_prob: float = 0.0,
         seed: int | None = None,
+        fixed_shares: Sequence[FixedShare] | None = None,
     ) -> None:
-        """Allocate shared buffers and spin up producer workers (worker ``i`` seeded ``(seed, i)`` when given)."""
+        """Allocate shared buffers and spin up producer workers (worker ``i`` seeded ``(seed, i)`` when given).
+
+        With ``fixed_shares`` (one per worker), worker ``i`` serves share ``i`` of a fixed set and reads jobs from its
+        own queue (:meth:`submit_share_job`)."""
         # The shared buffers are sized from these; a live pool cannot serve a different
         # shape. Reuse is only valid for an identical request.
         signature = {
@@ -196,6 +222,7 @@ class SharedMemoryWorkerPool:
             "tokenizer_oov": tokenizer_oov,
             "unconditional_prob": unconditional_prob,
             "seed": seed,
+            "fixed_shares": None if fixed_shares is None else tuple(fixed_shares),
         }
         if self._is_initialized:
             if self._init_signature != signature:
@@ -208,6 +235,8 @@ class SharedMemoryWorkerPool:
         self._init_signature = signature
 
         self._num_workers = available_cores() if num_workers is None else num_workers
+        if fixed_shares is not None and len(fixed_shares) != self._num_workers:
+            raise ValueError(f"{len(fixed_shares)} fixed-set shares for {self._num_workers} workers")
         self.pool_size = self._num_workers * prefetch_factor
 
         if max_n_support is None:
@@ -263,6 +292,8 @@ class SharedMemoryWorkerPool:
         }
 
         self._work_queue = _MP.Queue()
+        self._worker_queues = ([self._work_queue] * self._num_workers if fixed_shares is None
+                               else [_MP.Queue() for _ in range(self._num_workers)])
         self._result_queue = _MP.Queue()
         self._available_slots_queue = _MP.Queue()
         for idx in range(self.pool_size):
@@ -293,11 +324,13 @@ class SharedMemoryWorkerPool:
 
         self._workers = []
         for index in range(self._num_workers):
+            config = replace(worker_config, index=index) if seed is None else replace(
+                worker_config, index=index, seed=(seed, index))
+            if fixed_shares is not None:
+                config = replace(config, fixed_share=fixed_shares[index])
             process = _MP.Process(
                 target=_producer_worker,
-                args=(self._work_queue, self._result_queue, shm_configs,
-                      replace(worker_config, index=index) if seed is None
-                      else replace(worker_config, index=index, seed=(seed, index))),
+                args=(self._worker_queues[index], self._result_queue, shm_configs, config),
                 daemon=True,
             )
             process.start()
@@ -314,8 +347,8 @@ class SharedMemoryWorkerPool:
             raise RuntimeError("Multiprocessing resources are not properly initialized.")
 
         try:
-            for _ in range(self._num_workers):
-                self._work_queue.put(None)
+            for queue in self._worker_queues:   # one stop per worker, on the queue it reads
+                queue.put(None)
 
             for process in self._workers:
                 process.join(timeout=5)
@@ -334,6 +367,7 @@ class SharedMemoryWorkerPool:
             self._shms.clear()
             self.buffers = {}
             self._work_queue = None
+            self._worker_queues = []
             self._result_queue = None
             self._available_slots_queue = None
             self._workers.clear()
@@ -351,6 +385,13 @@ class SharedMemoryWorkerPool:
         if self._work_queue is None:
             raise RuntimeError("Multiprocessing resources are not properly initialized.")
         self._work_queue.put((slot_idx, n_support))
+
+    def submit_share_job(self, slot_idx: int, worker: int, indices: Sequence[int]) -> None:
+        """Queue a fixed-set job: worker ``worker`` fills slot ``slot_idx`` with exactly the file entries ``indices``
+        of its share, in that order."""
+        if not self._worker_queues:
+            raise RuntimeError("Multiprocessing resources are not properly initialized.")
+        self._worker_queues[worker].put((slot_idx, tuple(int(i) for i in indices)))
 
     def get_completed_slot(self) -> "tuple[int, dict[str, Any] | None]":
         """Block until a filled slot is available; returns (slot_idx, metadata payload).
@@ -414,6 +455,16 @@ def _producer_worker(
                                                    where="streaming worker")
     simplipy_engine = catalog.simplipy_engine
     variables = catalog.variables
+    # A fixed set: this worker's share of the file, loaded here; an error is raised inside the job loop (like the
+    # holdout mismatch above), so it reaches the consumer as a worker_error.
+    fixed_share = worker_config.fixed_share
+    fixed_problems: dict[int, Any] = {}
+    fixed_error: Exception | None = None
+    if fixed_share is not None:
+        try:
+            fixed_problems = load_share(fixed_share)
+        except Exception as exc:  # noqa: BLE001 - reported with the first job
+            fixed_error = exc
 
     bos_token_id = tokenizer["<bos>"]
     eos_token_id = tokenizer["<eos>"]
@@ -485,11 +536,16 @@ def _producer_worker(
             if job is None:
                 break
 
-            # The per-job n_support is IGNORED: the source config (`n_support: prior`) governs the
-            # per-sample support size. The slot index is the only field we consume here.
-            slot_idx, _ = job
+            # A stream job's n_support is IGNORED: the source config (`n_support: prior`) governs the per-sample
+            # support size. A fixed-set job names the file entries to serve instead.
+            slot_idx, job_entries = job
             if holdout_family_mismatch is not None:
                 raise holdout_family_mismatch
+            if fixed_error is not None:
+                raise fixed_error
+            entries: tuple[int, ...] = tuple(job_entries) if fixed_share is not None else ()
+            n_rows = len(entries) if fixed_share is not None else batch_size
+            cursor = 0
 
             x_tensors_batch = pools["x_tensors"][slot_idx]
             y_tensors_batch = pools["y_tensors"][slot_idx]
@@ -511,8 +567,22 @@ def _producer_worker(
             placeholder_counts = dict.fromkeys(placeholder_keys, 0)
 
             i = 0
-            while i < batch_size:
-                problem = next(problem_iter)
+            while i < n_rows:
+                if fixed_share is not None:
+                    # Every entry of a fixed set is served: one the stream would drop is an error, never a skip.
+                    if cursor > i:
+                        dropped = entries[cursor - 1]
+                        raise RuntimeError(
+                            f"fixed-set entry {dropped} (skeleton {fixed_problems[dropped].skeleton}) was dropped by "
+                            "the stream, as a placeholder or as a target it cannot write. scripts/build_val_file.py "
+                            "drops those at build time, so this file was not built against this stream.")
+                    problem = fixed_problems[entries[cursor]]
+                    # The worker's own draws for this entry, the same for every worker, rank and pass.
+                    rng = example_rng(fixed_share.seed, entries[cursor])
+                    cursor += 1
+                else:
+                    problem = next(problem_iter)
+                    rng = worker_rng
                 if problem.is_placeholder:
                     count_placeholder(placeholder_counts, problem)
                     continue
@@ -539,19 +609,9 @@ def _producer_worker(
                 # alignment the numeric head trains on). Placeholder-style problems
                 # (curated pools) still substitute their carried constants first, so both
                 # problem shapes take the same path.
-                expression = substitute_constants(
-                    list(problem.skeleton), values=list(problem.constants), inplace=False)
-                # The tagged canonical differs STRUCTURALLY from the prefix canonical
-                # (rational literal spellings, negative exponents absorbed into pow,
-                # negation distributed into <sub> sections) -- see
-                # symbolic_data.token_ops.tagged_canonical. np.pi/np.e stay symbolic
-                # tokens; every NUMERIC literal is extracted and spelled by its role.
                 try:
-                    target_expression = tagged_canonical(
-                        simplipy_engine, expression, mode=tagged_canon_mode)
-                    skeleton, literal_values = mask_literals_positional(
-                        simplipy_engine, target_expression, keep_specials=True)
-                    site_numerals = literal_numerals(simplipy_engine, target_expression, keep_specials=True)
+                    expression, target_expression, skeleton, literal_values, site_numerals = write_target(
+                        simplipy_engine, problem, tagged_canon_mode)
                 except NonFiniteExpressionError:
                     # Minted by OUR tagged simplify call (the producer validated the
                     # prefix form finite), so this is candidate-direction semantics:
@@ -565,7 +625,7 @@ def _producer_worker(
                     units_result = apply_units(
                         engine=simplipy_engine, target_tokens=target_expression, literals=literals,
                         x_support=x_support, y_support=y_support, y_encoder=y_encoder, variables=variables,
-                        rng=worker_rng, cfg=units_cfg, is_held_out=held_out_fn)
+                        rng=rng, cfg=units_cfg, is_held_out=held_out_fn)
                     units_counts[units_result.status] += 1
                     units_redraws += units_result.redraws
                     x_support, y_support, y_encoder = (
@@ -594,10 +654,10 @@ def _producer_worker(
                                   if names[int(k)] in variable_set and names[int(k)] not in used_variables]
                         distractors = scale_distractors(
                             x_support=x_support, columns=chosen, variables=variables, used=used_variables,
-                            rng=worker_rng, unit_z=None if units_meta is None else units_meta["z"])
+                            rng=rng, unit_z=None if units_meta is None else units_meta["z"])
                     else:
                         distractors = draw_distractors(
-                            x_support=x_support, variables=variables, used=used_variables, rng=worker_rng,
+                            x_support=x_support, variables=variables, used=used_variables, rng=rng,
                             cfg=distractor_cfg, unit_z=None if units_meta is None else units_meta["z"])
                     kept = distractors.columns
                     for name, zd in distractors.scales.items():   # the same exact rescale on the observed copy
@@ -632,13 +692,13 @@ def _producer_worker(
                 shown = {token for token in skeleton if token in variable_set} | set(kept)
                 visible_columns = [k for k, name in enumerate(variables[:x_support.shape[1]]) if name in shown]
                 if missing_cfg is not None:
-                    missing = draw_missing(x_support.shape[0], x_support.shape[1], visible_columns, worker_rng,
+                    missing = draw_missing(x_support.shape[0], x_support.shape[1], visible_columns, rng,
                                            missing_cfg)
 
                 # Drawn BEFORE the task blocks, so a seeded stream draws in the same order.
                 condition_mask_value: bool | None = None
                 if unconditional_prob > 0.0:
-                    condition_mask_value = draw_condition_mask(worker_rng, unconditional_prob)
+                    condition_mask_value = draw_condition_mask(rng, unconditional_prob)
 
                 n_slots = len(literals)
 
@@ -687,7 +747,7 @@ def _producer_worker(
                     with_complexity = False
                     if complexity_cfg is not None:
                         # One instance draw (prior pinned in the config): stated or absent.
-                        with_complexity = bool(worker_rng.random() < float(complexity_cfg["p_present"]))
+                        with_complexity = bool(rng.random() < float(complexity_cfg["p_present"]))
                     if with_complexity:
                         assert complexity_cfg is not None  # a stated complexity implies the config
                         # mu of the MASKED target (a <constant> prices one symbol unit): the
@@ -700,7 +760,7 @@ def _producer_worker(
                         # mixed by complexity_block.forms (FlashANSRDataset fills it in for every config).
                         forms = complexity_cfg.get("forms") or (
                             {"spread": 1.0} if complexity_cfg.get("spread") is not None else {"exact": 1.0})
-                        form_draw, form = float(worker_rng.random()), None
+                        form_draw, form = float(rng.random()), None
                         for form_name in ("exact", "spread", "bounds"):
                             if form_name in forms:
                                 form = form_name
@@ -718,8 +778,8 @@ def _producer_worker(
                             # mean mu + sigma * eps. sigma -> 0 is the exact statement.
                             spread_cfg = complexity_cfg["spread"]
                             complexity_sigma = float(spread_cfg["median"]) * math.exp(
-                                float(spread_cfg["log_sd"]) * float(worker_rng.standard_normal()))
-                            complexity_stated = float(mu) + complexity_sigma * float(worker_rng.standard_normal())
+                                float(spread_cfg["log_sd"]) * float(rng.standard_normal()))
+                            complexity_stated = float(mu) + complexity_sigma * float(rng.standard_normal())
                             block_tokens = [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPACT_CONSTANT_TOKEN,
                                             COMPLEXITY_END_TOKEN]
                             block_numeric = [float("nan"), complexity_stated, complexity_sigma, float("nan")]
@@ -731,8 +791,8 @@ def _producer_worker(
                             # clipped at 0 (no complexity is negative), so "at most upper" is a range too.
                             bounds_cfg = complexity_cfg["bounds"]
                             half_width = float(bounds_cfg["median"]) * math.exp(
-                                float(bounds_cfg["log_sd"]) * float(worker_rng.standard_normal()))
-                            complexity_low = float(mu) - 2.0 * half_width * float(worker_rng.random())
+                                float(bounds_cfg["log_sd"]) * float(rng.standard_normal()))
+                            complexity_low = float(mu) - 2.0 * half_width * float(rng.random())
                             complexity_high = complexity_low + 2.0 * half_width
                             complexity_low = max(complexity_low, 0.0)
                             block_tokens = [COMPLEXITY_START_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPACT_CONSTANT_TOKEN,
@@ -755,7 +815,7 @@ def _producer_worker(
 
                     if len(prefix_elements) > 1:
                         prefix_elements = [prefix_elements[int(k)]
-                                           for k in worker_rng.permutation(len(prefix_elements))]
+                                           for k in rng.permutation(len(prefix_elements))]
                     # No block follows the expression; the recorded order keeps its "suffix" list for its readers.
                     block_order = {"prefix": [e[0] for e in prefix_elements], "suffix": []}
 
@@ -885,6 +945,8 @@ def _producer_worker(
             payload["n_dropped_nonfinite"] = n_dropped_nonfinite
             # Problems the source could not realize, skipped while filling THIS batch (placeholder_counter_keys).
             payload["placeholder_counts"] = placeholder_counts
+            if fixed_share is not None:
+                payload["indices"] = list(entries)
             payload["worker"] = worker_config.index
             result_queue.put((slot_idx, payload))
     except Exception as exc:  # noqa: BLE001 - a dead worker must not become a silent hang

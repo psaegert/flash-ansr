@@ -36,7 +36,7 @@ _SPEC.loader.exec_module(kit)
 
 
 def make_trainer(config_dir: str, batch_size: int = kit.TRAIN_BATCH, randomness: bool = False,
-                 optimizer: str | None = None) -> Any:
+                 optimizer: str | None = None, val_dataset: str | None = None) -> Any:
     """The golden fixture's small trainer (fp32, constant learning rate) at global batch ``batch_size``; dropout and
     the pre-encoder noise off unless ``randomness``; ``optimizer="AdamW"`` replaces the recipe's AdaMuon. Its
     metrics go to a list, not to W&B."""
@@ -56,7 +56,7 @@ def make_trainer(config_dir: str, batch_size: int = kit.TRAIN_BATCH, randomness:
         raise ValueError(optimizer)
     config["batch_size"] = batch_size
     config["train_dataset"] = os.path.join(config_dir, "dataset_train.yaml")
-    config["val_dataset"] = os.path.join(config_dir, "dataset_val.yaml")
+    config["val_dataset"] = val_dataset or os.path.join(config_dir, "dataset_val.yaml")
     config["num_workers"] = 1
     config["validate_num_workers"] = 1
     os.environ["FLASH_ANSR_AMP_DTYPE"] = "fp32"
@@ -286,9 +286,33 @@ def scenario_streams(options: dict[str, Any], rank: int, world_size: int) -> dic
     return {"train": train, "val": val}
 
 
+def scenario_fixed_val(options: dict[str, Any], rank: int, world_size: int) -> dict[str, Any]:
+    """Two validation passes over the fixed set ``val_dataset`` names, ``workers`` workers per rank, batches of
+    ``batch_size``: each pass's per-example record and logged metrics; the second pass's record is also written to
+    ``out_dir`` (rank 0)."""
+    trainer = make_trainer(options["config_dir"], val_dataset=options["val_dataset"])
+    trainer.validate_num_workers = options["workers"]
+    logged: list[dict[str, float]] = []
+
+    def capture(step: int, val_ce_loss: float, extra: dict[str, float] | None = None) -> None:
+        logged.append({"val_ce_loss": float(val_ce_loss), **{k: float(v) for k, v in (extra or {}).items()}})
+
+    trainer._log_validation_metrics = capture
+    trainer._setup_training_state("cpu", verbose=False)
+    records = []
+    try:
+        for step in (1, 2):
+            trainer._val_record_directory = options["out_dir"] if step == 2 else None
+            trainer._validate_step(step, None, options["batch_size"], verbose=False)
+            records.append({key: value.copy() for key, value in trainer.last_val_per_example.items()})
+    finally:
+        trainer._release_datasets()
+    return {"records": records, "logged": logged}
+
+
 SCENARIOS = {"step": scenario_step, "newton_schulz": scenario_newton_schulz, "save": scenario_save,
              "resume": scenario_resume, "validate": scenario_validate, "draws": scenario_draws,
-             "streams": scenario_streams}
+             "streams": scenario_streams, "fixed_val": scenario_fixed_val}
 
 
 def main() -> None:

@@ -7,7 +7,7 @@ safetensors
 scikit-learn>=1.0
 scipy>=1.7
 simplipy>=0.16,<0.17
-symbolic-data>=0.21,<0.22
+symbolic-data>=0.21.1,<0.22
 torch>=2.0
 torch_optimizer
 tqdm
