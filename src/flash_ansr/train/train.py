@@ -1460,7 +1460,9 @@ class Trainer:
         avg_val_ce_loss = float(val_ce_sum) / n_tokens if n_tokens > 0 else 0.0
 
         outlier_metrics: dict[str, float] | None = None
-        if val_task_ce_sums:
+        # The twins of the training step's per-task and split curves, each logged whenever it has tokens (as on the
+        # training side, where the split curves do not wait for task segments).
+        if val_task_ce_sums or val_split_ce_sums:
             outlier_metrics = {f"val_ce_{name}": ce_sum / count
                                for name, (ce_sum, count) in val_task_ce_sums.items()}
             outlier_metrics.update({f"ce_split/val/{name}": ce_sum / count

@@ -223,6 +223,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **The split validation curves (`ce_split/val/...`) are logged without task blocks too**, like their training
+  twins (`ce_split/train/...`). They were logged only when the batches carried task segments, so a run without task
+  blocks logged `ce_split/train/expression/anchor` with no validation twin.
 - **A data worker's own error reaches the training loop.** A worker that failed reported its exception on the result
   queue, and the consumer then failed on the missing `metadata` key instead. The consumer now raises the worker's
   message and traceback.
