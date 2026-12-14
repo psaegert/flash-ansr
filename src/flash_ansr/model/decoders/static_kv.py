@@ -1,4 +1,4 @@
-"""Static-shape, position-indexed KV cache for the row-refill decode.
+"""Static-shape, position-indexed KV cache for the row-refill decode, and the CUDA graphs of its step.
 
 The default incremental decode (`use_cache=True`) GROWS the self-attention cache by `torch.cat` every
 step and SHRINKS the batch to active rows by `index` gather -- both are dynamic shapes that (a) cost
@@ -15,13 +15,15 @@ static encoder memory) are computed once and reused.
 
 A step covers the cache's LEADING rows: all of them until the queue of draws is empty, then (once enough draws have
 ended) only the rows still holding a draw, which :meth:`StaticKVCache.compact` moves to the front. Its buffers never
-move.
+move, so :class:`StepGraphs` can record a step as a CUDA graph and replay it.
 
 Scope: the deployed decoder configuration only -- pre-norm, RoPE on self-attention. The
 static decode is gated by the model-config capability check. Quality bar = logits-allclose to
 the dynamic cat-grow path at atol 1e-5.
 """
 from __future__ import annotations
+
+from typing import Callable
 
 import torch
 
@@ -103,3 +105,44 @@ class StaticKVCache:
     def write_index(self, positions: torch.Tensor) -> torch.Tensor:
         """The scatter index `(batch, n_heads, 1, head_dim)` that writes each row's new K/V at its position."""
         return positions.view(-1, 1, 1, 1).expand(-1, self.n_heads, 1, self.head_dim)
+
+
+class StepGraphs:
+    """CUDA graphs of one decode step, captured during one decode call: one graph per step shape.
+
+    ``step(rows, live)`` must do device work only (no host sync, no host state) on buffers that stay where they are
+    for the whole call, reading its inputs from them and writing its results into them; its two arguments set its
+    shapes. A shape runs eagerly the first time it comes up, which also warms it up (library handles, kernel
+    choices, the autocast cache of cast weights, so that cache is never filled inside a graph). The second time it
+    is captured, and from then on its graph is replayed. A shape that comes up once costs no capture.
+
+    The graphs share one memory pool: a step's temporaries are dead once it ends, and steps never run concurrently,
+    so the pool holds the largest step's temporaries, not their sum. The random numbers of a replay come from the
+    default CUDA generator, which every capture registers: each replay draws new ones, as an eager step would. Drop
+    the object to free the graphs.
+    """
+
+    def __init__(self, step: Callable[[int, int], None]) -> None:
+        self._step = step
+        self._seen: set[tuple[int, int]] = set()
+        self._graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
+        self._pool = torch.cuda.graph_pool_handle()
+
+    def __call__(self, rows: int, live: int) -> None:
+        key = (rows, live)
+        graph = self._graphs.get(key)
+        if graph is None:
+            if key not in self._seen:
+                self._seen.add(key)
+                self._step(rows, live)
+                return
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self._pool):
+                self._step(rows, live)
+            self._graphs[key] = graph
+        graph.replay()
+
+    @property
+    def captured(self) -> int:
+        """How many graphs this call captured."""
+        return len(self._graphs)

@@ -8,7 +8,8 @@ Neither may change a token. The gates:
   refilled row whose slots past its position still hold the previous draw's K/V, and a compacted width (CUDA);
 * greedy decoding through the tail gives the dynamic path's tokens and scores, for one shared encoder memory and
   for one memory per draw, on the CPU (eager) and on CUDA (graphs), with more draws than rows;
-* every score is the teacher-forced log-likelihood of its draw when the tail shrinks several times.
+* every score is the teacher-forced log-likelihood of its draw when the tail shrinks several times;
+* under bf16 autocast and the same seed, the decode with graphs gives the very draws of the decode without (CUDA).
 """
 import copy
 
@@ -18,7 +19,7 @@ import torch
 
 from flash_ansr import get_path
 from flash_ansr.model import flash_ansr_model as fam
-from flash_ansr.model.decoders.static_kv import StaticKVCache
+from flash_ansr.model.decoders.static_kv import StaticKVCache, StepGraphs
 from flash_ansr.model.flash_ansr_model import FlashANSRModel
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils.config_io import load_config
@@ -55,6 +56,20 @@ def compactions(monkeypatch):  # type: ignore[no-untyped-def]
 
     monkeypatch.setattr(StaticKVCache, "compact", spy)
     return kept
+
+
+@pytest.fixture
+def graphs(monkeypatch):  # type: ignore[no-untyped-def]
+    """Every StepGraphs object a decode creates."""
+    made: list[StepGraphs] = []
+
+    class Recording(StepGraphs):
+        def __init__(self, step):  # type: ignore[no-untyped-def]
+            super().__init__(step)
+            made.append(self)
+
+    monkeypatch.setattr(fam, "StepGraphs", Recording)
+    return made
 
 
 def _memory(model, n: int, seed: int, device: str = "cpu") -> torch.Tensor:  # type: ignore[no-untyped-def]
@@ -156,3 +171,112 @@ def test_scores_are_teacher_forced_through_the_tail(  # type: ignore[no-untyped-
             assert abs(score - expected) < 1e-4, (score, expected)
 
 
+@CUDA
+def test_graph_step_matches_the_eager_step_and_the_dynamic_path(model, tokenizer) -> None:  # type: ignore[no-untyped-def]
+    """Gate a. Two caches step the same rows, one through StepGraphs (captured at a shape's second step, replayed
+    after), one eagerly. Row 0 takes a shorter draft at step 9 (its slots past the new position hold the first
+    draft's K/V); at step 13 only rows 0 and 2 hold a draft and move to the front of a 2-row step. The slots read are
+    the furthest position rounded up to 16, so the shapes repeat and a graph recorded for fewer slots must not serve
+    a step that needs more."""
+    dev = torch.device("cuda")
+    gpu = copy.deepcopy(model).to(dev)
+    prefix, numeric = gpu.complexity_prefix(mu=7)
+    P, pad = len(prefix), tokenizer['<pad>']
+    memory = _memory(model, 1, seed=1, device="cuda")
+    gen = torch.Generator().manual_seed(2)
+    drafts = [torch.randint(30, len(tokenizer), (n,), generator=gen).tolist() for n in (9, 4, 20, 6, 12)]
+    schedule = [(0, 0, 0), (3, 0, 9), (1, 1, 2), (2, 2, 0), (4, 3, 1)]   # (draft, row, start step)
+    max_len, rows, compact_at = 48, 4, 13
+    num = torch.tensor([numeric], dtype=NUMERIC_DTYPE, device=dev).unsqueeze(-1)
+    with torch.no_grad():
+        _, past = gpu.forward(torch.tensor([prefix], device=dev), None, memory=memory, use_cache=True, input_num=num)
+        attn = gpu.decoder.layers[0].self_attention
+        caches = {}
+        for mode in ("graph", "eager"):
+            caches[mode] = StaticKVCache(n_layers=len(gpu.decoder.layers), batch=rows, n_heads=attn.n_heads,
+                                         head_dim=attn.head_dim, max_len=max_len, device=dev, dtype=past[0][0][0].dtype)
+            caches[mode].seed_rows(torch.arange(rows, device=dev), past)
+        tokens = torch.full((rows, 1), pad, device=dev)
+        positions = torch.full((rows,), P, device=dev)
+        outs = {mode: torch.zeros(rows, len(tokenizer), device=dev) for mode in caches}
+
+        def stepper(mode):  # type: ignore[no-untyped-def]
+            def step(width: int, live: int) -> None:
+                logits = gpu.forward_static(tokens[:width], None, memory, caches[mode], positions[:width], live)
+                outs[mode][:width].copy_(logits[:, -1])
+            return step
+
+        graph_step, eager_step = StepGraphs(stepper("graph")), stepper("eager")
+        row_of = {d: r for d, r, _ in schedule}
+        width, compared, shapes = rows, 0, set()
+        for step in range(20):
+            held = {d: step - s for d, _, s in schedule if 0 <= step - s < len(drafts[d])}   # draft -> index
+            if step == compact_at:
+                keep = sorted(row_of[d] for d in held)
+                assert len(keep) == 2
+                for cache in caches.values():
+                    cache.compact(torch.tensor(keep, device=dev), slots=P + step)
+                row_of = {d: keep.index(row_of[d]) for d in held}
+                width = 2
+            tok = [pad] * width
+            pos = [P] * width
+            for d, k in held.items():
+                tok[row_of[d]], pos[row_of[d]] = drafts[d][k], P + k
+            tokens[:width, 0] = torch.tensor(tok)
+            positions[:width] = torch.tensor(pos)
+            live = 16 * -(-(max(pos) + 1) // 16)
+            shapes.add((width, live))
+            graph_step(width, live)
+            eager_step(width, live)
+            for d, k in held.items():
+                r = row_of[d]
+                ids = torch.tensor([prefix + drafts[d][:k + 1]], device=dev)
+                tf_num = torch.tensor([numeric + [float('nan')] * (k + 1)], dtype=NUMERIC_DTYPE, device=dev).unsqueeze(-1)
+                ref = gpu.forward(ids, None, input_num=tf_num, memory=memory)[0, -1]
+                assert (outs["graph"][r] - outs["eager"][r]).abs().max().item() < 1e-5, f"step {step} draft {d}"
+                err = (outs["graph"][r] - ref).abs().max().item()
+                assert err < 1e-5, f"step {step} draft {d}: max |dlogit| {err:.2e}"
+                compared += 1
+    assert compared == sum(len(d) for d in drafts)
+    assert shapes == {(4, 16), (4, 32), (2, 32)} and graph_step.captured == 3
+
+
+@CUDA
+def test_greedy_with_step_graphs_matches_the_dynamic_path(model, tokenizer, compactions, graphs) -> None:  # type: ignore[no-untyped-def]
+    """Gate b on CUDA, fp32: the decode runs its steps as graphs and shrinks its tail, for one shared memory and one
+    memory per draw; the tokens and scores are the dynamic path's."""
+    static, static_scores, dynamic, dynamic_scores = _greedy_one_memory(model, "cuda")
+    assert compactions == [26] and graphs and all(g.captured for g in graphs)
+    assert static == dynamic
+    np.testing.assert_allclose(static_scores, dynamic_scores, atol=1e-4)
+    compactions.clear()
+    graphs.clear()
+    static, static_scores, dynamic, dynamic_scores = _greedy_memory_per_draw(model, tokenizer, "cuda", draws=150, rows=64)
+    assert compactions and graphs and all(g.captured for g in graphs)
+    assert static == dynamic
+    np.testing.assert_allclose(static_scores, dynamic_scores, atol=1e-4)
+
+
+@CUDA
+@pytest.mark.parametrize("top_k, temperature", [(0, 1.0), (8, 0.8)])
+def test_step_graphs_reproduce_the_eager_draws_in_bf16(model, tokenizer, graphs, monkeypatch,  # type: ignore[no-untyped-def]
+                                                       top_k, temperature) -> None:
+    """Under bf16 autocast, as deployed, and the same seed, the decode with step graphs gives the very draws and
+    scores of the same decode with every step eager: a replay draws its noise from the default generator, advanced
+    as the eager step advances it, and runs the eager step's kernels on the autocast cache's weights."""
+    m = _eos_biased(model, tokenizer, 1.0)
+    prefix, numeric = m.complexity_prefix(mu=7)
+    memory = _memory(m, 1, seed=5, device="cuda")
+    m = m.to("cuda")
+    results = []
+    for step_graphs in (fam.StepGraphs, lambda step: step):
+        monkeypatch.setattr(fam, "StepGraphs", step_graphs)
+        torch.manual_seed(11)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            results.append(m.sample_top_kp(
+                memory, draws=300, batch_size=128, top_k=top_k, temperature=temperature, max_len=40, return_raw=True,
+                initial_tokens=prefix, input_num=numeric, memory=memory, static_decode=True))
+    assert len(graphs) == 1 and graphs[0].captured >= 2
+    (graph_seqs, graph_scores), (eager_seqs, eager_scores) = results
+    assert graph_seqs == eager_seqs
+    assert graph_scores == eager_scores

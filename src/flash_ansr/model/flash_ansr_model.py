@@ -24,7 +24,7 @@ from flash_ansr.model.pre_encoder import IEEE754PreEncoder
 from flash_ansr.preprocessing import FlashANSRPreprocessor, PromptPrefix
 from flash_ansr.model.encoders import SetTransformer
 from flash_ansr.model.decoders import TransformerDecoder
-from flash_ansr.model.decoders.static_kv import StaticKVCache
+from flash_ansr.model.decoders.static_kv import StaticKVCache, StepGraphs
 from flash_ansr.utils.generation import validate_simplify
 
 
@@ -162,8 +162,11 @@ NULL_MEMORY_INIT_SEED = 0
 _GUARD_OVERHEAD = 2.0
 
 # The static decode's self-attention reads only the slots [0, live) that hold some row's tokens; live is rounded up to
-# a multiple of this, so a step's shapes repeat (and a CUDA graph per bucket could replay them).
+# a multiple of _LIVE_SLOT_BUCKET, so a step's shapes repeat and a CUDA graph per shape can replay them. At fewer than
+# _LIVE_BUCKET_ROWS rows the multiple grows as the rows shrink (32 x 128 // rows slots), so a step never reads more than
+# about 32 x 128 slot-rows past what it needs, and few-row steps, where a graph pays most, come in fewer shapes.
 _LIVE_SLOT_BUCKET = 32
+_LIVE_BUCKET_ROWS = 128
 
 # Once the queue of draws is empty, the static decode steps only the rows still holding a draw, rounded up to a power
 # of two, but never fewer rows than this: below it a step costs about the same at any row count.
@@ -1129,13 +1132,16 @@ class FlashANSRModel(nn.Module):
         one draw at a time, at its own position. When a draw ends (``<eos>``, or ``max_len`` reached), its row
         takes the next draw from the queue and starts again after the prompt prefix. So the decode takes about
         (sum of the draw lengths) / rows steps, instead of running each chunk of rows until its longest draw
-        ends. Every step is one full-width ``forward_static``: each row writes its new K/V in place at its own
-        position (no ``torch.cat`` grow, no active-row gather), and self-attention reads only the slots up to
-        the furthest row's position.
+        ends. Every step is one ``forward_static`` of a fixed number of rows: each row writes its new K/V in
+        place at its own position (no ``torch.cat`` grow, no active-row gather), and self-attention reads only
+        the slots up to the furthest row's position.
 
         The host looks at the rows once every ``check_every`` steps (one device sync): it collects the draws
         that ended and refills their rows. In between, a row whose draw has ended writes nothing and adds
-        nothing to its score, so the output equals a loop that stopped the draw at its ``<eos>``.
+        nothing to its score, so the output equals a loop that stopped the draw at its ``<eos>``. Once the
+        queue is empty, a check may move the rows still holding a draw to the front and step only those (at
+        least halving the rows each time; see ``_decode_refill``). On CUDA each step shape is recorded once as
+        a CUDA graph and replayed; the tokens are the same as without graphs.
 
         Each token is drawn by the Gumbel-max race, argmax(shaped logits + Gumbel noise), from the logits
         shaped by top-k, temperature and top-p exactly as the dynamic path shapes them. That is the same
@@ -1237,8 +1243,9 @@ class FlashANSRModel(nn.Module):
         and the steps cover only those rows. Each such move at least halves the width, so there are at most
         log2(rows / _TAIL_MIN_ROWS) + 1 of them, and together they copy at most the cache's own size.
 
-        A step is ``decode_step``, which samples, records and feeds every row's token in place in the buffers
-        below."""
+        On CUDA the step is a graph: :class:`StepGraphs` captures each step shape (width, slots read) the second
+        time it comes up and replays it from then on. Elsewhere the step runs eagerly. Both run the same
+        ``decode_step``, which samples, records and feeds every row's token in place in the buffers below."""
         device = memory.device
         draws = sequences.shape[0]
         eos_token = self.tokenizer['<eos>']
@@ -1354,6 +1361,8 @@ class FlashANSRModel(nn.Module):
             logits.copy_(logits_full[:, -1, :])
             pos += live
 
+        run_step = StepGraphs(decode_step) if device.type == 'cuda' else decode_step
+
         # Host state: the draw each row holds (-1: none) and the step at which it took it.
         row_draw = np.arange(rows)
         row_start = np.zeros(rows, dtype=np.int64)
@@ -1400,7 +1409,8 @@ class FlashANSRModel(nn.Module):
                 if next_draw == draws and narrow < width:
                     # The queue is empty, so no row takes a draw again: move the rows still holding one to the front
                     # (their K/V up to the furthest slot written, their tokens, positions, scores and next logits)
-                    # and step only the leading `narrow` rows. The rows after them hold no draw.
+                    # and step only the leading `narrow` rows. The rows after them hold no draw; marking them ended
+                    # keeps `ended` true of every row without one (else a stale copy of a moved row decodes on).
                     keep = torch.from_numpy(holding).to(device)
                     cache.compact(keep, slots=min(max_len, prefix_length + step - live_from))
                     for buf in (next_logits, row_tokens, position, row_score, ended):
@@ -1423,8 +1433,12 @@ class FlashANSRModel(nn.Module):
                             f"WSL2/unified memory this spills to system RAM (~28x slower) instead of OOM. "
                             f"Pass a smaller batch_size or static_decode=False.")
 
-            live_slots = min(max_len, -(-(prefix_length + step - live_from + 1) // _LIVE_SLOT_BUCKET) * _LIVE_SLOT_BUCKET)
-            decode_step(width, live_slots)
+            # Self-attention reads the slots up to the furthest row's position, rounded up to a multiple of
+            # _LIVE_SLOT_BUCKET slots -- of more at fewer than _LIVE_BUCKET_ROWS rows, where extra slots cost little
+            # and fewer step shapes mean fewer graphs to capture.
+            bucket = _LIVE_SLOT_BUCKET * max(1, _LIVE_BUCKET_ROWS // width)
+            live_slots = min(max_len, -(-(prefix_length + step - live_from + 1) // bucket) * bucket)
+            run_step(width, live_slots)
             step += 1
         pbar.close()
 
