@@ -3,6 +3,7 @@ import os
 import warnings
 from typing import Any, Callable, Literal, Tuple, TypeAlias, cast
 
+import numpy as np
 import torch
 
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
@@ -139,6 +140,10 @@ NULL_MEMORY_INIT_SEED = 0
 # under-estimate. At 2.0 the guard passes the validated static b256 but trips b384+ (the measured spill
 # onset) -- tighter than the cap, looser than reality, exactly a backstop.
 _GUARD_OVERHEAD = 2.0
+
+# The static decode's self-attention reads only the slots [0, live) that hold some row's tokens; live is rounded up to
+# a multiple of this, so a step's shapes repeat (and a CUDA graph per bucket could replay them).
+_LIVE_SLOT_BUCKET = 32
 
 
 class FlashANSRModel(nn.Module):
@@ -647,12 +652,14 @@ class FlashANSRModel(nn.Module):
         input_num: torch.Tensor | None,
         memory: torch.Tensor,
         static_cache: StaticKVCache,
-        position: "int | torch.Tensor",
+        positions: torch.Tensor,
+        live: int,
     ) -> torch.Tensor:
-        """Static-shape (graph-capturable) single-token decode step. Mirrors ``forward`` (numeric
-        embedding routing identical) but the decoder writes K/V into ``static_cache`` at ``position``
-        and reads the full buffer under a causal mask, instead of the dynamic cat-grow path. Returns
-        logits only (the cache is mutated in place). ``position`` is the token's index (see static_kv.py)."""
+        """Static-shape single-token decode step, each row at its own position. Mirrors ``forward`` (numeric
+        embedding routing identical) but the decoder writes K/V into ``static_cache`` at ``positions`` (one
+        absolute slot per row) and self-attention reads the slots [0, ``live``) under a per-row causal mask,
+        instead of the dynamic cat-grow path. Returns logits only (the cache is mutated in place). See
+        static_kv.py."""
         self.memory = memory
         if input_num is not None:
             input_num_pre_encodings = self.pre_encoder_numeric_tokens(input_num)
@@ -668,7 +675,7 @@ class FlashANSRModel(nn.Module):
         else:
             numeric_embeddings = None
 
-        decoder_output = self.decoder.forward_static(input_tokens, self.memory, numeric_embeddings, static_cache, position)
+        decoder_output = self.decoder.forward_static(input_tokens, self.memory, numeric_embeddings, static_cache, positions, live)
         return self._logits(decoder_output)
 
     def complexity_prefix(self, mu: "float | int | None" = None, *,
@@ -858,7 +865,7 @@ class FlashANSRModel(nn.Module):
         # entirely, so a guard only in `_postprocess_sampled` would let the request through.
         simplify = validate_simplify(simplify)
 
-        # Static-shape, position-indexed-KV decode (Stage 1b): route to the chunk-major static loop.
+        # Static-shape, position-indexed-KV decode: route to the row-refill static loop.
         # `static_decode` is tri-state: None -> the deployed default for capable models, True/False explicit
         # (resolved + capability-gated by `_resolve_static_decode`; unsupported True -> warn + dynamic).
         # Direct callers needing the dynamic path's activation hooks (recorder/interventions) pass False.
@@ -1101,29 +1108,39 @@ class FlashANSRModel(nn.Module):
         unique: bool = True,
         verbose: bool = False,
         return_raw: bool = False,
-        early_stop_every: int = 1,
+        check_every: int = 8,
         *,
         prompt_prefix: PromptPrefix | None = None,
         initial_tokens: list[int] | None = None,
         input_num: list[float] | None = None,
         memory: torch.Tensor | None = None,
     ) -> tuple[list[list[int]], list[float], list[bool]] | tuple[list[list[int]], list[float]]:
-        """Static-shape, position-indexed-KV variant of ``sample_top_kp`` (Stage 1b).
+        """Static-shape, position-indexed-KV variant of ``sample_top_kp``: a row-refill decode.
 
-        CHUNK-major (vs the dynamic path's step-major): each chunk of ``batch_size`` candidates runs the
-        full decode at FIXED width with a per-chunk ``StaticKVCache`` -- in-place K/V writes at
-        ``position`` (no ``torch.cat`` grow, no active-row gather). The per-step forward is
-        ``forward_static``; sampling is eager on the ACTIVE subset (finished rows kept full-width but
-        never sampled/overwritten -- avoids the finished-row-corruption footgun). Prefill stays dynamic,
-        then ``seed_from_dynamic``.
+        A fixed set of ``min(batch_size, draws)`` rows works through a queue of ``draws`` draws. Each row holds
+        one draw at a time, at its own position. When a draw ends (``<eos>``, or ``max_len`` reached), its row
+        takes the next draw from the queue and starts again after the prompt prefix. So the decode takes about
+        (sum of the draw lengths) / rows steps, instead of running each chunk of rows until its longest draw
+        ends. Every step is one full-width ``forward_static``: each row writes its new K/V in place at its own
+        position (no ``torch.cat`` grow, no active-row gather), and self-attention reads only the slots up to
+        the furthest row's position.
 
-        Quality bar = the ``gate_overlap`` pinned-seed FLOOR, NOT bit-identity: full-width + active-subset
-        sampling shifts the RNG trajectory vs serial's shrinking batch (greedy/top_k=1 IS bit-identical --
-        argmax of per-row-independent logits -- which is the cheapest loop-wiring falsifier). Deployed
-        Deployed configuration only: pre-norm, RoPE-self (cross-RoPE still asserted off).
+        The host looks at the rows once every ``check_every`` steps (one device sync): it collects the draws
+        that ended and refills their rows. In between, a row whose draw has ended writes nothing and adds
+        nothing to its score, so the output equals a loop that stopped the draw at its ``<eos>``.
 
-        ``early_stop_every``: check ``all-finished`` every K steps (K=1 mirrors the dynamic path's
-        per-step sync for an apples-to-apples Stage-1b measurement; Stage 2 bumps it for the graph).
+        Each token is drawn by the Gumbel-max race, argmax(shaped logits + Gumbel noise), from the logits
+        shaped by top-k, temperature and top-p exactly as the dynamic path shapes them. That is the same
+        categorical distribution ``torch.multinomial`` draws from, without a host sync. The score is the RAW
+        log-softmax of the sampled token, before any shaping, as in the dynamic path.
+
+        Draws are i.i.d.: the draw at output index i follows the same distribution as the dynamic path's, but
+        under the same seed it is a different draw, because the random stream and the order in which draws end
+        differ. Greedy decoding (``top_k=1``) gives the same tokens.
+
+        ``memory`` of batch 1 is shared by every draw (one prefill serves every row); a ``memory`` of batch
+        ``draws`` gives each draw its own (a prefill per refill). Deployed decoder configuration only: pre-norm,
+        RoPE on self-attention (``supports_static_decode``).
         """
         simplify = validate_simplify(simplify)
         global STATIC_DECODE_CALL_COUNT
@@ -1142,9 +1159,6 @@ class FlashANSRModel(nn.Module):
                 f"max_len {max_len} exceeds the decoder's max_seq_len {rope_limit}; the static "
                 f"decode indexes the RoPE table by absolute position and cannot extrapolate.")
 
-        block0 = self.decoder.layers[0]
-
-        # --- 1. init (mirrors sample_top_kp) ---
         base_tokens, base_input_num = self._resolve_generation_prefix(
             prompt_prefix=prompt_prefix, initial_tokens=initial_tokens, input_num=input_num)
         prefix_length = len(base_tokens)
@@ -1153,14 +1167,12 @@ class FlashANSRModel(nn.Module):
         if prefix_length == 0:
             raise ValueError("static decode requires a non-empty prefix (dynamic prefill seeds the cache).")
 
-        sequences = torch.full((draws, max_len), self.tokenizer['<pad>'], device=device, dtype=torch.long)
-        sequences[:, :prefix_length] = torch.tensor(base_tokens, device=device, dtype=torch.long)
-        scores = torch.zeros(draws, device=device, dtype=torch.float)
-        is_finished = torch.zeros(draws, device=device, dtype=torch.bool)
+        # The output lives on the host: the check that finds a draw ended copies it out.
+        sequences = torch.full((draws, max_len), self.tokenizer['<pad>'], dtype=torch.long)
+        sequences[:, :prefix_length] = torch.tensor(base_tokens, dtype=torch.long)
+        scores = torch.zeros(draws, dtype=torch.float)
 
         eos_token = self.tokenizer['<eos>']
-        if base_tokens[-1] == eos_token:
-            is_finished[:] = True
 
         if memory is None:
             memory = self._create_memory(data)
@@ -1172,157 +1184,16 @@ class FlashANSRModel(nn.Module):
             numeric_template = torch.full((max_len,), float('nan'), device=device, dtype=NUMERIC_DTYPE)
             numeric_template[:len(base_input_num)] = torch.tensor(base_input_num, device=device, dtype=NUMERIC_DTYPE)
 
-        n_heads = block0.self_attention.n_heads
-        head_dim = block0.self_attention.head_dim
-        n_layers = len(self.decoder.layers)
+        # Nothing to sample when the prefix already ends every draw (<eos>) or fills max_len.
+        if draws > 0 and base_tokens[-1] != eos_token and prefix_length < max_len:
+            with torch.no_grad():
+                self._decode_refill(
+                    sequences, scores, memory, numeric_template, prefix_length, max_len=max_len,
+                    rows=min(int(batch_size), draws), top_k=top_k, top_p=top_p, temperature=temperature,
+                    check_every=check_every, verbose=verbose)
 
-        # Runtime VRAM spill-guard (WSL2/unified memory has NO clean OOM: an over-budget batch spills to
-        # system RAM and runs ~28x slower -- measured). The auto chunk size is picked conservatively, so
-        # this is a BACKSTOP for an explicit oversized batch_size: after the FIRST chunk, if this decode's
-        # live working set climbs past _VRAM_GUARD_FRACTION of physical VRAM, raise loudly rather than
-        # crawl. Use max_memory_ALLOCATED (live tensors), NOT reserved: the caching-allocator RESERVED pool
-        # is a process-global high-water that a PRIOR run (e.g. a wide dynamic decode) can leave inflated
-        # and never release, which would false-trip the guard on an innocent later static call. reset the
-        # allocated peak here so it reflects THIS decode (resident + the static transient).
-        _guard = None
-        if device.type == 'cuda':
-            try:
-                # Budget = what this process can still allocate without spilling = physical FREE + its own
-                # REUSABLE held pool (reserved - allocated). Using free alone would under-budget on a card
-                # whose allocator pool already grew; using total would over-budget on a SHARED card.
-                _free0 = torch.cuda.mem_get_info(device)[0]
-                _alloc0 = torch.cuda.memory_allocated(device)
-                _avail = _free0 + (torch.cuda.memory_reserved(device) - _alloc0)
-                # Pre-flight: reject a grossly oversized FIRST chunk BEFORE running it. Use the ACTUAL first
-                # chunk width min(batch_size, draws) (the single-shot arm passes batch_size>=draws but
-                # runs only `draws` rows). Pad per-row with _GUARD_OVERHEAD (LARGER than the cap's 1.6 ->
-                # an independent backstop). decoder_max_seq_len + fp32 (4 B): the deployed path is fp32; under
-                # half/autocast this over-projects (safe). The auto cap (0.7 of avail) stays well under this.
-                _chunk0 = min(int(batch_size), int(draws))
-                _per_row = 2 * n_layers * n_heads * head_dim * self.decoder_max_seq_len * 4 * _GUARD_OVERHEAD
-                if _chunk0 * _per_row > _VRAM_GUARD_FRACTION * _avail:
-                    raise RuntimeError(
-                        f"static decode batch={_chunk0} projected {_chunk0 * _per_row / 1024**3:.1f} GB > "
-                        f"{_VRAM_GUARD_FRACTION:.0%} of {_avail / 1024**3:.1f} GB available VRAM; reduce "
-                        f"batch_size or set static_decode=False (WSL2 would spill to system RAM, ~28x slower).")
-                torch.cuda.reset_peak_memory_stats(device)
-                _guard = (_avail, _alloc0)
-            except RuntimeError:
-                raise
-            except Exception:
-                _guard = None
-
-        # --- 2. chunk-major static generation loop ---
-        with torch.no_grad():
-            pbar = tqdm(total=draws, disable=not verbose, desc="Generating tokens (static)", smoothing=0.0)
-            # Every chunk shares the memory and the token prefix: prefill once per problem, seed each
-            # chunk's static cache from the broadcast (see _shared_prefill).
-            shared: tuple[torch.Tensor, list] | None = None
-            if memory.shape[0] == 1 and draws > 1:
-                shared = self._shared_prefill(
-                    sequences[:2, :prefix_length],
-                    None if numeric_template is None else numeric_template[:prefix_length].unsqueeze(0).expand(2, -1).unsqueeze(-1),
-                    memory)
-            for chunk_start in range(0, draws, batch_size):
-                chunk_stop = min(chunk_start + batch_size, draws)
-                rows = slice(chunk_start, chunk_stop)
-                bsz = chunk_stop - chunk_start
-                mem_chunk = memory if memory.shape[0] == 1 else memory[rows]
-
-                # dynamic prefill for this chunk seeds the static cache
-                if shared is not None:
-                    logits_pre, prefill_cache = self._expand_prefill(shared[0], shared[1], bsz)
-                else:
-                    prefix_ids = sequences[rows, :prefix_length]
-                    if numeric_template is not None:
-                        prefill_num = numeric_template[:prefix_length].unsqueeze(0).expand(bsz, -1).unsqueeze(-1)
-                    else:
-                        prefill_num = None
-                    logits_pre, prefill_cache = self.forward(
-                        prefix_ids, None, input_num=prefill_num, memory=mem_chunk, use_cache=True)
-
-                static_cache = StaticKVCache(
-                    n_layers=n_layers, batch=bsz, n_heads=n_heads, head_dim=head_dim,
-                    # the K/V's own dtype, not the logits': the head runs in fp32 while the
-                    # layers write bf16 K/V under autocast, which an fp32 buffer would store at twice the memory
-                    max_len=max_len, device=device, dtype=prefill_cache[0][0][0].dtype)
-                static_cache.seed_from_dynamic(prefill_cache)
-                del prefill_cache
-
-                next_logits = logits_pre[:, -1, :]              # predicts slot `prefix_length`
-                chunk_finished = is_finished[rows].clone()      # local (bsz,) finished flags
-
-                for current_length in range(prefix_length, max_len):
-                    if (current_length - prefix_length) % early_stop_every == 0 and bool(chunk_finished.all()):
-                        break
-                    active = (~chunk_finished).nonzero(as_tuple=True)[0]
-                    if active.numel() == 0:
-                        break
-
-                    global_active = active + chunk_start
-
-                    # sample on the ACTIVE subset (eager); score from the RAW (pre-mask) distribution
-                    active_logits = next_logits.index_select(0, active)            # (n_active, vocab)
-                    original_scores = torch.log_softmax(active_logits, dim=-1)     # BEFORE top_k/p/temp
-
-                    work = active_logits
-                    if top_k > 0:
-                        top_k_val = min(top_k, work.size(-1))
-                        ignore = work < torch.topk(work, top_k_val, dim=1)[0][..., -1, None]
-                        work = work.masked_fill(ignore, -float('inf'))
-                    if temperature != 1.0:
-                        work = work / temperature
-                    if top_p < 1.0:
-                        sorted_logits, sorted_indices = torch.sort(work, descending=True)
-                        cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-                        sorted_to_remove = cumulative_probs > top_p
-                        sorted_to_remove[..., 1:] = sorted_to_remove[..., :-1].clone()
-                        sorted_to_remove[..., 0] = 0
-                        indices_to_remove = sorted_to_remove.scatter(1, sorted_indices, sorted_to_remove)
-                        work = work.masked_fill(indices_to_remove, -float('inf'))
-
-                    probs = torch.softmax(work, dim=-1)
-                    sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)   # (n_active,)
-
-                    sequences[global_active, current_length] = sampled
-                    scores[global_active] += torch.gather(original_scores, 1, sampled.unsqueeze(-1)).squeeze(-1)
-                    chunk_finished[active] |= (sampled == eos_token)
-
-                    if current_length == max_len - 1:
-                        break  # last slot filled; no further forward needed
-
-                    # full-width static forward of the just-written token (finished rows feed <pad>, K/V
-                    # written but never read -- masked out of `active` next step)
-                    token_full = sequences[rows, current_length].unsqueeze(-1)   # (bsz, 1)
-                    if numeric_template is not None:
-                        num_step = numeric_template[current_length].expand(bsz).reshape(bsz, 1, 1)
-                    else:
-                        num_step = None
-
-                    logits_full = self.forward_static(token_full, num_step, mem_chunk, static_cache,
-                                                      position=current_length)
-                    next_logits = logits_full[:, -1, :]
-
-                is_finished[rows] = chunk_finished
-                del static_cache
-
-                # spill-guard backstop: after the FIRST chunk, fail loud if this decode's ADDED working set
-                # (peak allocated DELTA over the decode-start baseline -- the part that grew the pool) is over
-                # budget. Delta vs available, both ALLOCATED-based (not the process-global reserved pool, which
-                # a prior wide run can leave inflated -> false-fire).
-                if _guard is not None and chunk_start == 0:
-                    _added = torch.cuda.max_memory_allocated(device) - _guard[1]
-                    if _added > _VRAM_GUARD_FRACTION * _guard[0]:
-                        raise RuntimeError(
-                            f"static decode batch={bsz} added {_added / 1024**3:.1f} GB > "
-                            f"{_VRAM_GUARD_FRACTION:.0%} of {_guard[0] / 1024**3:.1f} GB available VRAM; on "
-                            f"WSL2/unified memory this spills to system RAM (~28x slower) instead of OOM. "
-                            f"Pass a smaller batch_size or static_decode=False.")
-                pbar.update(bsz)
-            pbar.close()
-
-        completed_sequences = sequences.cpu().tolist()
-        completed_scores = scores.cpu().tolist()
+        completed_sequences = sequences.tolist()
+        completed_scores = scores.tolist()
 
         if return_raw:
             return completed_sequences, completed_scores
@@ -1332,6 +1203,203 @@ class FlashANSRModel(nn.Module):
             simplify=simplify, unique=unique, valid_only=valid_only,
             eos_token=eos_token, verbose=verbose,
         )
+
+    def _decode_refill(
+        self,
+        sequences: torch.Tensor,
+        scores: torch.Tensor,
+        memory: torch.Tensor,
+        numeric_template: torch.Tensor | None,
+        prefix_length: int,
+        *,
+        max_len: int,
+        rows: int,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        check_every: int,
+        verbose: bool,
+    ) -> None:
+        """The row-refill loop of :meth:`_sample_top_kp_static`. Fills the host tensors ``sequences``
+        ``(draws, max_len)`` (the prompt prefix already written) and ``scores`` ``(draws,)`` in place."""
+        device = memory.device
+        draws = sequences.shape[0]
+        eos_token = self.tokenizer['<eos>']
+        pad_token = self.tokenizer['<pad>']
+        per_draw = memory.shape[0] > 1      # one encoder memory per draw (batch == draws); else one for all
+        block0 = self.decoder.layers[0]
+        n_heads = block0.self_attention.n_heads
+        head_dim = block0.self_attention.head_dim
+        n_layers = len(self.decoder.layers)
+
+        prefix_ids = sequences[:1, :prefix_length].to(device)
+        prefix_num = None if numeric_template is None else numeric_template[:prefix_length].view(1, -1, 1)
+
+        def prefill(draw_ids: torch.Tensor) -> tuple[torch.Tensor, list]:
+            """The next-token logits after the prefix and the prefix's K/V: for the draws' own memories, or (batch
+            1) for the one memory every draw shares."""
+            mem = memory[draw_ids] if per_draw else memory
+            n = mem.shape[0]
+            logits, past = self.forward(
+                prefix_ids.expand(n, -1), None, memory=mem, use_cache=True,
+                input_num=None if prefix_num is None else prefix_num.expand(n, -1, -1))
+            return logits[:, -1, :], past
+
+        first_logits, first_past = prefill(torch.arange(rows, device=device))
+        kv_dtype = first_past[0][0][0].dtype   # the K/V's own dtype (bf16 under autocast), not the fp32 head's
+
+        # Runtime VRAM spill-guard (WSL2/unified memory has NO clean OOM: an over-budget batch spills to
+        # system RAM and runs ~28x slower -- measured). The auto row count is picked conservatively, so this is
+        # a BACKSTOP for an explicit oversized batch_size. Pre-flight here; after the first `check_every` steps
+        # (once the step's transients exist), if this decode's live working set climbs past
+        # _VRAM_GUARD_FRACTION of what was available, raise loudly rather than crawl. Use max_memory_ALLOCATED
+        # (live tensors), NOT reserved: the caching-allocator RESERVED pool is a process-global high-water that
+        # a PRIOR run (e.g. a wide dynamic decode) can leave inflated and never release, which would false-trip
+        # the guard on an innocent later static call. Reset the allocated peak so it reflects THIS decode.
+        guard: tuple[float, int] | None = None
+        if device.type == 'cuda':
+            try:
+                # Budget = what this process can still allocate without spilling = physical FREE + its own
+                # REUSABLE held pool (reserved - allocated). Using free alone would under-budget on a card
+                # whose allocator pool already grew; using total would over-budget on a SHARED card.
+                free0 = torch.cuda.mem_get_info(device)[0]
+                alloc0 = torch.cuda.memory_allocated(device)
+                avail = free0 + (torch.cuda.memory_reserved(device) - alloc0)
+                # Pre-flight: reject a grossly oversized row count BEFORE allocating the cache. Per row: the
+                # cache's own slots (max_len self-attention K/V, plus the cross-attention K/V of a per-draw
+                # memory) in the K/V's dtype, padded by _GUARD_OVERHEAD (LARGER than the cap's 1.6 -> an
+                # independent backstop) for the step's transients.
+                slots = max_len + (memory.shape[1] if per_draw else 0)
+                per_row = 2 * n_layers * n_heads * head_dim * slots * first_past[0][0][0].element_size() * _GUARD_OVERHEAD
+                if rows * per_row > _VRAM_GUARD_FRACTION * avail:
+                    raise RuntimeError(
+                        f"static decode batch={rows} projected {rows * per_row / 1024**3:.1f} GB > "
+                        f"{_VRAM_GUARD_FRACTION:.0%} of {avail / 1024**3:.1f} GB available VRAM; reduce "
+                        f"batch_size or set static_decode=False (WSL2 would spill to system RAM, ~28x slower).")
+                torch.cuda.reset_peak_memory_stats(device)
+                guard = (avail, alloc0)
+            except RuntimeError:
+                raise
+            except Exception:
+                guard = None
+
+        cache = StaticKVCache(
+            n_layers=n_layers, batch=rows, n_heads=n_heads, head_dim=head_dim, max_len=max_len, device=device,
+            dtype=kv_dtype, cross_per_row=per_draw)
+        # Every row takes its first draw now: draws [0, rows). A row only ever writes at slots >= prefix_length,
+        # so with one shared memory the prefix K/V seeded here serve every later draw of the row as well.
+        all_rows = torch.arange(rows, device=device)
+        cache.seed_rows(all_rows, first_past)
+        del first_past
+        shared_logits = None if per_draw else first_logits
+        next_logits = first_logits.expand(rows, -1).clone()
+
+        # Device state, one entry per row. Column max_len of `row_tokens` takes the writes of rows whose draw has
+        # ended, so they never touch a token.
+        row_tokens = torch.full((rows, max_len + 1), pad_token, dtype=torch.long, device=device)
+        row_tokens[:, :prefix_length] = prefix_ids
+        position = torch.full((rows,), prefix_length, dtype=torch.long, device=device)  # slot of the next token
+        row_score = torch.zeros(rows, dtype=torch.float, device=device)
+        ended = torch.zeros(rows, dtype=torch.bool, device=device)     # the row's draw has ended
+
+        # Host state: the draw each row holds (-1: none) and the step at which it took it.
+        row_draw = np.arange(rows)
+        row_start = np.zeros(rows, dtype=np.int64)
+        next_draw = rows
+
+        # The numeric channel past the prefix is NaN (no number) unless the caller's input_num runs past its tokens.
+        # A NaN position adds an exactly-zero numeric embedding (forward_static zeroes it), so then it is skipped.
+        step_numeric = numeric_template
+        if numeric_template is not None and bool(torch.isnan(numeric_template[prefix_length:]).all()):
+            step_numeric = None
+
+        pbar = tqdm(total=draws, disable=not verbose, desc="Generating tokens (static)", smoothing=0.0)
+        step = 0
+        live_from = 0
+        while True:
+            if step % check_every == 0:
+                ended_host = ended.cpu().numpy()   # the one device sync of a check
+                finished = np.flatnonzero(ended_host & (row_draw >= 0))
+                if finished.size:
+                    finished_rows = torch.from_numpy(finished).to(device)
+                    finished_draws = torch.from_numpy(row_draw[finished])
+                    sequences[finished_draws] = row_tokens[finished_rows, :max_len].cpu()
+                    scores[finished_draws] = row_score[finished_rows].cpu()
+                    row_draw[finished] = -1
+                    pbar.update(finished.size)
+                free = np.flatnonzero(ended_host)[:draws - next_draw]
+                if free.size:
+                    refill = torch.from_numpy(free).to(device)
+                    if per_draw:
+                        new_logits, new_past = prefill(torch.arange(next_draw, next_draw + free.size, device=device))
+                        cache.seed_rows(refill, new_past)
+                    else:
+                        new_logits = shared_logits
+                    next_logits[refill] = new_logits
+                    row_tokens[refill, prefix_length:] = pad_token
+                    position[refill] = prefix_length
+                    row_score[refill] = 0.0
+                    ended[refill] = False
+                    row_draw[free] = np.arange(next_draw, next_draw + free.size)
+                    row_start[free] = step
+                    next_draw += free.size
+                holding = row_draw >= 0
+                if not holding.any():
+                    break
+                # A row that took its draw at step s is at slot prefix_length + (step - s) at this step, or has
+                # ended: the earliest start bounds every live row's position until the next check.
+                live_from = int(row_start[holding].min())
+                if guard is not None and step == check_every:
+                    # spill-guard backstop: fail loud if this decode's ADDED working set (peak allocated DELTA over
+                    # the decode-start baseline -- the part that grew the pool) is over budget. Delta vs available,
+                    # both ALLOCATED-based (not the process-global reserved pool, which a prior wide run can leave
+                    # inflated -> false-fire).
+                    added = torch.cuda.max_memory_allocated(device) - guard[1]
+                    if added > _VRAM_GUARD_FRACTION * guard[0]:
+                        raise RuntimeError(
+                            f"static decode batch={rows} added {added / 1024**3:.1f} GB > "
+                            f"{_VRAM_GUARD_FRACTION:.0%} of {guard[0] / 1024**3:.1f} GB available VRAM; on "
+                            f"WSL2/unified memory this spills to system RAM (~28x slower) instead of OOM. "
+                            f"Pass a smaller batch_size or static_decode=False.")
+
+            # sample every row; the score is the RAW (pre-shaping) log-probability
+            original_scores = torch.log_softmax(next_logits, dim=-1)
+            work = next_logits
+            if top_k > 0:
+                top_k_val = min(top_k, work.size(-1))
+                ignore = work < torch.topk(work, top_k_val, dim=1)[0][..., -1, None]
+                work = work.masked_fill(ignore, -float('inf'))
+            if temperature != 1.0:
+                work = work / temperature
+            if top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(work, descending=True)
+                cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+                sorted_to_remove = cumulative_probs > top_p
+                sorted_to_remove[..., 1:] = sorted_to_remove[..., :-1].clone()
+                sorted_to_remove[..., 0] = 0
+                indices_to_remove = sorted_to_remove.scatter(1, sorted_indices, sorted_to_remove)
+                work = work.masked_fill(indices_to_remove, -float('inf'))
+            # Gumbel-max: argmax_j (work_j + G_j), G_j = -log(-log U_j), U_j ~ U[0, 1) i.i.d., is token j with
+            # probability softmax(work)_j. U = 0 gives G = -inf, which never wins, so a masked token (-inf) cannot.
+            sampled = (work - torch.rand_like(work).log_().neg_().log_()).argmax(dim=-1)
+
+            live = ~ended
+            sampled = torch.where(live, sampled, pad_token)
+            row_tokens.scatter_(1, torch.where(live, position, max_len).unsqueeze(1), sampled.unsqueeze(1))
+            row_score += torch.where(live, original_scores.gather(1, sampled.unsqueeze(1)).squeeze(1), 0.0)
+            ended |= (sampled == eos_token) | (position == max_len - 1)
+
+            # Feed every row's token at its slot. A row whose draw has ended computes a step nobody reads; its slot
+            # stays below max_len.
+            step_position = position.clamp(max=max_len - 1)
+            live_slots = min(max_len, -(-(prefix_length + step - live_from + 1) // _LIVE_SLOT_BUCKET) * _LIVE_SLOT_BUCKET)
+            logits_full = self.forward_static(
+                sampled.unsqueeze(1), None if step_numeric is None else step_numeric[step_position].view(-1, 1, 1),
+                memory, cache, step_position, live_slots)
+            next_logits = logits_full[:, -1, :]
+            position += live
+            step += 1
+        pbar.close()
 
     def _realize_emission(self, encoded_expression: list[int]) -> list[str] | None:
         """The emitted expression as the model STATED it; ``None`` for a malformed number. Every ``<n>`` /
