@@ -58,6 +58,26 @@ def engine_refusal_message(engine: Any, refusal: Exception) -> str:
             f"SimpliPy 0.14's rules, such as the published v25.0-T8 models, load with:\n    {LEGACY_ENGINE_INSTALL}")
 
 
+def shape_logits(logits: torch.Tensor, top_k: int, top_p: float, temperature: float) -> torch.Tensor:
+    """The logits of the sampling distribution: top-k, then temperature, then top-p (nucleus), each removing tokens
+    with -inf. Out of place: the caller's logits stay as they were. (The cached sampler broadcasts one prefill's
+    logits to every mini-batch as a stride-0 view; shaped in place, the first mini-batch shaped them for all the
+    others, which then scored their first token from shaped logits, or the write raised.)"""
+    if top_k > 0:
+        top_k_val = min(top_k, logits.size(-1))
+        logits = logits.masked_fill(logits < torch.topk(logits, top_k_val, dim=1)[0][..., -1, None], -float('inf'))
+    if temperature != 1.0:
+        logits = logits / temperature
+    if top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+        cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+        sorted_to_remove = cumulative_probs > top_p
+        sorted_to_remove[..., 1:] = sorted_to_remove[..., :-1].clone()
+        sorted_to_remove[..., 0] = 0
+        logits = logits.masked_fill(sorted_to_remove.scatter(1, sorted_indices, sorted_to_remove), -float('inf'))
+    return logits
+
+
 # Engagement counter for the static-decode path: incremented every time `_sample_top_kp_static` runs.
 # Gates read this to PROVE the static path actually engaged (vs `static_decode` silently failing to
 # propagate through generate()'s arms -> dynamic fallback, which would false-pass a quality/equality gate
@@ -1026,23 +1046,7 @@ class FlashANSRModel(nn.Module):
                         next_token_uncond = logits_uncond[:, -1, :]
                         next_token_logits = next_token_uncond + guidance_weight * (next_token_logits - next_token_uncond)
 
-                    if top_k > 0:
-                        top_k_val = min(top_k, next_token_logits.size(-1))
-                        ignore_mask = next_token_logits < torch.topk(next_token_logits, top_k_val, dim=1)[0][..., -1, None]
-                        next_token_logits[ignore_mask] = -float('inf')
-
-                    if temperature != 1.0:
-                        next_token_logits /= temperature
-
-                    if top_p < 1.0:
-                        sorted_logits, sorted_indices = torch.sort(next_token_logits, descending=True)
-                        cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-                        sorted_indices_to_remove = cumulative_probs > top_p
-                        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-                        sorted_indices_to_remove[..., 0] = 0
-                        indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
-                        next_token_logits[indices_to_remove] = -float('inf')
-
+                    next_token_logits = shape_logits(next_token_logits, top_k, top_p, temperature)
                     probs = torch.softmax(next_token_logits, dim=-1)
                     sampled_tokens = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
@@ -1364,21 +1368,7 @@ class FlashANSRModel(nn.Module):
 
             # sample every row; the score is the RAW (pre-shaping) log-probability
             original_scores = torch.log_softmax(next_logits, dim=-1)
-            work = next_logits
-            if top_k > 0:
-                top_k_val = min(top_k, work.size(-1))
-                ignore = work < torch.topk(work, top_k_val, dim=1)[0][..., -1, None]
-                work = work.masked_fill(ignore, -float('inf'))
-            if temperature != 1.0:
-                work = work / temperature
-            if top_p < 1.0:
-                sorted_logits, sorted_indices = torch.sort(work, descending=True)
-                cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-                sorted_to_remove = cumulative_probs > top_p
-                sorted_to_remove[..., 1:] = sorted_to_remove[..., :-1].clone()
-                sorted_to_remove[..., 0] = 0
-                indices_to_remove = sorted_to_remove.scatter(1, sorted_indices, sorted_to_remove)
-                work = work.masked_fill(indices_to_remove, -float('inf'))
+            work = shape_logits(next_logits, top_k, top_p, temperature)
             # Gumbel-max: argmax_j (work_j + G_j), G_j = -log(-log U_j), U_j ~ U[0, 1) i.i.d., is token j with
             # probability softmax(work)_j. U = 0 gives G = -inf, which never wins, so a masked token (-inf) cannot.
             sampled = (work - torch.rand_like(work).log_().neg_().log_()).argmax(dim=-1)

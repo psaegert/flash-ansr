@@ -119,8 +119,6 @@ def test_greedy_matches_the_dynamic_path_with_one_memory(model, tokenizer) -> No
     before = fam.STATIC_DECODE_CALL_COUNT
     kw = dict(draws=7, top_k=1, max_len=24, return_raw=True, initial_tokens=prefix, input_num=numeric, memory=memory)
     static, static_scores = model.sample_top_kp(memory, batch_size=3, static_decode=True, **kw)
-    # use_cache=False: the cached dynamic path scores the first token of every mini-batch after the first from
-    # logits an earlier mini-batch already masked in place (they share one stride-0 prefill)
     dynamic, dynamic_scores = model.sample_top_kp(memory, batch_size=3, static_decode=False, use_cache=False, **kw)
     assert fam.STATIC_DECODE_CALL_COUNT == before + 1
     assert static == dynamic
