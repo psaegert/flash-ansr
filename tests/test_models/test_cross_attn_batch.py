@@ -92,8 +92,10 @@ class TestCrossAttentionBatchDims(unittest.TestCase):
                                      f"layer {layer} cached K/V has batch {tensor.shape[0]}, "
                                      f"expected {n_rows}")
 
-    def test_static_cross_caches_a_view_and_matches_a_contiguous_reference(self):
-        """forward_static_cross satisfies the batch contract without copying the memory."""
+    def test_static_cross_expands_a_view_and_matches_a_contiguous_reference(self):
+        """forward_static_cross satisfies the batch contract without copying the memory: the cache keeps the
+        memory's batch-1 K/V (a step of any row count expands it, a stride-0 view), and the result is what
+        materialized K/V give."""
         n_rows = 8
         memory = self.nsr._create_memory(torch.rand(1, 13, 11, dtype=NUMERIC_DTYPE))
         attn = self.nsr.decoder.layers[0].cross_attention
@@ -101,20 +103,41 @@ class TestCrossAttentionBatchDims(unittest.TestCase):
         q = torch.randn(n_rows, 1, dim)
 
         holder = [None]
-        with torch.no_grad():
+        seen: list[tuple[int, int]] = []
+
+        def spy(query, key, value, *args, **kwargs):
+            seen.append((key.shape[0], key.stride()[0]))
+            return self.real_sdpa(query, key, value, *args, **kwargs)
+
+        with torch.no_grad(), patch.object(F, 'scaled_dot_product_attention', spy):
             first = attn.forward_static_cross(q, memory, holder)
             second = attn.forward_static_cross(q, memory, holder)   # reuses the cached pair
+            fewer = attn.forward_static_cross(q[:3], memory, holder)  # a narrower step reads the same memory
 
         k, v = holder[0]
-        self.assertEqual(k.shape[0], n_rows)
-        self.assertEqual(k.stride()[0], 0, "cached K was materialized instead of expanded")
-        self.assertEqual(v.stride()[0], 0, "cached V was materialized instead of expanded")
+        self.assertEqual((k.shape[0], v.shape[0]), (1, 1), "the cache must keep the memory's own batch-1 K/V")
+        self.assertEqual(seen, [(n_rows, 0), (n_rows, 0), (3, 0)], "K reached SDPA materialized or unmatched")
         self.assertTrue(torch.equal(first, second), "cache reuse changed the result")
+        self.assertTrue(torch.allclose(fewer, first[:3], atol=1e-6))
 
         # ... and the view must give exactly what a materialized copy would.
         with torch.no_grad():
-            ref = attn.forward_static_cross(q, memory, [(k.contiguous(), v.contiguous())])
+            ref = attn.forward_static_cross(
+                q, memory, [(k.expand(n_rows, -1, -1, -1).contiguous(), v.expand(n_rows, -1, -1, -1).contiguous())])
         self.assertTrue(torch.allclose(first, ref, atol=1e-6))
+
+    def test_static_cross_reads_the_leading_rows_of_per_row_memories(self):
+        """With one memory per row, a step of fewer rows than the cache holds reads the leading rows (the decode
+        moves the rows that still hold a draw to the front)."""
+        memory = self.nsr._create_memory(torch.rand(6, 13, 11, dtype=NUMERIC_DTYPE))
+        attn = self.nsr.decoder.layers[0].cross_attention
+        q = torch.randn(6, 1, attn.n_heads * attn.head_dim)
+        holder = [None]
+        with torch.no_grad():
+            full = attn.forward_static_cross(q, memory, holder)
+            lead = attn.forward_static_cross(q[:4], memory, holder)
+        self.assertEqual(holder[0][0].shape[0], 6)
+        self.assertTrue(torch.allclose(lead, full[:4], atol=1e-6))
 
 
 if __name__ == '__main__':

@@ -223,7 +223,10 @@ class Attention(nn.Module):
         ca_holder: list,
     ) -> torch.Tensor:
         """Cross-attention against the STATIC encoder memory: K/V are computed once and cached in
-        ``ca_holder`` (a 1-element list), reused every decode step. Cross-attn uses no RoPE."""
+        ``ca_holder`` (a 1-element list), reused every decode step. Cross-attn uses no RoPE.
+
+        The cached K/V hold one memory for every row (batch 1) or one per row; a step of fewer rows than they hold
+        reads the leading rows (the decode moves the rows that still hold a draw to the front)."""
         batch_size_q, seq_len_q, _ = query.shape
         cached = ca_holder[0]
         if cached is None:
@@ -234,12 +237,14 @@ class Attention(nn.Module):
             ca_holder[0] = cached
         k, v = cached
         q = self.w_q(query).view(batch_size_q, seq_len_q, self.n_heads, self.head_dim).transpose(1, 2)
-        # Ensure K/V batch dim matches Q (handles encoder memory broadcast); a stride-0 view, so
-        # satisfying the shape contract costs no copy. Cached so the expand runs once per decode.
-        if k.shape[0] != batch_size_q:
+        # Ensure K/V batch dim matches Q. One memory for every row: a stride-0 view, so satisfying the shape
+        # contract costs no copy (and no kernel, so it is not cached).
+        if k.shape[0] == 1:
             k = k.expand(batch_size_q, -1, -1, -1)
             v = v.expand(batch_size_q, -1, -1, -1)
-            ca_holder[0] = (k, v)
+        else:
+            k = k[:batch_size_q]
+            v = v[:batch_size_q]
         attn_output = F.scaled_dot_product_attention(q, k, v)
         attn_output = attn_output.transpose(1, 2).contiguous().view(batch_size_q, seq_len_q, -1)
         return self.w_o(attn_output)

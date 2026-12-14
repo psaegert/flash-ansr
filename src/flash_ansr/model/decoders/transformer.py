@@ -115,8 +115,9 @@ class TransformerDecoder(nn.Module):
         """Static-shape single-token decode step, each row at its own position. `tokens` is the one new token
         per row (B, 1) and `positions` (B,) its absolute slot: its K/V are written into `static_cache` there,
         and self-attention reads the slots [0, live) under a per-row causal mask. `live` must exceed every
-        position.
+        position. The step covers the cache's leading B rows.
         Cross-attn K/V must already be seeded (from a dynamic prefill) or are computed once here."""
+        rows = tokens.shape[0]
         h = self.tok_embeddings(tokens)
         if extra_parallel_embeddings is not None:
             h = h + extra_parallel_embeddings
@@ -139,7 +140,7 @@ class TransformerDecoder(nn.Module):
             block = cast(TransformerDecoderBlock, layer)  # nn.ModuleList yields Module; narrow for forward_static
             h = block.forward_static(
                 h, encoder_memory, rope_emb,
-                (static_cache.sa_k[i], static_cache.sa_v[i]),
+                (static_cache.sa_k[i][:rows], static_cache.sa_v[i][:rows]),
                 static_cache.ca[i], write_index, attn_mask,
             )
         return self.output_norm(h)

@@ -165,6 +165,10 @@ _GUARD_OVERHEAD = 2.0
 # a multiple of this, so a step's shapes repeat (and a CUDA graph per bucket could replay them).
 _LIVE_SLOT_BUCKET = 32
 
+# Once the queue of draws is empty, the static decode steps only the rows still holding a draw, rounded up to a power
+# of two, but never fewer rows than this: below it a step costs about the same at any row count.
+_TAIL_MIN_ROWS = 32
+
 
 class FlashANSRModel(nn.Module):
     """Transformer backbone that maps ``(X, y)`` data to expression-token sequences.
@@ -1225,7 +1229,16 @@ class FlashANSRModel(nn.Module):
         verbose: bool,
     ) -> None:
         """The row-refill loop of :meth:`_sample_top_kp_static`. Fills the host tensors ``sequences``
-        ``(draws, max_len)`` (the prompt prefix already written) and ``scores`` ``(draws,)`` in place."""
+        ``(draws, max_len)`` (the prompt prefix already written) and ``scores`` ``(draws,)`` in place.
+
+        A step covers the leading ``width`` rows: all ``rows`` while the queue still holds draws. Once it is
+        empty, rows whose draw has ended have nothing left to do; when the rows still holding a draw fit in a
+        power of two of rows below the width (at least ``_TAIL_MIN_ROWS``), a host check moves them to the front
+        and the steps cover only those rows. Each such move at least halves the width, so there are at most
+        log2(rows / _TAIL_MIN_ROWS) + 1 of them, and together they copy at most the cache's own size.
+
+        A step is ``decode_step``, which samples, records and feeds every row's token in place in the buffers
+        below."""
         device = memory.device
         draws = sequences.shape[0]
         eos_token = self.tokenizer['<eos>']
@@ -1296,20 +1309,16 @@ class FlashANSRModel(nn.Module):
         cache.seed_rows(all_rows, first_past)
         del first_past
         shared_logits = None if per_draw else first_logits
-        next_logits = first_logits.expand(rows, -1).clone()
 
-        # Device state, one entry per row. Column max_len of `row_tokens` takes the writes of rows whose draw has
-        # ended, so they never touch a token.
+        # Device state, one entry per row, in buffers that stay put for the whole call (a step graph reads and
+        # writes them in place). Column max_len of `row_tokens` takes the writes of rows whose draw has ended, so
+        # they never touch a token.
+        next_logits = first_logits.expand(rows, -1).clone()
         row_tokens = torch.full((rows, max_len + 1), pad_token, dtype=torch.long, device=device)
         row_tokens[:, :prefix_length] = prefix_ids
         position = torch.full((rows,), prefix_length, dtype=torch.long, device=device)  # slot of the next token
         row_score = torch.zeros(rows, dtype=torch.float, device=device)
         ended = torch.zeros(rows, dtype=torch.bool, device=device)     # the row's draw has ended
-
-        # Host state: the draw each row holds (-1: none) and the step at which it took it.
-        row_draw = np.arange(rows)
-        row_start = np.zeros(rows, dtype=np.int64)
-        next_draw = rows
 
         # The numeric channel past the prefix is NaN (no number) unless the caller's input_num runs past its tokens.
         # A NaN position adds an exactly-zero numeric embedding (forward_static zeroes it), so then it is skipped.
@@ -1317,13 +1326,47 @@ class FlashANSRModel(nn.Module):
         if numeric_template is not None and bool(torch.isnan(numeric_template[prefix_length:]).all()):
             step_numeric = None
 
+        def decode_step(width: int, live_slots: int) -> None:
+            """One step of the leading `width` rows: sample each row's next token from `next_logits`, record it and
+            its RAW (pre-shaping) log-probability, and feed it, which writes the next logits back into
+            `next_logits`. Self-attention reads the slots [0, live_slots). Device work only: no host sync."""
+            logits = next_logits[:width]
+            pos = position[:width]
+            done = ended[:width]
+            original_scores = torch.log_softmax(logits, dim=-1)
+            work = shape_logits(logits, top_k, top_p, temperature)
+            # Gumbel-max: argmax_j (work_j + G_j), G_j = -log(-log U_j), U_j ~ U[0, 1) i.i.d., is token j with
+            # probability softmax(work)_j. U = 0 gives G = -inf, which never wins, so a masked token (-inf) cannot.
+            sampled = (work - torch.rand_like(work).log_().neg_().log_()).argmax(dim=-1)
+
+            live = ~done
+            sampled = torch.where(live, sampled, pad_token)
+            row_tokens[:width].scatter_(1, torch.where(live, pos, max_len).unsqueeze(1), sampled.unsqueeze(1))
+            row_score[:width] += torch.where(live, original_scores.gather(1, sampled.unsqueeze(1)).squeeze(1), 0.0)
+            done |= (sampled == eos_token) | (pos == max_len - 1)
+
+            # Feed every row's token at its slot. A row whose draw has ended computes a step nobody reads; its slot
+            # stays below max_len.
+            step_position = pos.clamp(max=max_len - 1)
+            logits_full = self.forward_static(
+                sampled.unsqueeze(1), None if step_numeric is None else step_numeric[step_position].view(-1, 1, 1),
+                memory, cache, step_position, live_slots)
+            logits.copy_(logits_full[:, -1, :])
+            pos += live
+
+        # Host state: the draw each row holds (-1: none) and the step at which it took it.
+        row_draw = np.arange(rows)
+        row_start = np.zeros(rows, dtype=np.int64)
+        next_draw = rows
+        width = rows
+
         pbar = tqdm(total=draws, disable=not verbose, desc="Generating tokens (static)", smoothing=0.0)
         step = 0
         live_from = 0
         while True:
             if step % check_every == 0:
-                ended_host = ended.cpu().numpy()   # the one device sync of a check
-                finished = np.flatnonzero(ended_host & (row_draw >= 0))
+                ended_host = ended[:width].cpu().numpy()   # the one device sync of a check
+                finished = np.flatnonzero(ended_host & (row_draw[:width] >= 0))
                 if finished.size:
                     finished_rows = torch.from_numpy(finished).to(device)
                     finished_draws = torch.from_numpy(row_draw[finished])
@@ -1347,12 +1390,26 @@ class FlashANSRModel(nn.Module):
                     row_draw[free] = np.arange(next_draw, next_draw + free.size)
                     row_start[free] = step
                     next_draw += free.size
-                holding = row_draw >= 0
-                if not holding.any():
+                holding = np.flatnonzero(row_draw[:width] >= 0)
+                if not holding.size:
                     break
                 # A row that took its draw at step s is at slot prefix_length + (step - s) at this step, or has
                 # ended: the earliest start bounds every live row's position until the next check.
                 live_from = int(row_start[holding].min())
+                narrow = max(_TAIL_MIN_ROWS, 1 << (holding.size - 1).bit_length())
+                if next_draw == draws and narrow < width:
+                    # The queue is empty, so no row takes a draw again: move the rows still holding one to the front
+                    # (their K/V up to the furthest slot written, their tokens, positions, scores and next logits)
+                    # and step only the leading `narrow` rows. The rows after them hold no draw.
+                    keep = torch.from_numpy(holding).to(device)
+                    cache.compact(keep, slots=min(max_len, prefix_length + step - live_from))
+                    for buf in (next_logits, row_tokens, position, row_score, ended):
+                        buf[:holding.size] = buf[keep]
+                    ended[holding.size:narrow] = True
+                    row_draw[:holding.size] = row_draw[holding]
+                    row_draw[holding.size:] = -1
+                    row_start[:holding.size] = row_start[holding]
+                    width = narrow
                 if guard is not None and step == check_every:
                     # spill-guard backstop: fail loud if this decode's ADDED working set (peak allocated DELTA over
                     # the decode-start baseline -- the part that grew the pool) is over budget. Delta vs available,
@@ -1366,28 +1423,8 @@ class FlashANSRModel(nn.Module):
                             f"WSL2/unified memory this spills to system RAM (~28x slower) instead of OOM. "
                             f"Pass a smaller batch_size or static_decode=False.")
 
-            # sample every row; the score is the RAW (pre-shaping) log-probability
-            original_scores = torch.log_softmax(next_logits, dim=-1)
-            work = shape_logits(next_logits, top_k, top_p, temperature)
-            # Gumbel-max: argmax_j (work_j + G_j), G_j = -log(-log U_j), U_j ~ U[0, 1) i.i.d., is token j with
-            # probability softmax(work)_j. U = 0 gives G = -inf, which never wins, so a masked token (-inf) cannot.
-            sampled = (work - torch.rand_like(work).log_().neg_().log_()).argmax(dim=-1)
-
-            live = ~ended
-            sampled = torch.where(live, sampled, pad_token)
-            row_tokens.scatter_(1, torch.where(live, position, max_len).unsqueeze(1), sampled.unsqueeze(1))
-            row_score += torch.where(live, original_scores.gather(1, sampled.unsqueeze(1)).squeeze(1), 0.0)
-            ended |= (sampled == eos_token) | (position == max_len - 1)
-
-            # Feed every row's token at its slot. A row whose draw has ended computes a step nobody reads; its slot
-            # stays below max_len.
-            step_position = position.clamp(max=max_len - 1)
             live_slots = min(max_len, -(-(prefix_length + step - live_from + 1) // _LIVE_SLOT_BUCKET) * _LIVE_SLOT_BUCKET)
-            logits_full = self.forward_static(
-                sampled.unsqueeze(1), None if step_numeric is None else step_numeric[step_position].view(-1, 1, 1),
-                memory, cache, step_position, live_slots)
-            next_logits = logits_full[:, -1, :]
-            position += live
+            decode_step(width, live_slots)
             step += 1
         pbar.close()
 

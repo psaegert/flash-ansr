@@ -13,6 +13,10 @@ causal mask (slots > the row's position masked). `live` covers every row's posit
 it on the host and rounds it up to a bucket, so a step's shapes repeat. Cross-attention K/V (from the
 static encoder memory) are computed once and reused.
 
+A step covers the cache's LEADING rows: all of them until the queue of draws is empty, then (once enough draws have
+ended) only the rows still holding a draw, which :meth:`StaticKVCache.compact` moves to the front. Its buffers never
+move.
+
 Scope: the deployed decoder configuration only -- pre-norm, RoPE on self-attention. The
 static decode is gated by the model-config capability check. Quality bar = logits-allclose to
 the dynamic cat-grow path at atol 1e-5.
@@ -29,6 +33,7 @@ class StaticKVCache:
     row's new K/V at that row's position. Cross-attention: `ca[i]` is a 1-element holder: `[None]` until
     :meth:`seed_rows` (or the first forward) fills it with `(k, v)` of shape `(1, n_heads, mem_len, head_dim)`
     (one memory for every row) or `(batch, ...)` (`cross_per_row`: one memory per draw), reused thereafter.
+    A step of `b` rows reads and writes the leading `b` rows.
     """
 
     def __init__(
@@ -76,6 +81,19 @@ class StaticKVCache:
                 self.ca[i][0] = (ca_k.new_zeros(shape), ca_v.new_zeros(shape))
             self.ca[i][0][0][rows] = ca_k
             self.ca[i][0][1][rows] = ca_v
+
+    def compact(self, keep: torch.Tensor, slots: int) -> None:
+        """Move the rows `keep` (ascending) to the front: row `keep[j]` becomes row `j`. Only the self-attention
+        slots [0, `slots`) are moved, which must hold everything the kept rows have written; the per-row
+        cross-attention K/V move whole. The rows after the kept ones keep stale K/V, which no step reads for a
+        draw."""
+        n = keep.shape[0]
+        for i in range(self.n_layers):
+            for buf in (self.sa_k[i], self.sa_v[i]):
+                buf[:n, :, :slots] = buf[keep, :, :slots]
+            if self.cross_per_row:
+                for buf in self.ca[i][0]:
+                    buf[:n] = buf[keep]
 
     def attend_mask(self, positions: torch.Tensor, live: int) -> torch.Tensor:
         """Boolean self-attention mask `(batch, 1, 1, live)`: True (attend) at slots [0, position] of each row.
