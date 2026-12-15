@@ -144,7 +144,11 @@ def weighted_variance(y: np.ndarray, sigma: np.ndarray) -> float:
 
     The weighted analogue of ``var(y)``: a candidate's weighted FVU is its chi2 per row over this, and with one bar
     for every point this is ``var(y) / bar ** 2``, so the weighted FVU equals the unweighted one. NaN with fewer
-    than two such rows."""
+    than two such rows.
+
+    Under asymmetric bars the two differ on purpose: chi2 divides each residual by the side it falls on
+    (:func:`weighted_residual`), while this normaliser uses the mean of the two sides. So the constant model
+    ``ybar_w`` does not score a weighted FVU of exactly 1 there; that is expected, not a bug."""
     y_flat = np.asarray(y, dtype=np.float64).reshape(-1)
     sigma = np.asarray(sigma, dtype=np.float64)
     sigma_bar = 0.5 * (sigma[:, 0] + sigma[:, 1])
