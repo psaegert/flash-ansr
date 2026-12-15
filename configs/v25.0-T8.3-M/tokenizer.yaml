@@ -1,4 +1,4 @@
-# v25.0-T8.3-120M: the T8.3 vocabulary, exactly the tokens the training stream can write. Targets are the engine's
+# v25.0-T8.3-M: the T8.3 vocabulary, exactly the tokens the training stream can write. Targets are the engine's
 # tagged canonical form (n-ary bags delimited by <add>/</add> and <mul>/</mul>, <sub>/<div> marking inverted members)
 # with every literal written by role:
 #   - a fittable literal (SimpliPy's masking.mask_fittable: coefficients, additive constants, bessely/besselk orders,

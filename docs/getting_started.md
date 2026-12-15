@@ -102,6 +102,29 @@ again = FitResult.load("result.pkl", engine=model.simplipy_engine)
 
 A `Candidate` carries `expression` (the candidate as the model stated it, refined sites as `<constant>`), `slots` (the positions the refiner fitted), `expression_prefix`, `expression_infix`, `skeleton_prefix`, `constants` (refined), `constants_emitted` (as predicted by the model), `score`, `log_prob`, `fvu`, `n_nodes`, `mu` (simplipy complexity of the skeleton), `mdl` (description length of the refined expression, in milli-bits), `constant_count`, `pruned_variant`, `pareto_rank`, `rank`, and the provenance of a constant-ladder or typed-span variant (`spelling`, `typed_frozen`, `typed_thaw`). The `FIT_OK` / `FIT_FAILED` / `INVALID` codes live in `flash_ansr.inference`.
 
+## Which spelling each ranking metric reads
+
+A refined candidate has two spellings. The **emitted** expression is what the model wrote, each refined site a
+`<constant>` (`Candidate.expression`). The **realized** expression has the fitted constants substituted.
+
+| metric (info only) | read on (info only) | what it counts (info only) |
+|---|---|---|
+| `fvu` | realized | the fit; with missing values, the two-part code over every row (below) |
+| `mdl` | realized | the description length, `engine.complexity(realized, certified=True, mode=Mode.strict)`, in milli-bits (a ranking reads bits) |
+| `n_nodes` | emitted | the expression's tokens |
+| `n_constant_placeholders` | emitted | its `<constant>` sites |
+| `n_typed_literals` | emitted | its other numerals: the integers and fractions written as structure |
+| `n_constants` | emitted | all of its constant tokens (`constant_count`) |
+| `neg_log_prob` | emitted | the model's log-probability of the draw, negated |
+
+The two spellings answer different questions. The price measures the law the fit found: the certified price
+simplifies first, so `tanh(x)^c1 / tanh(x)^c2` fitted to `c1 = c2` is priced as what it collapses to. The counts
+measure what the model wrote. A ranking mixes the two only as its mode says.
+
+The price writes `certified=` and `mode=` out at the call and never inherits the engine's defaults, so a change of
+default cannot change a price. A realized expression that still holds a `<constant>` (fewer fitted values than sites)
+is not priced: its `mdl` is `None`, and the scorer decides what a missing price means.
+
 ## Missing values
 
 A model trained with missing values (`trained_with_missing_values: true` in its model.yaml, which the trainer

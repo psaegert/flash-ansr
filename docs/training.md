@@ -32,10 +32,57 @@ padding: 'zero'
 
 - an **inline** generative-catalog dict (`{type: lample_charton, ...}`),
 - a **local path** to a catalog config YAML (e.g. `./catalog_train.yaml`),
-- a **directory** holding a saved/frozen catalog (a fixed validation set), or
+- a **directory** holding a saved catalog, or
 - a **curated name** resolved from the symbolic-data Hugging Face manifest (e.g. `fastsrb`, `feynman`, `nguyen`).
 
+The training stream draws from a generative catalog. It refuses a finite one (a saved catalog, a curated name): each
+of its workers would enumerate it from the first entry. A validation set that every pass reads whole is a fixed set
+(below).
+
 `sampling:` keys: `n_support` (`prior` for generative recipes, or an integer), `n_validation`, `noise`, and `problems_per_expression`.
+
+### Fixed sets: a validation set in one file
+
+A validation curve compares checkpoints, so every pass must read the same examples. A fixed set stores them in one
+file, built once from a dataset recipe and then copied, never rebuilt:
+
+```bash
+python scripts/build_val_file.py --config ./configs/my_model/dataset_val.yaml \
+    --output ./data/fixed_sets/my_model_val.npz --size 8192 --seed 0 --max-seq-len 512
+```
+
+The build draws the recipe's source with a generator seeded by `--seed` and keeps the first `--size` draws the stream
+can serve. A draw it drops is named in the build log (`my_model_val.build.json`) with its skeleton and its reason: a
+placeholder the source could not realize (`max_trials_exhausted`, `entry_error`) or a tagged form that is not finite
+(`nonfinite_tagged_form`). The log also holds the file's `sha256` and `content_sha256`, the seed, the recipe's and the
+catalog's sha256 with the files the catalog names, the package versions, and three check passes over the written
+file (two at `--num-workers`, one at a single worker), which must each serve every entry once with byte-identical
+content.
+
+A dataset config serves the file with a `fixed_set` block (`path` relative to the config, or under `{{ROOT}}`):
+
+```yaml
+# dataset_val.yaml: the recipe the file was built from, plus
+fixed_set:
+  path: '{{ROOT}}/data/fixed_sets/my_model_val.npz'
+  sha256: '<the build log's sha256>'
+```
+
+- The loader refuses a file with other bytes, and a config whose recipe differs from the one the file records,
+  naming the keys that differ. `sha256` checks the file's bytes. The zip container stamps its members' times, so a
+  rebuild from the same recipe and seed has the same `content_sha256` but another `sha256`: copy the file.
+- Every pass serves the whole file. Worker `w` of rank `r` serves the entries `i` with
+  `i % (world_size * num_workers) == r * num_workers + w`, in file order, in batches of at most the batch size; a
+  share that does not divide evenly ends in a short batch.
+- The file stores everything the source draws: the expression and its literals, the support and inputs, the domain
+  rejection's outcome, the noise in y and x, outliers and error bars. The stream writes the target from it as it
+  writes any problem. What a stream worker draws per example (the condition flag, the stated complexity, changes of
+  units, distractors, missing values) comes from `default_rng([seed, i])`, so it is the same on every pass, worker
+  and rank. Dropout and pre-encoder noise are off in evaluation.
+- The trainer validates a fixed set whole: `val_size` must be null or the file's size. Each pass records every
+  example's expression cross-entropy (`index`, `expression_ce_sum` in nats, `expression_tokens`, `conditioned`,
+  `complexity_present`) in `<checkpoint_directory>/val_per_example/step_<k>.npz`, so two checkpoints compare paired
+  by example. A pass that misses or repeats an entry is refused.
 
 ### Absent inputs and missing values
 
@@ -86,23 +133,9 @@ Produces checkpoints under `models/ansr-models/test/` with `model.yaml`, `tokeni
     ```
     Each entry is a curated catalog **name** (`fastsrb`, `feynman`, ..., or a `name@version` resolved from the HF asset repo — the shipped bundles use names), a **path** to a saved catalog directory, or a `LampleChartonCatalog` instance when building in Python; the catalog caches those skeletons and drops any generated expression that matches one. Matching is structural and constant-agnostic, so a generated `x1..` skeleton is excluded if it matches a held-out benchmark expression's structure. Use `holdout_pools: []` (or omit it) for non-benchmark use; if you skip it, benchmark eval numbers (e.g. FastSRB / Feynman) may be contaminated. Build the holdout catalog with the `symbolic_data` API (see step 3) and save it to the directory you reference here.
 2. **Configure the catalog and dataset**: adjust `catalog_*.yaml` (operator priors, expression-length distribution, literal/support priors) and `dataset_*.yaml` (the `source:` block) inside your chosen bundle.
-3. **Prepare a held-out validation set** (optional if reusing a shipped one): build a fixed catalog with the `symbolic_data` Python API and save it to disk, then point `dataset_val.yaml`'s `source.catalog` at that directory. Run from the project root so relative paths resolve:
-    ```python
-    from symbolic_data import LampleChartonCatalog
-
-    config = "./configs/my_model/catalog_val.yaml"
-    catalog = LampleChartonCatalog.from_config(config)
-    catalog.create(size=1000, verbose=True)            # realize 1000 fixed validation skeletons
-    catalog.save("./data/my_model/catalog_val", config=config)
-    ```
-    Then in `dataset_val.yaml`:
-    ```yaml
-    source:
-      catalog: "./data/my_model/catalog_val"   # the saved (frozen) catalog directory
-      sampling:
-        n_support: prior
-        n_validation: 0
-    ```
+3. **Prepare the validation set**: write `dataset_val.yaml` as the recipe to validate on, build it into one file
+   with `scripts/build_val_file.py`, and add the `fixed_set` block the build prints (see
+   [Fixed sets](#fixed-sets-a-validation-set-in-one-file)). Run from the project root so relative paths resolve.
 4. **Launch training**:
     ```bash
     # -ci/--checkpoint-interval: checkpoint every 250k steps
@@ -207,11 +240,13 @@ torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
 - At its own world size a checkpoint resumes bit for bit. At another, the run continues from the same state, and each
   step then sums in the new world size's order. Under AdaMuon that can part the trajectories at the scale of the
   learning rate: it orthogonalizes sign(momentum), and an entry at rounding level can change sign.
-- Validation splits `val_size` evenly over the ranks: each rank draws its share from its own stream, and the ranks
-  add their sums and counts.
+- A fixed validation set is split over the ranks entry by entry (rank `r` of `N`, worker `w` of `W` serves the
+  entries `i` with `i % (N * W) == r * W + w`), so the ranks together read the whole file once per pass. They add
+  their sums and counts, and gather the per-example record. A streamed validation set splits `val_size` evenly over
+  the ranks, each drawing its share from its own stream.
 - Refused by name: a `batch_size` that does not split evenly over the ranks, `gradient_accumulation_steps` other than
-  1, a pre-compiled dataset, which would give every rank the same batches, and a finite catalog (a frozen or
-  declarative set), which every stream worker enumerates from its first entry.
+  1, a pre-compiled dataset, which would give every rank the same batches, and a finite catalog outside a fixed
+  set (a frozen or declarative set), which every stream worker would enumerate from its first entry.
 - With `compile_mode`, the wrapped training forward is compiled. CUDA graphs (`reduce-overhead`) and DDP's gradient
   communication can conflict; if they do, use `max-autotune-no-cudagraphs`.
 
@@ -220,13 +255,17 @@ torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
 - Training uses [automatic mixed precision (AMP)](https://docs.pytorch.org/docs/stable/amp.html) and [torch.compile](https://huggingface.co/docs/transformers/en/perf_torch_compile)
 
 ## Adding a new config
-- Copy a full run bundle (e.g. `configs/v25.0-T8.3-120M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
+- Copy a full run bundle (e.g. `configs/v25.0-T8.3-M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
 - Update paths and tokenizer/operator choices; ensure special prompt tokens exist before enabling prompt features.
 - Prefer cloning configs instead of mutating in-place to keep saved YAMLs portable.
 
 ## Validation during training
-- Build a held-out validation catalog (see step 3) and point `dataset_val.yaml`'s `source.catalog` at the saved directory.
+- Validate on a fixed set (see [Fixed sets](#fixed-sets-a-validation-set-in-one-file)): every pass reads the same
+  examples, and each example's cross-entropy is recorded per pass.
 - Set the validation frequency (`-vi/--validate-interval`) to track generalization.
+- Every per-task training metric has a validation twin (`ce_split/train/...` and `ce_split/val/...`). A validation
+  recipe with the training stream's per-example draws (the condition flag, the stated complexity, changes of units,
+  distractors) at the training rates gives each curve its twin over the same mix.
 
 ## Exporting checkpoints
 - Use `FlashANSRModel.save` outputs (`model.yaml`, `tokenizer.yaml`, `model.safetensors`) together; consumers expect the trio.

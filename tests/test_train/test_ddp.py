@@ -415,6 +415,16 @@ class TestFixedValidation:
         for key in expected:
             assert actual[key].dtype == expected[key].dtype and np.array_equal(actual[key], expected[key]), key
 
+    def expected_batches(self, rank: int, world_size: int, workers: int) -> int:
+        """Batches rank ``rank`` serves: each of its workers serves its share in batches of at most BATCH."""
+        n = world_size * workers
+        return sum(-(-len(range(rank * workers + w, self.SIZE, n)) // self.BATCH) for w in range(workers))
+
+    def test_each_rank_serves_its_share_in_batches(self, runs: dict[str, Any]) -> None:
+        assert runs["single"]["batches"] == [self.expected_batches(0, 1, 1)] * 2
+        for rank, result in enumerate(runs["ddp"]):
+            assert result["batches"] == [self.expected_batches(rank, 2, 2)] * 2
+
     def test_the_record_covers_the_file_and_both_branches(self, runs: dict[str, Any]) -> None:
         import numpy as np
         record = runs["single"]["records"][0]
@@ -460,3 +470,15 @@ class TestFixedValidation:
                 assert str(data["fixed_set_sha256"]) == runs["log"]["sha256"]
                 self.assert_records_equal({key: data[key] for key in result["records"][1]}, result["records"][1])
         assert not os.path.exists(os.path.join(runs["dirs"]["single"], "val_per_example", "step_1.npz"))
+
+
+class TestFixedValidationUnevenRanks(TestFixedValidation):
+    """Every test above with ranks that serve different batch counts: 17 entries over 2 ranks of 2 workers are
+    shares of 5, 4, 4 and 4, so rank 0 serves 3 batches and rank 1 serves 2. The validation loop holds no collective
+    per batch, so the pass completes and matches one process; a per-batch collective would hang here."""
+
+    SIZE = 17
+
+    def test_the_ranks_serve_different_batch_counts(self, runs: dict[str, Any]) -> None:
+        assert [self.expected_batches(rank, 2, 2) for rank in range(2)] == [3, 2]
+        assert [result["batches"][0] for result in runs["ddp"]] == [3, 2]

@@ -17,7 +17,7 @@ from flash_ansr.utils.config_io import load_config
 PIN = "flash-ansr 0.19.1 with simplipy 0.14.8"
 
 #: Configurations this build serves.
-SERVED = ("test", "v25.0-T8.3-120M")
+SERVED = ("test", "v25.0-T8.3-XS", "v25.0-T8.3-S", "v25.0-T8.3-M", "v25.0-T8.3-L")
 
 
 def _ieee_vocabulary() -> dict:
@@ -56,7 +56,7 @@ def test_a_model_with_an_ieee_vocabulary_is_refused_when_it_is_built() -> None:
     any weights are read."""
     from flash_ansr import FlashANSRModel
 
-    config = load_config(get_path("configs", "v25.0-T8.3-120M", "model.yaml"))
+    config = load_config(get_path("configs", "v25.0-T8.3-M", "model.yaml"))
     config["tokenizer"] = _declared_ieee_vocabulary()
     with pytest.raises(ValueError, match="<ieee754>") as error:
         FlashANSRModel.from_config(config)
