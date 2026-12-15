@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The T8.3 validation recipe reads the training mix.** `dataset_val.yaml` takes the training stream's per-example
+  draws at the training rates: condition dropout 0.1, changes of units (`units_block`) and distractors
+  (`distractor_block`). Every per-task training curve then has a validation twin over the same mix, the conditioned
+  and unconditioned branches split as in training (`ce_split/val/expression/data_cond`, `/data_uncond`).
 - **Options of the T8.3 recipe that have one value now.** A config that writes the value is accepted and the key
   ignored; any other value is refused with a message that names the key (flash-ansr 0.20.2 is the last release that
   builds the others); an absent key means the value. The T8.3 configs no longer write these keys.
@@ -50,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   add the query and value biases after the split (`q_bias`, `v_bias`); the decoder's cross-attention key projection
   has no bias. Decoder self-attention keeps its key bias: rotary embeddings rotate it by position. With the same
   weights, outputs agree with the previous code up to rounding; the T8.3 golden fixtures were regenerated. The
-  v25.0-T8.3-120M shape trains 16,640 parameters fewer. A state dict carrying the removed biases (`w_qkv.bias`,
+  v25.0-T8.3-M shape trains 16,640 parameters fewer. A state dict carrying the removed biases (`w_qkv.bias`,
   `w_kv.bias`, `cross_attention.w_k.bias`) no longer loads; models trained before this change run on their pinned
   releases.
 - **Saved `FitResult`s move to format 6**, which adds each candidate's `n_rows`, `coverage` and `fvu_all` and its
@@ -170,11 +174,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Under this format the stream never truncates a sequence: one longer than `max_seq_len` stops the stream with an
     error. The format requires the tagged dialect.
   - Helpers: `flash_ansr.utils.numerals`, `serialize_numeral_tokens`, `literal_numerals`.
-- **The `v25.0-T8.3-120M` configs are rebuilt for the T8.3 training run.** They take the T8.3 recipe on simplipy
-  0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `uint_frac_masked` format, a decoder
-  window of 256 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant learning rate
-  after warm-up. The only task block is the stated complexity, a control the caller may give.
-  `erfc` and `harmonic` are drawn at weight 0.01 each.
+- **The T8.3 configs: one recipe at four sizes, `v25.0-T8.3-XS`, `-S`, `-M` and `-L`.** M is the former
+  `v25.0-T8.3-120M`; XS, S and L take the v25.0-T8-3M, -20M and -1B shapes of release 0.19.1. The sizes differ in the
+  model's shape only, and each size's `model.yaml` and `train.yaml` state its trained parameters: 3,878,571 /
+  24,414,891 / 124,805,931 / 960,939,691 (an element that receives gradient in training; the embedding rows of
+  `<pad>`, `<eos>` and of 45 integer tokens the stream did not write in 71,680 examples are not counted). They take
+  the T8.3 recipe on simplipy 0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `uint_frac_masked` format,
+  a decoder window of 512 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant
+  learning rate after warm-up for at most 5M steps, the cooldown included. The only task block is the stated
+  complexity, a control the caller may give. `erfc` and `harmonic` are drawn at weight 0.01 each.
+  - The decoder window is an empirical value, not a bound. SimpliPy 0.16 has no size invariant, so no bound on a
+    training sequence's length can be written. The longest of 262,144 training sequences had 94 tokens, and a search
+    over legal trees of up to 17 operators found no tagged form above 86 tokens (95 with every wrapper). A longer
+    sequence stops the stream; nothing is truncated.
   - The vocabulary holds exactly the tokens the training stream can write, 170 in all: the numbers, `<constant>`,
     the complexity control, the expression wrappers, `<pad>`, `<bos>` and `<eos>`, the tagged dialect's delimiters
     and the engine's operators other than `+ - * / inv max min`, which the tagged dialect writes as bags.
@@ -258,6 +270,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **The logged compute (`total_pflops`) counts the output heads.** The 6·N·D estimate took N from the encoder and
+  decoder stacks only, so it left out the next-token head, which runs at every decoder position, and the outlier
+  head, which runs at every data point. N is now split by the positions a weight runs on (`flops_parameter_counts`):
+  encoder + outlier head per data point, decoder + next-token head per decoder position, and the numeric-channel
+  embedding per decoder position in steps whose batch carries a numeric channel. Runs logged before this change
+  report less compute than runs logged after it, by the heads' share.
 - **The split validation curves (`ce_split/val/...`) are logged without task blocks too**, like their training
   twins (`ce_split/train/...`). They were logged only when the batches carried task segments, so a run without task
   blocks logged `ce_split/train/expression/anchor` with no validation twin.

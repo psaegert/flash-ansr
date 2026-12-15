@@ -196,8 +196,9 @@ class FlashANSRDataset:
         #: still supplies the catalog's engine, variables and support bound.
         self.fixed_set = fixed_set
         # Fraction of generated examples emitted UNCONDITIONED (no condition) -> first-class optional
-        # condition (CFG). 0.0 = every example conditioned (original behavior). Set only on the TRAIN
-        # dataset; keep 0.0 on val so validation CE stays a pure conditioned metric.
+        # condition (CFG). 0.0 = every example conditioned (original behavior). A validation set at the
+        # training rate reads both branches; the trainer splits its CE by branch (ce_split/val/.../data_cond,
+        # .../data_uncond).
         #
         # `condition_dropout` is the v24 canonical name for the same probability (10% condition
         # dropout: the model has to learn to predict unconditionally). A dropped instance routes to

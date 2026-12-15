@@ -1,4 +1,4 @@
-# v25.0-T8.3-120M: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
+# v25.0-T8.3-XS: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
 # complexity in three forms, the 13 new operators) with:
 #   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
 #     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
@@ -8,10 +8,18 @@
 #   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
 #     complexity is stated only (as a control), never hypothesized;
 #   - erfc and harmonic at weight 0.01 each;
-#   - decoder_max_seq_len 256; a longer training sequence stops the stream (no truncation);
+#   - decoder_max_seq_len 512, an empirical value, not a bound (model.yaml); a longer training sequence stops
+#     the stream (no truncation);
 #   - T8's attention (no output gates, no QK-norm); every dense input projection under AdaMuon; absent inputs read as
 #     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
 #   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.
+#
+# The size family v25.0-T8.3-XS / -S / -M / -L: one recipe, four shapes. The sizes differ in model.yaml's shape only;
+# every other line of every file is the same in all four. This is XS, the v25.0-T8-3M shape (release 0.19.1): encoder
+# 192-d, 3 heads, 1 ISAB + 1 SAB, FFN 576; decoder 192-d, 3 heads, 3 layers, FFN 576. Trained parameters: 3,878,571 of
+# 3,887,595. A trained parameter receives gradient in training (no tensor is tied). The 9,024 not counted are the 47
+# embedding rows that received none on 71,680 training examples: <pad>, <eos>, and 45 integer tokens in 28..99 the
+# stream did not write. The history further down names the 120M configs the recipe descends from.
 #
 # v25.0-T8.3-120M (release 0.20.0): v25.0-T8.1-120M's recipe with the cross-entropy in its margin form (cross_entropy: margin;
 # Barron, Gnanapragasam & Tschannen 2026, arXiv:2610.31642). The fused form gives the target logit an exactly zero
@@ -67,13 +75,13 @@ optimizer:
     # The role rule (optimizers.ROLE_RULE): the dense input projections are AdaMuon matrices like every other dense
     # map. AdamW's sign-like steps on them would shift every instance's encoding alike.
 
-# Constant learning rate after warmup, open-ended. The cooldown is a separate run that resumes a checkpoint with a
-# schedule of its own (linear from this run's value at that step to 0); the scheduler keeps its step count across
-# the resume.
+# Constant learning rate after warmup, for at most 5M steps with the cooldown included. The cooldown is a separate
+# run that resumes a checkpoint with a schedule of its own (linear from this run's value at that step to 0); the
+# scheduler keeps its step count across the resume.
 lr_schedule:
   - [0, 0.0]
   - [15_000, 1e-4]
-  - [10_000_000, 1e-4]
+  - [5_000_000, 1e-4]
 
 batch_size: 128
 
@@ -94,7 +102,7 @@ compile_mode: 'reduce-overhead'
 wandb_watch_log: null
 wandb_watch_log_freq: 1000
 
-steps: 10_000_000
+steps: 5_000_000
 
 # Outlier-head auxiliary loss, kept small so the head does not distort the encoder.
 # pos_weight 1.0 yields calibrated suspicion scores rather than a tuned operating point.

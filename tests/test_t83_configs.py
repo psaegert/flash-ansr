@@ -1,8 +1,9 @@
 """The v25.0-T8.3 configs state the T8.3 recipe and stay internally consistent.
 
 The recipe: the new operators and the coherence prior, the operator tiers (erfc and harmonic at 0.01), a holdout list
-that stays local, no attention gates and no QK-norm, and a vocabulary that is exactly what the stream can write. Read
-as YAML only, so nothing here builds a model or a catalog.
+that stays local, no attention gates and no QK-norm, and a vocabulary that is exactly what the stream can write. The
+size family XS / S / M / L holds that recipe four times and differs in the model's shape only. Read as YAML only, so
+nothing here builds a model or a catalog.
 """
 import pathlib
 import re
@@ -27,8 +28,29 @@ NEW_OPERATOR_WEIGHTS = {"erf": 0.25, "besselj": 0.25, "max": 0.07, "min": 0.07, 
                         "erfc": 0.01, "harmonic": 0.01}
 ENGINE = "acj-4-llm_0.16"
 
+SIZES = ("XS", "S", "M", "L")
+FILES = ("model.yaml", "train.yaml", "dataset_train.yaml", "dataset_val.yaml", "catalog_train.yaml", "tokenizer.yaml")
+# The v25.0-T8 shapes (release 0.19.1: T8-3M, T8-20M, T8-120M, T8-1B), with each size's trained parameters (an element
+# that receives gradient in training; the embedding rows of <pad>, <eos> and of 45 integer tokens the stream did not
+# write in 71,680 examples are not counted).
+SHAPES = {
+    "XS": dict(encoder_dim=192, encoder_n_heads=3, encoder_n_isab=1, encoder_n_sab=1, encoder_ffn_hidden_dim=576,
+               decoder_input_dim=192, decoder_model_dim=192, decoder_n_heads=3, decoder_n_layers=3,
+               decoder_ffn_hidden_dim=576),
+    "S": dict(encoder_dim=384, encoder_n_heads=6, encoder_n_isab=2, encoder_n_sab=2, encoder_ffn_hidden_dim=1152,
+              decoder_input_dim=384, decoder_model_dim=384, decoder_n_heads=6, decoder_n_layers=6,
+              decoder_ffn_hidden_dim=1152),
+    "M": dict(encoder_dim=640, encoder_n_heads=10, encoder_n_isab=5, encoder_n_sab=5, encoder_ffn_hidden_dim=1920,
+              decoder_input_dim=640, decoder_model_dim=640, decoder_n_heads=10, decoder_n_layers=10,
+              decoder_ffn_hidden_dim=1920),
+    "L": dict(encoder_dim=1280, encoder_n_heads=20, encoder_n_isab=10, encoder_n_sab=10, encoder_ffn_hidden_dim=3840,
+              decoder_input_dim=1280, decoder_model_dim=1280, decoder_n_heads=20, decoder_n_layers=20,
+              decoder_ffn_hidden_dim=3840),
+}
+TRAINED = {"XS": "3,878,571", "S": "24,414,891", "M": "124,805,931", "L": "960,939,691"}
 
-def _load(name: str, size: str = "120M") -> dict:
+
+def _load(name: str, size: str = "M") -> dict:
     with open(get_path("configs", f"v25.0-T8.3-{size}", name)) as f:
         return yaml.safe_load(f)
 
@@ -51,7 +73,14 @@ def test_training_uses_the_margin_cross_entropy():
 def test_the_training_stream_carries_arm_uh():
     block = validate_units_block(_load("dataset_train.yaml")["units_block"])
     assert block == {"p_identity": 0.5, "log2_scale_max": 100, "log2_literal_max": 100, "max_redraws": 400}
-    assert "units_block" not in _load("dataset_val.yaml")
+
+
+def test_validation_reads_the_training_mix():
+    # the training stream's recipe and per-example draws at the training rates, so each training curve has a
+    # validation twin over the same mix; a fixed set adds only the file it is served from
+    train, val = _load("dataset_train.yaml"), _load("dataset_val.yaml")
+    assert {key: value for key, value in val.items() if key != "fixed_set"} == train
+    assert val["condition_dropout"] == 0.1
 
 
 def test_the_catalog_has_the_new_operators_and_the_coherence_prior():
@@ -83,11 +112,12 @@ def test_every_catalog_operator_is_in_the_vocabulary_or_written_as_a_bag():
     assert not operators & bags
 
 
-def test_the_holdout_list_stays_local():
+@pytest.mark.parametrize("size", SIZES)
+def test_the_holdout_list_stays_local(size: str):
     # the pool list stays out of git; the catalog names an untracked local file beside it
-    catalog = _load("catalog_train.yaml")
+    catalog = _load("catalog_train.yaml", size)
     assert catalog["holdout_pools"] == "./holdout.local.yaml" and "holdout_cache" not in catalog
-    local = pathlib.Path(get_path("configs", "v25.0-T8.3-120M", "holdout.local.yaml"))
+    local = pathlib.Path(get_path("configs", f"v25.0-T8.3-{size}", "holdout.local.yaml"))
     if not local.exists():
         pytest.skip("holdout.local.yaml is local and not on this machine")
     spec = yaml.safe_load(local.read_text())
@@ -100,21 +130,56 @@ def test_the_holdout_key_is_precise():
     assert _load("catalog_train.yaml")["holdout_family"] == "precise"
 
 
-@pytest.mark.parametrize("name", ["model.yaml", "train.yaml", "dataset_train.yaml", "dataset_val.yaml",
-                                  "catalog_train.yaml", "tokenizer.yaml"])
-def test_every_file_parses(name: str):
-    assert isinstance(_load(name), dict)
+@pytest.mark.parametrize("size", SIZES)
+@pytest.mark.parametrize("name", FILES)
+def test_every_file_parses(name: str, size: str):
+    assert isinstance(_load(name, size), dict)
 
 
-def test_the_streams_state_three_complexity_forms_and_training_has_distractors():
+@pytest.mark.parametrize("size", SIZES)
+def test_the_sizes_share_one_recipe(size: str):
+    # every file but model.yaml is the M file (the first line names the size; model.yaml and train.yaml state the
+    # size and its trained count), and model.yaml differs in the shape only
+    for name in FILES:
+        if name == "model.yaml":
+            this, m = _load(name, size), _load(name)
+            assert {k for k in set(this) | set(m) if this.get(k) != m.get(k)} <= set(SHAPES["M"])
+        else:
+            assert _load(name, size) == _load(name)
+        if name not in ("model.yaml", "train.yaml"):
+            lines = pathlib.Path(get_path("configs", f"v25.0-T8.3-{size}", name)).read_text().split("\n")
+            m_lines = pathlib.Path(get_path("configs", "v25.0-T8.3-M", name)).read_text().split("\n")
+            assert lines[0].startswith(f"# v25.0-T8.3-{size}: ") and lines[1:] == m_lines[1:]
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_each_size_takes_its_t8_shape_and_states_its_trained_count(size: str):
+    model = _load("model.yaml", size)
+    assert {key: model[key] for key in SHAPES[size]} == SHAPES[size]
+    for name in ("model.yaml", "train.yaml"):
+        lines = pathlib.Path(get_path("configs", f"v25.0-T8.3-{size}", name)).read_text().split("\n")
+        text = " ".join(" ".join(line.lstrip("# ") for line in lines if line.startswith("#")).split())
+        assert f"This is {size}," in text and f"Trained parameters: {TRAINED[size]} of" in text
+
+
+def test_the_decoder_holds_512_tokens_and_the_trunk_at_most_5m_steps():
+    # 512 is empirical (the longest of 262,144 training sequences had 94 tokens), not a bound; the 5M steps include
+    # the cooldown, a branch that resumes a checkpoint with its own schedule
+    assert _load("model.yaml")["decoder_max_seq_len"] == 512
+    train = _load("train.yaml")
+    assert train["steps"] == 5_000_000
+    assert train["lr_schedule"][-1][0] == 5_000_000
+    assert float(train["lr_schedule"][-1][1]) == float(train["lr_schedule"][-2][1]) == 1e-4
+
+
+def test_the_streams_state_three_complexity_forms_and_carry_distractors():
     train, val = _load("dataset_train.yaml"), _load("dataset_val.yaml")
     for stream in (train, val):
         block = stream["complexity_block"]
         assert block["forms"] == {"exact": 1, "spread": 1, "bounds": 1}
         assert block["spread"] == block["bounds"] == {"median": 20000, "log_sd": 1.0}
         assert "p_hypothesize" not in block   # the complexity is stated only
-    assert train["distractor_block"] == {"p_instance": 0.2, "p_continue": 0.5}
-    assert "distractor_block" not in val
+    assert train["distractor_block"] == val["distractor_block"] == {"p_instance": 0.2, "p_continue": 0.5}
     assert "<range>" in _load("tokenizer.yaml")["special_tokens"]
 
 

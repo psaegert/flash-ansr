@@ -1,4 +1,4 @@
-# v25.0-T8.3-120M: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
+# v25.0-T8.3-S: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
 # complexity in three forms, the 13 new operators) with:
 #   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
 #     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
@@ -8,10 +8,18 @@
 #   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
 #     complexity is stated only (as a control), never hypothesized;
 #   - erfc and harmonic at weight 0.01 each;
-#   - decoder_max_seq_len 256; a longer training sequence stops the stream (no truncation);
+#   - decoder_max_seq_len 512, an empirical value, not a bound (model.yaml); a longer training sequence stops
+#     the stream (no truncation);
 #   - T8's attention (no output gates, no QK-norm); every dense input projection under AdaMuon; absent inputs read as
 #     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
 #   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.
+#
+# The size family v25.0-T8.3-XS / -S / -M / -L: one recipe, four shapes. The sizes differ in model.yaml's shape only;
+# every other line of every file is the same in all four. This is S, the v25.0-T8-20M shape (release 0.19.1): encoder
+# 384-d, 6 heads, 2 ISAB + 2 SAB, FFN 1152; decoder 384-d, 6 heads, 6 layers, FFN 1152. Trained parameters: 24,414,891
+# of 24,432,939. A trained parameter receives gradient in training (no tensor is tied). The 18,048 not counted are the
+# 47 embedding rows that received none on 71,680 training examples: <pad>, <eos>, and 45 integer tokens in 28..99 the
+# stream did not write. The history further down names the 120M configs the recipe descends from.
 #
 # v25.0-T8.3-120M (release 0.20.0): v25.0-T8.1-120M with the T8.3 changes:
 #   - SimpliPy 0.15's engine with its 13 new operators (floor, ceil, erf, erfc, harmonic, max, min, mod, atan2,
@@ -36,23 +44,27 @@ tokenizer: './tokenizer.yaml'
 pre_encoder_noise_scale: 0.1
 
 encoder_max_n_variables: 18
-encoder_dim: 640
-encoder_n_heads: 10
-encoder_n_isab: 5
-encoder_n_sab: 5
+encoder_dim: 384
+encoder_n_heads: 6
+encoder_n_isab: 2
+encoder_n_sab: 2
 encoder_n_inducing_points: 128
 encoder_n_seeds: 128
-encoder_ffn_hidden_dim: 1920
+encoder_ffn_hidden_dim: 1152
 encoder_dropout: 0.1
 
-decoder_input_dim: 640
-decoder_model_dim: 640
-decoder_n_heads: 10
-decoder_n_layers: 10
-# 256 tokens: the longest training sequence must fit (the stream stops on one that does not; nothing is
-# truncated). Only RoPE's non-persistent table depends on this value.
-decoder_max_seq_len: 256
-decoder_ffn_hidden_dim: 1920
+decoder_input_dim: 384
+decoder_model_dim: 384
+decoder_n_heads: 6
+decoder_n_layers: 6
+# 512 tokens, an empirical value, not a bound. No bound on a training sequence's length can be written: SimpliPy 0.16
+# has no size invariant (it distributes powers over products), so the canonical form of a draw is not bounded by
+# the draw's operator count. Measured on the T8.3 training stream: the longest of 262,144 sequences had 94 tokens
+# (p99.9 63), and a search over legal trees of up to 17 operators for the longest tagged form found none above 86
+# tokens (95 with every wrapper and a full complexity block). A longer sequence stops the stream with a ValueError;
+# nothing is truncated. The value costs no parameters: only RoPE's non-persistent table depends on it.
+decoder_max_seq_len: 512
+decoder_ffn_hidden_dim: 1152
 decoder_dropout: 0.1
 
 use_checkpointing: false

@@ -78,7 +78,7 @@ class TestPromptOptions:
 
 @pytest.fixture(scope="module")
 def t83_tokenizer() -> Tokenizer:
-    return Tokenizer.from_config(get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml"))
+    return Tokenizer.from_config(get_path("configs", "v25.0-T8.3-M", "tokenizer.yaml"))
 
 
 class TestDatasetOptions:
@@ -139,7 +139,7 @@ class TestTargetDialect:
 
 
 #: The vocabulary the model configs here are built with.
-T83_TOKENIZER = get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml")
+T83_TOKENIZER = get_path("configs", "v25.0-T8.3-M", "tokenizer.yaml")
 
 
 def _test_model_config() -> dict:

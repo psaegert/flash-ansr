@@ -9,6 +9,7 @@ import torch
 
 from flash_ansr import get_path
 from flash_ansr.train import Trainer
+from flash_ansr.train.train import flops_parameter_counts
 
 
 class TestTrain(unittest.TestCase):
@@ -18,6 +19,9 @@ class TestTrain(unittest.TestCase):
     @mock.patch('wandb.log')
     def test_train(self, mock_log, mock_init):
         trainer = Trainer.from_config(get_path('configs', 'test', 'train.yaml'))
+        # the trainer's compute measure counts what flops_parameter_counts names, heads included
+        self.assertEqual((trainer.encoder_parameters, trainer.decoder_parameters, trainer.numeric_parameters),
+                         flops_parameter_counts(trainer.model))
 
         steps = 2
         device = 'cpu'
