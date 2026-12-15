@@ -6,7 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The exact constants format** (`constants_format: "uint_frac_exact"`, `flash_ansr.utils.numerals`). A target writes
+  every structural number as its value, at any size, and every free parameter that SimpliPy keeps exact at a digit
+  budget of 3 (`SimpliPyEngine.number_form(value, digits=3)` is `'exact'`: `1/2`, `20`, `22.3`, `1e23`) as its value
+  too; any other free parameter is `<constant>`. Integers above 100 continue with the digit tokens `_0`..`_9`,
+  integers from `10^6` on end in `<e> k`, and a negative value is `neg` before its magnitude. Under a change of units
+  the written value is the literal's exact value in the new units. The format is read from the vocabulary; checkpoints
+  in `uint_frac_masked` load and decode as before, and both formats read through one reader. The stream counts the
+  free parameters written as values and as `<constant>` (`n_fittable_values`, `n_fittable_placeholders`,
+  `n_fittable_pi`). `flash_ansr.data.streaming.target_numerals` is the per-site decision; `prior.encode_candidate`
+  writes candidates in the tokenizer's format.
+
 ### Changed
+- **SimpliPy is pinned to a commit** that carries `SimpliPyEngine.number_form`, which no SimpliPy release has yet.
+  Installing flash-ansr builds SimpliPy from source (a Rust toolchain is needed). The pin is replaced with the release
+  that carries `number_form` before the next flash-ansr release.
 - **The T8.3 validation recipe reads the training mix.** `dataset_val.yaml` takes the training stream's per-example
   draws at the training rates: condition dropout 0.1, changes of units (`units_block`) and distractors
   (`distractor_block`). Every per-task training curve then has a validation twin over the same mix, the conditioned

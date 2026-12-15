@@ -256,6 +256,10 @@ torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
 
 ## Adding a new config
 - Copy a full run bundle (e.g. `configs/v25.0-T8.3-M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
+  For targets that write exact numbers as values, declare `constants_format: "uint_frac_exact"` and add the
+  digit tokens `_0`..`_9` and `<e>` to `special_tokens` (the format needs `neg` among the operators). The stream
+  then counts, per batch, the free parameters written as values (`n_fittable_values`) and as `<constant>`
+  (`n_fittable_placeholders`, of which `n_fittable_pi` SimpliPy writes with pi factored out).
 - Update paths and tokenizer/operator choices; ensure special prompt tokens exist before enabling prompt features.
 - Prefer cloning configs instead of mutating in-place to keep saved YAMLs portable.
 

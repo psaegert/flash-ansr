@@ -1449,10 +1449,11 @@ class FlashANSRModel(nn.Module):
         return self._realize_numerals(encoded_expression)
 
     def _realize_numerals(self, encoded_expression: list[int]) -> list[str] | None:
-        """Integer-fraction format: spelled numbers become SimpliPy numerals, then the expression decode's own
-        filter applies (special tokens dropped unless they are expression content). ``None`` when a number is
-        malformed: an integer token, or ``<frac>`` without two integers in lowest terms (2 <= q <= 100), is
-        never what training wrote, so the beam is not a candidate."""
+        """Spelled numbers become SimpliPy numerals (:func:`flash_ansr.utils.numerals.realize_numbers`, both
+        constants formats), then the expression decode's own filter applies (special tokens dropped unless they are
+        expression content). ``None`` when a number is malformed (a ``<frac>`` without two integers in lowest terms,
+        a digit or ``<e>`` token that continues no integer): it is never what training wrote, so the beam is not a
+        candidate."""
         from flash_ansr.utils.numerals import realize_numbers
 
         tokens = [self.tokenizer.idx2token[int(index)] for index in encoded_expression]

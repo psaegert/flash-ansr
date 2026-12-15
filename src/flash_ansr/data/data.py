@@ -29,7 +29,7 @@ from flash_ansr.data.serialization import (
     tagged_target_tokens,
 )
 from flash_ansr.data.holdout_family import check_holdout_family
-from flash_ansr.data.streaming import SharedMemoryWorkerPool
+from flash_ansr.data.streaming import NUMBER_VALUE_COUNTER_KEYS, SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
 from flash_ansr.data.fixed_set import FIXED_SET_META_KEY, FixedSet
 from flash_ansr.data.missing_values import MISSING_COUNTER_KEYS, validate_missing_values
@@ -215,14 +215,20 @@ class FlashANSRDataset:
             self.unconditional_prob = condition_dropout
         else:
             self.unconditional_prob = float(unconditional_prob)
-        # Targets are written in the integer-fraction format: structural numbers ride integer tokens and every
-        # free parameter is <constant>; <float> carries the numbers the CALLER supplies (a stated complexity).
-        # The format's tokens and <float> are required.
-        required_tokens = ("<constant>", *numerals.NUMERAL_SPECIAL_TOKENS, COMPACT_CONSTANT_TOKEN)
+        # Targets are written in the vocabulary's constants format (flash_ansr.utils.numerals): in the integer-fraction
+        # format structural numbers ride integer tokens and every free parameter is <constant>; in the exact format
+        # a free parameter SimpliPy keeps exact is written as its value too, a negative one with the grammar's neg.
+        # <float> carries the numbers the CALLER supplies (a stated complexity). The format's tokens and <float>
+        # are required.
+        self.constants_format = tokenizer.constants_format or numerals.CONSTANTS_FORMAT
+        required_tokens: tuple[str, ...] = (
+            "<constant>", *numerals.FORMAT_TOKENS[self.constants_format], COMPACT_CONSTANT_TOKEN)
+        if self.constants_format == numerals.EXACT_FORMAT:
+            required_tokens = (*required_tokens, numerals.NEG_TOKEN)
         missing_tokens = [token for token in required_tokens if token not in tokenizer]
         if missing_tokens:
             raise ValueError(
-                f"the {numerals.CONSTANTS_FORMAT!r} constants format requires the special tokens "
+                f"the {self.constants_format!r} constants format requires the tokens "
                 f"{list(required_tokens)}, but the tokenizer is missing {missing_tokens}."
             )
         # Targets are the engine's TAGGED CANONICAL output (contract A3), the form the integer-fraction format's
@@ -249,6 +255,10 @@ class FlashANSRDataset:
                     "target (simplification may produce any engine operator, sampled or not). Add them to the "
                     "tokenizer's operators."
                 )
+            if self.constants_format == numerals.EXACT_FORMAT:
+                # The exact format keeps a fittable number by SimpliPy's own decision; an engine without it is
+                # refused here, not in a worker.
+                numerals.check_number_form(engine)
         # The task block: the optional stated <complexity>, compact on the numeric channel, requiring the expression
         # wrappers and its block tokens up front.
         # An optional `spread` turns the stated complexity into a mean and a spread:
@@ -960,7 +970,7 @@ class FlashANSRDataset:
         for counter_key in ("n_skipped_task_blocks",
                             "n_dropped_nonfinite", "n_numerals_out_of_set",
                             *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
-                            *MISSING_COUNTER_KEYS):
+                            *MISSING_COUNTER_KEYS, *NUMBER_VALUE_COUNTER_KEYS):
             value = metadata_and_constants.get(counter_key)
             if value is not None:
                 self.stream_counters[counter_key] = (

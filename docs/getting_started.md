@@ -27,7 +27,12 @@ The reference checkpoint for this release is [`psaegert/flash-ansr-v25.0-T8-20M`
 By default models are cached under `./models/` relative to the package root and can be uninstalled with `flash_ansr remove <repo>`.
 Models can also be managed with the Python API via `flash_ansr.model.manage.install_model` and `flash_ansr.model.manage.remove_model`, and `flash_ansr.get_path('models', repo)` resolves the cached directory.
 
-`FlashANSR.load` requires a checkpoint whose vocabulary is in the `uint_frac_masked` constants format: `<constant>` for every free parameter, the integer tokens `<0>`..`<100>` and `<frac>` for the structural numbers (a fraction is `<frac> <p> <q>`). A vocabulary of the earlier IEEE-754 constants format, which carries `<ieee754>`, is refused at load with a message naming that token; T8-era models run on flash-ansr 0.19.1 with simplipy 0.14.8.
+`FlashANSR.load` requires a checkpoint whose vocabulary is in one of two constants formats:
+
+- `uint_frac_masked`: `<constant>` for every free parameter, the integer tokens `<0>`..`<100>` and `<frac>` for the structural numbers (a fraction is `<frac> <p> <q>`).
+- `uint_frac_exact`: every structural number, and every free parameter that SimpliPy keeps exact at a digit budget of 3 (its `number_form`, e.g. `1/2`, `20`, `22.3`, `1e23`), is written as its value; any other free parameter is `<constant>`. Integers above 100 continue with the digit tokens `_0`..`_9` (`101` is `<10> _1`), integers from `10^6` on end in `<e> k` (`10^23` is `<1> <e> <23>`), and a negative value is the operator `neg` before its magnitude (`-4/3` is `neg <frac> <4> <3>`).
+
+The format is read from the vocabulary (`Tokenizer.constants_format`). A vocabulary of the earlier IEEE-754 constants format, which carries `<ieee754>`, is refused at load with a message naming that token; T8-era models run on flash-ansr 0.19.1 with simplipy 0.14.8.
 
 ## Minimal inference Example
 ```python

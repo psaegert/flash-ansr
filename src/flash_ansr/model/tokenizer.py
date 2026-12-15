@@ -11,9 +11,7 @@ from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils import numerals
 
 #: The constants formats this build serves, by the name tokenizer.yaml declares, with the tokens each needs.
-CONSTANTS_FORMATS: dict[str, tuple[str, ...]] = {
-    numerals.CONSTANTS_FORMAT: numerals.NUMERAL_SPECIAL_TOKENS,
-}
+CONSTANTS_FORMATS: dict[str, tuple[str, ...]] = dict(numerals.FORMAT_TOKENS)
 
 
 class Tokenizer:
@@ -89,6 +87,11 @@ class Tokenizer:
                 raise ValueError(
                     f"This tokenizer declares constants_format {declared!r} but lacks {missing[:5]}"
                     f"{' ...' if len(missing) > 5 else ''} ({len(missing)} token(s)). Regenerate the configuration.")
+            # ... and no more: the alphabet names the format a checkpoint is served in.
+            if tokenizer.constants_format != declared:
+                raise ValueError(
+                    f"This tokenizer declares constants_format {declared!r}, but its alphabet is the "
+                    f"{tokenizer.constants_format!r} format's. Regenerate the configuration.")
 
         return tokenizer
 
@@ -96,11 +99,11 @@ class Tokenizer:
     def constants_format(self) -> str | None:
         """The constants format this vocabulary serves, read from its alphabet.
 
-        ``'uint_frac_masked'`` for a vocabulary with ``<frac>`` and the integer tokens
-        (:mod:`flash_ansr.utils.numerals`), ``None`` for one without. Read from the tokens, not from a stored name,
-        so a tokenizer built from a bare list answers too.
+        ``'uint_frac_exact'`` for a vocabulary with ``<e>``, ``'uint_frac_masked'`` for one with ``<frac>`` and the
+        integer tokens only (:mod:`flash_ansr.utils.numerals`), ``None`` for one without. Read from the tokens, not
+        from a stored name, so a tokenizer built from a bare list answers too.
         """
-        return numerals.CONSTANTS_FORMAT if numerals.FRACTION_TOKEN in self.token2idx else None
+        return numerals.vocabulary_format(self.token2idx)
 
     def encode(self, tokens: list[str], return_tensors: bool = False, add_bos: bool = False, add_eos: bool = False, oov: Literal['raise', 'unk'] = 'raise') -> list[int] | torch.Tensor:
         '''

@@ -302,6 +302,13 @@ def fittable_slots(engine: "SimpliPyEngine", expression: "list[str]") -> "list[b
             for _, value, role in sites if value not in _SPECIAL_CONSTANT_TOKENS]
 
 
+def literal_site_roles(engine: "SimpliPyEngine", expression: "list[str]") -> "list[Any]":
+    """Per non-special literal site of ``expression``, in positional order (the slots of :func:`fittable_slots`),
+    its ``simplipy.masking.Role``: where the number stands, which SimpliPy's ``number_form`` reads it by."""
+    sites = masking.literal_sites(list(expression), engine)
+    return [role for _, value, role in sites if value not in _SPECIAL_CONSTANT_TOKENS]
+
+
 def literal_numerals(engine: "SimpliPyEngine", expression: list[str], keep_specials: bool = False) -> list[str]:
     """The literal sites of ``expression`` as SimpliPy wrote them (``'2'``, ``'3/2'``, ``'0.25'``), in the order
     :func:`mask_literals_positional` returns their values: the i-th numeral belongs to the i-th ``<constant>``

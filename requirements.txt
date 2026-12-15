@@ -6,7 +6,9 @@ pyyaml
 safetensors
 scikit-learn>=1.0
 scipy>=1.7
-simplipy>=0.16,<0.17
+# Pre-release pin: SimpliPyEngine.number_form is in no SimpliPy release yet. Replace with the release that carries it
+# before any flash-ansr release.
+simplipy @ git+https://github.com/psaegert/simplipy@8becff1137293b20ec5d627be75e7ec19cc369b3
 symbolic-data>=0.21.1,<0.22
 torch>=2.0
 torch_optimizer

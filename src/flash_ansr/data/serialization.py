@@ -1,7 +1,8 @@
 """Target serialization for training sequences.
 
-The literal sites of a skeleton are written in the integer-fraction format (:mod:`flash_ansr.utils.numerals`):
-a fittable literal is ``<constant>``, a structural number an integer token or ``<frac> <p> <q>``. No expression
+The literal sites of a skeleton are written in the vocabulary's constants format (:mod:`flash_ansr.utils.numerals`):
+in the integer-fraction format a fittable literal is ``<constant>`` and a structural number an integer token or
+``<frac> <p> <q>``; in the exact format a fittable literal SimpliPy keeps exact is written as its value too. No expression
 token carries a value on the numeric channel. The compact ``<float>`` token carries the numbers a CALLER supplies
 (the stated complexity) and never appears inside an expression.
 """
@@ -86,8 +87,9 @@ def _is_constant_placeholder(token: str) -> bool:
 def serialize_numeral_tokens(
     tokens: Sequence[str],
     numerals: "Sequence[str | None]",
+    constants_format: str | None = None,
 ) -> tuple[list[str], list[float], int]:
-    """Spell the literal sites of a skeleton in the integer-fraction format (:mod:`flash_ansr.utils.numerals`).
+    """Spell the literal sites of a skeleton in a constants format (:mod:`flash_ansr.utils.numerals`).
 
     Parameters
     ----------
@@ -95,14 +97,17 @@ def serialize_numeral_tokens(
         The skeleton; its literal sites are the ``<constant>`` / ``C_<i>`` placeholders.
     numerals : Sequence[str or None]
         One entry per placeholder, in order: the site's SimpliPy numeral string to spell, or ``None`` to keep
-        the placeholder (a fittable literal).
+        the placeholder (a fittable literal the format does not write as a value).
+    constants_format : str, optional
+        The format to spell in: ``'uint_frac_masked'`` (the default) or ``'uint_frac_exact'``.
 
     Returns
     -------
     tuple[list[str], list[float], int]
-        ``(serialized_tokens, numeric_values, n_out_of_set)``. A numeral the format cannot spell exactly (an
-        integer beyond +-100, a rational beyond the denominator or numerator range, a non-rational decimal)
-        becomes ``<constant>``, a free parameter, and is counted in ``n_out_of_set``. ``numeric_values`` is
+        ``(serialized_tokens, numeric_values, n_out_of_set)``. A numeral the format cannot spell exactly
+        becomes ``<constant>``, a free parameter, and is counted in ``n_out_of_set``: in the integer-fraction
+        format an integer beyond +-100 or a rational beyond the denominator or numerator range; in the exact
+        format only a numeral that does not read as a number. ``numeric_values`` is
         NaN for every output token: no expression token carries a value on the numeric channel.
 
     Raises
@@ -110,7 +115,9 @@ def serialize_numeral_tokens(
     ValueError
         On a placeholder/numerals count mismatch.
     """
-    from flash_ansr.utils.numerals import spell_numeral
+    from flash_ansr.utils.numerals import CONSTANTS_FORMAT, spell
+
+    constants_format = CONSTANTS_FORMAT if constants_format is None else constants_format
 
     tokens = list(tokens)
     numerals = list(numerals)
@@ -131,7 +138,7 @@ def serialize_numeral_tokens(
         if numeral is None:
             serialized.append(MASKED_CONSTANT_TOKEN)
             continue
-        spelled = spell_numeral(numeral)
+        spelled = spell(numeral, constants_format)
         if spelled is None:
             n_out_of_set += 1
             serialized.append(MASKED_CONSTANT_TOKEN)

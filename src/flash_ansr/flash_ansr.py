@@ -66,7 +66,7 @@ from flash_ansr.utils.generation import GenerationConfig, SoftmaxSamplingConfig,
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import NonFiniteExpressionError, numeral_value, record_non_finite_drop, simplify_and_mask, simplify_realized
 from flash_ansr.data.serialization import TAGGED_DIALECT_TOKENS
-from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT, FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
+from flash_ansr.utils.numerals import FORMAT_TOKENS as NUMERALS_FORMATS, FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
 from flash_ansr.utils.tensor_ops import pad_input_set
 from flash_ansr.inference import Candidate, FitResult, build_candidate_ledger, _best_constants
 from flash_ansr.estimator_config import RefineConfig, ComputeConfig, ranking_from
@@ -1782,16 +1782,16 @@ class FlashANSR(BaseEstimator):
     def _validate_checkpoint(self) -> None:
         """Refuse a checkpoint this harness does not serve, at LOAD time, before any compute is spent.
 
-        This harness serves one constants format, read from the vocabulary: integer tokens and ``<frac>``
-        (:mod:`flash_ansr.utils.numerals`). A vocabulary in the IEEE-754 constants format is refused with the
-        release that runs it.
+        This harness serves the constants formats of :mod:`flash_ansr.utils.numerals`, read from the vocabulary:
+        integer tokens and ``<frac>``, with or without the exact format's digit and ``<e>`` tokens. A vocabulary in
+        the IEEE-754 constants format is refused with the release that runs it.
         """
         if IEEE754_SPAN_TOKEN in self.tokenizer:
             raise ValueError(ieee754_vocabulary_refusal("This checkpoint's vocabulary"))
-        if self.tokenizer.constants_format != NUMERALS_FORMAT:
+        if self.tokenizer.constants_format not in NUMERALS_FORMATS:
             raise ValueError(
-                f"This checkpoint's vocabulary has no {NUMERAL_FRACTION_TOKEN}, so it is not a {NUMERALS_FORMAT!r} "
-                f"model, the one constants format this version serves. A checkpoint from before the IEEE-754 "
+                f"This checkpoint's vocabulary has no {NUMERAL_FRACTION_TOKEN}, so it is in none of the constants "
+                f"formats this version serves ({sorted(NUMERALS_FORMATS)}). A checkpoint from before the IEEE-754 "
                 f"constants format runs on a 0.14.x release.")
 
     def _truncate_input(self, X: np.ndarray | torch.Tensor | pd.DataFrame) -> np.ndarray | torch.Tensor | pd.DataFrame:

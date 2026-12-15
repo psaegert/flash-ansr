@@ -53,9 +53,14 @@ def encode_candidate(expression: list[str], *, engine: Any, tokenizer: Any,
     the vocabulary cannot spell).
 
     The model's output format, through the training stream's own steps: positional literal masking, the
-    fittable-slot policy, the structural literals spelled from SimpliPy's numerals, the tokenizer. A
-    fittable literal becomes the model's ``<constant>`` placeholder, a structural literal (pow exponent,
-    rootn index) is spelled as an integer or fraction."""
+    per-site decision of :func:`flash_ansr.data.streaming.target_numerals` in the vocabulary's constants format,
+    the tokenizer. A structural literal (pow exponent, rootn index) is spelled as its value; a fittable literal
+    becomes the model's ``<constant>`` placeholder, or in the exact format its value where SimpliPy keeps it exact
+    (read in SimpliPy's default mode)."""
+    from flash_ansr.data.streaming import target_numerals
+    from flash_ansr.utils.numerals import CONSTANTS_FORMAT
+
+    constants_format = getattr(tokenizer, "constants_format", None) or CONSTANTS_FORMAT
     try:
         masked, values = mask_literals_positional(engine, expression)
         placeheld = fittable_slots(engine, expression)
@@ -66,8 +71,11 @@ def encode_candidate(expression: list[str], *, engine: Any, tokenizer: Any,
     site_numerals = literal_numerals(engine, expression)
     if len(site_numerals) != len(values):
         return None
-    tokens, _numeric, _n_out_of_set = serialize_numeral_tokens(
-        masked, [None if kept else numeral for numeral, kept in zip(site_numerals, placeheld)])
+    try:
+        spelled = target_numerals(engine, expression, site_numerals, values, constants_format)
+    except ValueError:
+        return None
+    tokens, _numeric, _n_out_of_set = serialize_numeral_tokens(masked, spelled, constants_format)
     body = ["<expression>", *tokens, "</expression>"] if wrap else tokens
     try:
         ids = tokenizer.encode(body, oov="raise")

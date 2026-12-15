@@ -28,8 +28,10 @@ from flash_ansr.data.serialization import (
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils.cpus import available_cores
 from flash_ansr.utils.numeric import NUMERIC_DTYPE_NP
+from flash_ansr.utils import numerals
 from flash_ansr.utils.skeleton import (
-    NonFiniteExpressionError, fittable_slots, literal_numerals, mask_literals_positional, numeral_value)
+    NonFiniteExpressionError, fittable_slots, literal_numerals, literal_site_roles, mask_literals_positional,
+    numeral_value)
 from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
 from flash_ansr.data.error_bars import problem_bars, rescale_bars
 from flash_ansr.data.missing_values import draw_missing, encoder_view
@@ -54,6 +56,10 @@ TASK_SEGMENT_COMPLEXITY = 1
 #: and every other reason (an entry that raised a permanent catalog error, whose message names it).
 PLACEHOLDER_REASONS = ("max_trials_exhausted", "entry_error")
 
+#: The exact format's per-batch counters (flash_ansr.utils.numerals): fittable literal sites written as their values,
+#: fittable sites written <constant>, and among those the sites SimpliPy writes with pi factored out.
+NUMBER_VALUE_COUNTER_KEYS = ("n_fittable_values", "n_fittable_placeholders", "n_fittable_pi")
+
 
 def write_target(engine: Any, problem: Any, mode: Any) -> "tuple[list[str], list[str], list[str], list[float], list[Any]]":
     """The stream's target for one realized problem: its concrete expression, the tagged canonical form of it (in the
@@ -69,6 +75,52 @@ def write_target(engine: Any, problem: Any, mode: Any) -> "tuple[list[str], list
     skeleton, literal_values = mask_literals_positional(engine, target_expression, keep_specials=True)
     site_numerals = literal_numerals(engine, target_expression, keep_specials=True)
     return expression, target_expression, skeleton, literal_values, site_numerals
+
+
+def target_numerals(engine: Any, target_expression: Sequence[str], site_numerals: Sequence[str],
+                    literals: Sequence[float], constants_format: str, mode: Any = None,
+                    counts: dict[str, int] | None = None) -> list[str | None]:
+    """Per literal site of a target, the numeral to spell, or ``None`` for ``<constant>``
+    (:func:`flash_ansr.data.serialization.serialize_numeral_tokens` takes the list).
+
+    simplipy's ``mask_fittable`` decides per site. A structural number is spelled from the numeral SimpliPy wrote
+    (exact; a float would not tell 1/3 from 0.3333...). A fittable number is ``<constant>`` in the integer-fraction
+    format; in the exact format it is written as its value iff SimpliPy's own ``number_form`` keeps it exact at the
+    site's place, in ``mode``, the mode the target was canonicalized in. Its value is the numeral's, re-valued by
+    the change of units the literal took (``literals`` holds the values the data follows). ``counts`` gathers
+    :data:`NUMBER_VALUE_COUNTER_KEYS`.
+    """
+    exact_format = constants_format == numerals.EXACT_FORMAT
+    fittable = fittable_slots(engine, list(target_expression))
+    if not len(fittable) == len(site_numerals) == len(literals):
+        raise ValueError(f"literal slots misaligned: {len(fittable)} fittable flags, "
+                         f"{len(site_numerals)} numerals, {len(literals)} values in {target_expression!r}")
+    counts = dict.fromkeys(NUMBER_VALUE_COUNTER_KEYS, 0) if counts is None else counts
+    roles = literal_site_roles(engine, list(target_expression)) if exact_format else None
+    spelled: list[str | None] = []
+    for slot, (numeral, is_fittable, value) in enumerate(zip(site_numerals, fittable, literals)):
+        if is_fittable:
+            if roles is None:
+                spelled.append(None)
+                continue
+            exact = numerals.site_value(numeral, float(value))
+            form = None if exact is None else numerals.number_form(engine, exact, roles[slot], mode)
+            if exact is not None and form == "exact":
+                spelled.append(numerals.fraction_numeral(exact))
+                counts["n_fittable_values"] += 1
+            else:
+                spelled.append(None)
+                counts["n_fittable_placeholders"] += 1
+                counts["n_fittable_pi"] += int(form == "pi")
+            continue
+        # A structural literal is a pure number: the units change never re-values it. If it did, the spelled
+        # numeral would state a value the data does not follow.
+        stated = numeral_value(numeral)
+        if stated is None or stated != float(value):
+            raise ValueError(f"structural literal {numeral!r} now holds {float(value)!r}: a change "
+                             f"of units re-valued a pure number in {target_expression!r}")
+        spelled.append(numeral)
+    return spelled
 
 
 def placeholder_counter_keys(catalog: object) -> list[str]:
@@ -480,6 +532,10 @@ def _producer_worker(
     # permissive-canonical is permissive-canonical in the tagged dialect too. Catalogs without the knob
     # (curated pools) resolve to None = the engine's default mode, the historical call.
     tagged_canon_mode = _tagged_canonical_mode(catalog)
+    # The vocabulary's constants format (flash_ansr.utils.numerals) decides how a fittable literal is written: always
+    # <constant> in the integer-fraction format; in the exact format as its value where SimpliPy keeps it exact.
+    constants_format = tokenizer.constants_format or numerals.CONSTANTS_FORMAT
+    exact_format = constants_format == numerals.EXACT_FORMAT
     # The task block: the stated <complexity> (validated at dataset init: wrapper and block tokens present).
     # It is given, not predicted: every position of it is loss-masked (task_mask True).
     complexity_cfg = worker_config.complexity_block
@@ -558,6 +614,7 @@ def _producer_worker(
             metadata_batch = []
             n_dropped_nonfinite = 0
             n_numerals_out_of_set = 0
+            value_counts = dict.fromkeys(NUMBER_VALUE_COUNTER_KEYS, 0)
             n_skipped_task_blocks = 0
             units_counts = {status: 0 for status in UNITS_STATUSES}
             units_redraws = 0
@@ -700,28 +757,11 @@ def _producer_worker(
                 if unconditional_prob > 0.0:
                     condition_mask_value = draw_condition_mask(rng, unconditional_prob)
 
-                n_slots = len(literals)
-
-                # The one target format: simplipy's mask_fittable per slot, structural numbers spelled from
-                # the numeral SimpliPy wrote (exact; a float would not tell 1/3 from 0.3333...).
-                fittable = fittable_slots(simplipy_engine, target_expression)
-                if not len(fittable) == len(site_numerals) == n_slots:
-                    raise ValueError(f"literal slots misaligned: {len(fittable)} fittable flags, "
-                                     f"{len(site_numerals)} numerals, {n_slots} values in {target_expression!r}")
-                spelled_numerals: list[str | None] = []
-                for numeral, is_fittable, value in zip(site_numerals, fittable, literals):
-                    if is_fittable:
-                        spelled_numerals.append(None)
-                        continue
-                    # A structural literal is a pure number: the units change never re-values it. If it did,
-                    # the spelled numeral would state a value the data does not follow.
-                    stated = numeral_value(numeral)
-                    if stated is None or stated != float(value):
-                        raise ValueError(f"structural literal {numeral!r} now holds {float(value)!r}: a change "
-                                         f"of units re-valued a pure number in {target_expression!r}")
-                    spelled_numerals.append(numeral)
+                # The target's numbers in the vocabulary's constants format (target_numerals).
+                spelled_numerals = target_numerals(simplipy_engine, target_expression, site_numerals, literals,
+                                                   constants_format, tagged_canon_mode, value_counts)
                 serialized_tokens, body_numeric, n_out_of_set = serialize_numeral_tokens(
-                    skeleton, spelled_numerals)
+                    skeleton, spelled_numerals, constants_format)
                 n_numerals_out_of_set += n_out_of_set
                 tokens_to_encode = serialized_tokens
                 if has_expression_wrappers:
@@ -940,6 +980,8 @@ def _producer_worker(
                 payload.update(missing_counts)
             # Structural numbers the format has no exact spelling for, written <constant> in THIS batch.
             payload["n_numerals_out_of_set"] = n_numerals_out_of_set
+            if exact_format:
+                payload.update(value_counts)
             # Instances whose tagged canonicalization folded a degenerate sub-expression to a non-finite spelling
             # while filling THIS batch.
             payload["n_dropped_nonfinite"] = n_dropped_nonfinite
