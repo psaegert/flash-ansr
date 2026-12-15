@@ -1939,6 +1939,10 @@ class FlashANSR(BaseEstimator):
                 # dedupe -> <= N unique), so candidate quality is statistically equivalent with
                 # bounded peak memory. A sample-until-N-unique variant is intentionally deferred
                 # (it would need a max-attempts cap to bound compute on low-entropy inputs).
+                # The static decode is the exception: its `batch_size` rows refill from one queue of draws (a row
+                # takes the next draw when its draw ends), so it takes every draw in one call. Chunks of
+                # `batch_size` draws would each run until their longest draw ends.
+                draws_per_call = choices_target if _static else batch_size
                 unique = bool(generation_kwargs.get('unique', True))
                 if memory is None:
                     memory = self.flash_ansr_model._create_memory(data)
@@ -1999,10 +2003,10 @@ class FlashANSR(BaseEstimator):
                     chunks_raw: list[tuple[list[list[int]], list[float]]] = []
                     drawn = 0
                     while drawn < choices_target:
-                        this_chunk = min(batch_size, choices_target - drawn)
+                        this_chunk = min(draws_per_call, choices_target - drawn)
                         ck = dict(generation_kwargs)
                         ck['draws'] = this_chunk
-                        ck['batch_size'] = this_chunk
+                        ck['batch_size'] = min(batch_size, this_chunk)
                         ck.pop('return_raw', None)
                         raw_seqs, raw_scores = self.flash_ansr_model.sample_top_kp(
                             data=data, verbose=verbose, prompt_prefix=effective_prompt,
@@ -2049,10 +2053,10 @@ class FlashANSR(BaseEstimator):
                 acc_completed: list[bool] = []
                 drawn = 0
                 while drawn < choices_target:
-                    this_chunk = min(batch_size, choices_target - drawn)
+                    this_chunk = min(draws_per_call, choices_target - drawn)
                     chunk_kwargs = dict(generation_kwargs)
                     chunk_kwargs['draws'] = this_chunk
-                    chunk_kwargs['batch_size'] = this_chunk
+                    chunk_kwargs['batch_size'] = min(batch_size, this_chunk)
                     beams_c, log_probs_c, completed_c, _ = run_softmax_sampling(
                         self.flash_ansr_model,
                         data=data,
