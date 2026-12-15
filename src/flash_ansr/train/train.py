@@ -384,6 +384,10 @@ def flops_parameter_counts(model: nn.Module) -> tuple[int, int, int]:
     on decoder positions, but only in steps whose batch carries a numeric channel, so it is returned
     apart. Embedding tables are counted; the pre-encoder has no weights. Step compute is
     ``6 * (encoder * points + decoder * positions [+ numeric * positions]) * batch``.
+
+    Not counted: the learned null memory, which an unconditioned example reads in place of the encoder's
+    output. It multiplies no activation and runs at no position, so it is a trained weight outside all
+    three counts (24,576 parameters in the XS size).
     """
     encoder = _trained(model.encoder) + _trained(getattr(model, "outlier_head", None))
     decoder = _trained(model.decoder) + _trained(getattr(model, "next_token_head", None))
