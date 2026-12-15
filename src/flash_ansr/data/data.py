@@ -29,7 +29,7 @@ from flash_ansr.data.serialization import (
     tagged_target_tokens,
 )
 from flash_ansr.data.holdout_family import check_holdout_family
-from flash_ansr.data.streaming import NUMBER_VALUE_COUNTER_KEYS, SharedMemoryWorkerPool
+from flash_ansr.data.streaming import NUMBER_VALUE_COUNTER_KEYS, OVERLONG_MODES, SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
 from flash_ansr.data.fixed_set import FIXED_SET_META_KEY, FixedSet
 from flash_ansr.data.missing_values import MISSING_COUNTER_KEYS, validate_missing_values
@@ -183,6 +183,7 @@ class FlashANSRDataset:
         error_bars: bool = False,
         missing_values: "dict[str, Any] | None" = None,
         fixed_set: FixedSet | None = None,
+        overlong: str | None = None,
         **removed: Any,
     ) -> None:
         refuse_removed(removed, REMOVED_DATASET_KEYS, where="FlashANSRDataset")
@@ -307,6 +308,10 @@ class FlashANSRDataset:
         # Absent inputs (flash_ansr.data.missing_values): every input the encoder does not know -- an unused column,
         # an absent bar, a missing value -- is written as NaN, which the encoder reads as all-zero bits.
         self.missing_values = validate_missing_values(missing_values)
+        # What a training sequence longer than the decoder's length does (streaming.OVERLONG_MODES).
+        self.overlong = "raise" if overlong is None else str(overlong)
+        if self.overlong not in OVERLONG_MODES:
+            raise ValueError(f"overlong must be one of {list(OVERLONG_MODES)}, got {overlong!r}")
         if self.complexity_block is not None:
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
             if missing_wrappers:
@@ -330,6 +335,7 @@ class FlashANSRDataset:
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
             missing_values=self.missing_values,
+            overlong=self.overlong,
         )
 
     def __del__(self) -> None:  # pragma: no cover - defensive cleanup
@@ -464,6 +470,7 @@ class FlashANSRDataset:
             error_bars=bool(config_.get("error_bars", False)),
             missing_values=config_.get("missing_values"),
             fixed_set=fixed_set,
+            overlong=config_.get("overlong"),
         )
 
     def save(
@@ -541,6 +548,10 @@ class FlashANSRDataset:
         dataset.data = load_from_disk(os.path.join(resolved_directory, "dataset"))
 
         return load_config(config_path), dataset
+
+    def token_bucket_length(self, batch: dict[str, Any]) -> int:
+        """The target length :meth:`collate` pads this raw batch to (a power of two)."""
+        return self._collator.token_bucket_length(batch)
 
     def collate(self, batch: dict[str, Any], device: str | torch.device | int = "cpu") -> dict[str, Any]:
         """Format a raw batch into tensors expected by the model.
@@ -970,7 +981,7 @@ class FlashANSRDataset:
         for counter_key in ("n_skipped_task_blocks",
                             "n_dropped_nonfinite", "n_numerals_out_of_set",
                             *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
-                            *MISSING_COUNTER_KEYS, *NUMBER_VALUE_COUNTER_KEYS):
+                            *MISSING_COUNTER_KEYS, *NUMBER_VALUE_COUNTER_KEYS, "n_overlong_redrawn"):
             value = metadata_and_constants.get(counter_key)
             if value is not None:
                 self.stream_counters[counter_key] = (

@@ -115,18 +115,10 @@ class BatchFormatter:
 
         batch["input_num"] = build_numeric_sequences(self.tokenizer, input_ids, constants)
 
-    def collate(self, batch: dict[str, Any], device: str | torch.device | int = "cpu") -> dict[str, Any]:
-        """Pad and bucket batch fields to consistent shapes for model consumption."""
+    def token_bucket_length(self, batch: dict[str, Any]) -> int:
+        """The target length a raw batch is padded to by :meth:`collate`: the next power of two of its longest
+        sequence (target tokens, numeric channel and prompt alike), and never more than a tensor batch's width."""
         pad_token_id = self.tokenizer["<pad>"]
-
-        def _adjust_length(tensor: torch.Tensor, target_length: int, pad_value: Any) -> torch.Tensor:
-            if tensor.size(1) == target_length:
-                return tensor
-            if tensor.size(1) > target_length:
-                return tensor[:, :target_length, ...]
-            pad_shape = (tensor.size(0), target_length - tensor.size(1), *tensor.shape[2:])
-            pad_tensor = torch.full(pad_shape, pad_value, dtype=tensor.dtype, device=tensor.device)
-            return torch.cat([tensor, pad_tensor], dim=1)
 
         if isinstance(batch["input_ids"][0], list):
             token_lengths = [len(seq) for seq in batch["input_ids"]]
@@ -162,11 +154,29 @@ class BatchFormatter:
         max_sequence_length = max(combined_lengths) if combined_lengths else 1
         token_bucket_length = self._next_power_of_two(max_sequence_length)
 
+        if not isinstance(batch["input_ids"][0], list):
+            token_bucket_length = min(token_bucket_length, batch["input_ids"].size(1))
+        return token_bucket_length
+
+    def collate(self, batch: dict[str, Any], device: str | torch.device | int = "cpu") -> dict[str, Any]:
+        """Pad and bucket batch fields to consistent shapes for model consumption."""
+        pad_token_id = self.tokenizer["<pad>"]
+
+        def _adjust_length(tensor: torch.Tensor, target_length: int, pad_value: Any) -> torch.Tensor:
+            if tensor.size(1) == target_length:
+                return tensor
+            if tensor.size(1) > target_length:
+                return tensor[:, :target_length, ...]
+            pad_shape = (tensor.size(0), target_length - tensor.size(1), *tensor.shape[2:])
+            pad_tensor = torch.full(pad_shape, pad_value, dtype=tensor.dtype, device=tensor.device)
+            return torch.cat([tensor, pad_tensor], dim=1)
+
+        token_bucket_length = self.token_bucket_length(batch)
+
         if isinstance(batch["input_ids"][0], list):
             batch["input_ids"] = self._pad_batch(batch["input_ids"], token_bucket_length, pad_token_id, torch.long).to(device=device, non_blocking=True)
         else:
             current_tensor = batch["input_ids"].to(device=device, dtype=torch.long)
-            token_bucket_length = min(token_bucket_length, current_tensor.size(1))
             batch["input_ids"] = _adjust_length(current_tensor, token_bucket_length, pad_token_id)
 
         for key, dtype in [("x_tensors", NUMERIC_DTYPE), ("y_tensors", NUMERIC_DTYPE), ("err_tensors", NUMERIC_DTYPE)]:

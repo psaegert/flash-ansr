@@ -353,6 +353,19 @@ def _replicated_scalar(name: str) -> bool:
     return name == "grad_norm" or name.startswith("grad_norm/") or name == "head_row_norm_max"
 
 
+def _length_split(block: Any) -> tuple[int, int] | None:
+    """``length_split: {above_tokens: A, micro_batches: K}`` as ``(A, K)``: a batch whose targets pad to more than A
+    tokens is taken in K micro-batches. Both keys are required and nothing else is accepted."""
+    if block is None:
+        return None
+    if not isinstance(block, dict) or set(block) != {"above_tokens", "micro_batches"}:
+        raise ValueError(f"length_split takes exactly the keys above_tokens and micro_batches, got {block!r}")
+    above_tokens, micro_batches = int(block["above_tokens"]), int(block["micro_batches"])
+    if above_tokens < 1 or micro_batches < 2:
+        raise ValueError(f"length_split needs above_tokens >= 1 and micro_batches >= 2, got {block!r}")
+    return above_tokens, micro_batches
+
+
 class _TrainingForward(nn.Module):
     """The model's forward and its outlier head in one module: the unit DistributedDataParallel wraps.
 
@@ -422,6 +435,11 @@ class Trainer:
     _ddp_forward: nn.Module | None = None
     #: Whether the ranks have compared their step scalars (see :meth:`_reduce_step_scalars`).
     _ddp_keys_checked: bool = False
+    #: ``(above_tokens, micro_batches)`` of the ``length_split`` block, ``None`` without one (see
+    #: :meth:`_micro_batch_count`).
+    length_split: tuple[int, int] | None = None
+    #: The steps taken in pieces by ``length_split`` (logged, and kept in ``training_state.pt``).
+    n_split_steps: int = 0
 
     def __init__(
             self,
@@ -480,6 +498,15 @@ class Trainer:
         self.val_dataset = val_dataset
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.config = config or {}
+        # Batches whose targets pad past `above_tokens` are taken in `micro_batches` pieces (memory), with the
+        # loss of the whole batch (see _train_step). None: every batch in gradient_accumulation_steps pieces.
+        self.length_split = _length_split(self.config.get("length_split") if isinstance(self.config, dict) else None)
+        if self.length_split is not None and self.gradient_accumulation_steps != 1:
+            raise ValueError(
+                f"length_split sets the micro-batches of long batches; gradient_accumulation_steps must be 1, "
+                f"not {self.gradient_accumulation_steps}.")
+        #: Steps taken in pieces by length_split, over the run (resumed from the checkpoint).
+        self.n_split_steps = 0
         if isinstance(self.config, dict):
             refuse_removed(self.config, REMOVED_TRAIN_KEYS, where="train config")
             refuse_changed(self.config, FIXED_TRAIN_SETTINGS, where="train config")
@@ -692,6 +719,10 @@ class Trainer:
             raise ValueError(
                 f"batch_size {self.batch_size} is the global batch of a data-parallel run and must split evenly over "
                 f"its {world} ranks.")
+        if self.length_split is not None:
+            raise ValueError(
+                "length_split: a data-parallel run splits the global batch over the ranks and does not take a "
+                "step in pieces; remove it.")
         if self.gradient_accumulation_steps != 1:
             raise ValueError(
                 f"gradient_accumulation_steps={self.gradient_accumulation_steps}: a data-parallel run splits the global "
@@ -1108,6 +1139,18 @@ class Trainer:
                 parameter.grad = parameter.grad.clone()
                 owned.add(id(parameter))
 
+    def _micro_batch_count(self, batch: dict[str, Any]) -> int:
+        """How many micro-batches this raw batch is taken in: ``gradient_accumulation_steps``, or with
+        ``length_split`` its ``micro_batches`` when the batch's targets pad past ``above_tokens`` (counted in
+        ``n_split_steps``) and 1 otherwise. The padded length is the one :meth:`FlashANSRDataset.collate` pads to."""
+        if self.length_split is None:
+            return self.gradient_accumulation_steps
+        above_tokens, micro_batches = self.length_split
+        if self.train_dataset.token_bucket_length(batch) <= above_tokens:
+            return 1
+        self.n_split_steps += 1
+        return micro_batches
+
     def _step_counts(self, micro_batches: list[dict[str, Any]]) -> torch.Tensor:
         """(supervised tokens, valid points) of the step's whole batch, float32 on the device: summed over its
         micro-batches and, in a data-parallel run, over the ranks (one small all-reduce per step, before the first
@@ -1165,15 +1208,15 @@ class Trainer:
         rank_metrics_step = (self.outlier_loss_weight > 0.0
                              and step % self.outlier_metrics_interval == 0)
         # Split the batch into micro-batches to support gradient accumulation
-        if len(batch['x_tensors']) % self.gradient_accumulation_steps != 0:
+        n_micro = self._micro_batch_count(batch)
+        if len(batch['x_tensors']) % n_micro != 0:
             raise ValueError(
                 f"Batch of size {len(batch['x_tensors'])} is not divisible by "
-                f"gradient_accumulation_steps {self.gradient_accumulation_steps}; the integer split "
+                f"its {n_micro} micro-batches (gradient_accumulation_steps or length_split); the integer split "
                 f"below would silently drop the remainder samples. Use a batch size that is a "
                 f"multiple of gradient_accumulation_steps (for pre-compiled datasets this can also "
                 f"be a ragged FINAL batch - re-compile with a compatible batch size)."
             )
-        n_micro = self.gradient_accumulation_steps
         micro_batch_size = len(batch['x_tensors']) // n_micro
         # Every micro-batch is collated and masked before the first forward, so the batch's counts are known when
         # each micro-batch's loss is normalized.
@@ -1235,7 +1278,7 @@ class Trainer:
 
                 loss = (ce_loss
                         + self.outlier_loss_weight * outlier_loss
-                        + self.z_loss_weight * z_loss) / self.gradient_accumulation_steps + zero_loss
+                        + self.z_loss_weight * z_loss) / n_micro + zero_loss
                 if anchor is not None:
                     loss = loss + anchor
 
@@ -1362,6 +1405,8 @@ class Trainer:
                     extra[f"ce_split/train/{name}"] = values[f"split:{name}:sum"] / values[f"split:{name}:count"]
             for counter_key, value in counters.items():
                 extra[f"data/{counter_key}"] = value
+            if self.length_split is not None:
+                extra["n_split_steps"] = self.n_split_steps
             if self.dist.is_main:
                 if extra:
                     self._log_metrics(step, values["ce"], values["loss"], values["grad_norm"], extra=extra)
@@ -1722,7 +1767,8 @@ class Trainer:
             torch.save(self.lr_scheduler.state_dict(), os.path.join(save_directory, "lr_scheduler.pt"))
         if self.scaler is not None:
             torch.save(self.scaler.state_dict(), os.path.join(save_directory, "scaler.pt"))
-        torch.save({"step": step, "total_pflops": self.total_pflops, "global_batch": self.batch_size},
+        torch.save({"step": step, "total_pflops": self.total_pflops, "global_batch": self.batch_size,
+                    "n_split_steps": self.n_split_steps},
                    os.path.join(save_directory, "training_state.pt"))
         save_config(
             load_config(self.config, resolve_paths=True),
@@ -1791,6 +1837,7 @@ class Trainer:
                         resume_step = None
 
                 self.total_pflops = float(training_state.get("total_pflops", self.total_pflops))
+                self.n_split_steps = int(training_state.get("n_split_steps", 0))
                 # A resume keeps the global batch; the number of ranks may change (each holds the whole state).
                 global_batch = training_state.get("global_batch")
                 if global_batch is not None and int(global_batch) != int(self.batch_size):

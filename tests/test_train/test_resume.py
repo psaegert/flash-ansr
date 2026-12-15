@@ -78,6 +78,25 @@ def test_load_checkpoint_reconstructs_scheduler_and_scaler_absent() -> None:
             assert torch.allclose(param, loaded_state[name])
 
 
+def test_the_split_step_count_survives_a_resume() -> None:
+    trainer = _build_resume_trainer(with_scheduler=True, scaler_enabled=False)
+    trainer.model.save = lambda directory, errors="ignore": (os.makedirs(directory, exist_ok=True),  # type: ignore[attr-defined]
+                                                             save_weights(trainer.model, directory))
+    with tempfile.TemporaryDirectory() as tmpdir, mock.patch("flash_ansr.train.train.save_config"), \
+            mock.patch("flash_ansr.train.train.load_config", return_value={}):
+        trainer.n_split_steps = 7
+        trainer._save_checkpoint(5, tmpdir)
+        trainer.n_split_steps = 0
+        trainer._load_checkpoint(os.path.join(tmpdir, "checkpoint_5"), device="cpu")
+        assert trainer.n_split_steps == 7
+
+        # A checkpoint written before the count existed resumes at 0.
+        state_path = os.path.join(tmpdir, "checkpoint_5", "training_state.pt")
+        torch.save({"step": 5, "total_pflops": 0.0}, state_path)
+        trainer._load_checkpoint(os.path.join(tmpdir, "checkpoint_5"), device="cpu")
+        assert trainer.n_split_steps == 0
+
+
 def test_run_training_uses_step_offset_for_resume_step_override() -> None:
     trainer = _build_resume_trainer(with_scheduler=False, scaler_enabled=False)
     trainer.num_workers = None

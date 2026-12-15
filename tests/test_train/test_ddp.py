@@ -353,6 +353,14 @@ class TestRefusals:
         finally:
             trainer.gradient_accumulation_steps = 1
 
+    def test_a_length_split_is_refused(self, trainer: Any) -> None:
+        trainer.length_split = (512, 2)
+        try:
+            with pytest.raises(ValueError, match="length_split"):
+                trainer._check_data_parallel_settings()
+        finally:
+            trainer.length_split = None
+
     def test_a_finite_catalog_is_refused(self, trainer: Any) -> None:
         source = trainer.val_dataset.source
         mode = source.mode

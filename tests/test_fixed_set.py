@@ -290,6 +290,32 @@ class TestRefusals:
             dataset.shutdown()
 
 
+def test_a_fixed_set_raises_on_an_overlong_entry_even_with_redraw(built: dict[str, Any]) -> None:
+    """A fixed set serves every entry: ``overlong: redraw`` never skips one, and an entry over the length raises.
+    (``overlong`` is part of the recipe a file was built from: the build's stream redraws too.)"""
+    from flash_ansr.data.fixed_set_build import build_fixed_set
+
+    with open(built["recipe"]) as handle:
+        recipe = yaml.safe_load(handle)
+    recipe["overlong"] = "redraw"
+    # Beside the built recipe, so that its relative paths (catalog, tokenizer) and the file's resolve alike.
+    redraw_recipe = os.path.join(built["work"], "dataset_val_redraw.yaml")
+    with open(redraw_recipe, "w") as handle:
+        yaml.safe_dump(recipe, handle, sort_keys=False)
+    npz = os.path.join(built["work"], "val_redraw.npz")
+    log = build_fixed_set(redraw_recipe, npz, size=SIZE, seed=SEED, max_seq_len=MAX_SEQ_LEN, batch_size=BATCH,
+                          num_workers=1)
+    config = serving_config(redraw_recipe, "dataset_val_fixed_redraw.yaml", npz, log["sha256"])
+    dataset = FlashANSRDataset.from_config(config)
+    try:
+        assert dataset.overlong == "redraw"
+        with pytest.raises(Exception, match="never truncates"):
+            for _ in dataset.iterate(batch_size=BATCH, num_workers=1, max_seq_len=8):
+                pass
+    finally:
+        dataset.shutdown()
+
+
 def test_the_indices_read_only_their_entries(built: dict[str, Any]) -> None:
     from symbolic_data import ProblemCatalog
 

@@ -198,8 +198,35 @@ offset; 0.0 turns it off). The logit scale is logged every step as `train_log_z`
 `train_logit_absmean` and `head_row_norm_max` (with validation twins): a drift there shows up
 long before it costs loss.
 
+### Long batches in pieces, sequences over the length
+
+`gradient_accumulation_steps: K` takes every batch in K micro-batches. `length_split` takes only the long ones in
+pieces, for memory:
+
+```yaml
+length_split:
+  above_tokens: 512      # a batch whose targets pad past 512 tokens ...
+  micro_batches: 2       # ... is taken in 2 micro-batches; any other batch in one piece
+```
+
+- The padded length is the one `collate` pads the batch to: the next power of two of its longest target.
+- A step in pieces trains the same objective as the step in one piece: each loss is the token-weighted mean over the
+  whole batch (every piece normalized by the whole batch's counts), never a mean of the pieces' means, so pieces of
+  unequal target lengths weigh every token alike.
+- `n_split_steps` (logged every step, kept in `training_state.pt`) counts the steps taken in pieces.
+- `length_split` needs `gradient_accumulation_steps: 1` and a single process; a data-parallel run refuses it.
+
+A training sequence longer than `decoder_max_seq_len` is never truncated. The dataset option `overlong` decides what
+happens to it:
+
+- `raise` (the default) stops the stream with an error that names the sequence.
+- `redraw` drops the whole problem, formula and data, and the next draw takes its row. The stream counts these in
+  `n_overlong_redrawn`, logged with the other stream counters (`data/n_overlong_redrawn`). Training data are then
+  conditioned on fitting the length; the counter says how often that bit. A fixed set serves every entry and still
+  raises; `overlong` is part of the recipe a fixed set records, since a build with `redraw` skips over-length problems.
+
 ### Resuming training
-- Checkpoints are written under `<output-dir>/checkpoint_<step>/` when `-ci/--checkpoint-interval` is set. Each checkpoint contains `model.safetensors` (model, with `model.yaml` and `tokenizer.yaml`), `optimizer.pt`, `lr_scheduler.pt`, `scaler.pt`, and `training_state.pt` with the recorded `step`.
+- Checkpoints are written under `<output-dir>/checkpoint_<step>/` when `-ci/--checkpoint-interval` is set. Each checkpoint contains `model.safetensors` (model, with `model.yaml` and `tokenizer.yaml`), `optimizer.pt`, `lr_scheduler.pt`, `scaler.pt`, and `training_state.pt` with the recorded `step` (and `n_split_steps`).
 - Resume with the same config you trained with and point `--resume-from` at the checkpoint directory:
     ```bash
     flash_ansr train \

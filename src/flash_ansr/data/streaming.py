@@ -60,6 +60,11 @@ PLACEHOLDER_REASONS = ("max_trials_exhausted", "entry_error")
 #: fittable sites written <constant>, and among those the sites SimpliPy writes with pi factored out.
 NUMBER_VALUE_COUNTER_KEYS = ("n_fittable_values", "n_fittable_placeholders", "n_fittable_pi")
 
+#: What the stream does with a problem whose training sequence is longer than ``max_seq_len``: ``raise`` (the
+#: default) stops the stream; ``redraw`` drops the whole problem, draws the next one and counts it in
+#: ``n_overlong_redrawn``. A sequence is never truncated.
+OVERLONG_MODES = ("raise", "redraw")
+
 
 def write_target(engine: Any, problem: Any, mode: Any) -> "tuple[list[str], list[str], list[str], list[float], list[Any]]":
     """The stream's target for one realized problem: its concrete expression, the tagged canonical form of it (in the
@@ -183,6 +188,8 @@ class WorkerConfig:
     distractor_block: dict[str, Any] | None = None
     error_bars: bool = False
     missing_values: dict[str, float] | None = None
+    #: :data:`OVERLONG_MODES`: what a sequence longer than ``max_seq_len`` does.
+    overlong: str = "raise"
     #: ``(seed, worker index)`` for a reproducible stream; ``None`` draws fresh entropy.
     seed: tuple[int, int] | None = None
     #: The worker's index in its pool, reported with each batch it fills (diagnostics).
@@ -214,6 +221,7 @@ class SharedMemoryWorkerPool:
         distractor_block: dict[str, Any] | None = None,
         error_bars: bool = False,
         missing_values: dict[str, float] | None = None,
+        overlong: str = "raise",
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
@@ -226,6 +234,7 @@ class SharedMemoryWorkerPool:
         # Absent inputs and the missing-value prior (flash_ansr.data.missing_values): applied to the encoder's copy
         # of the inputs only, when the buffer is written; every target is computed from the complete data.
         self.missing_values = missing_values
+        self.overlong = overlong
 
         self._shms: dict[str, shared_memory.SharedMemory] = {}
         self.buffers: dict[str, np.ndarray] = {}
@@ -372,6 +381,7 @@ class SharedMemoryWorkerPool:
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
             missing_values=self.missing_values,
+            overlong=self.overlong,
         )
 
         self._workers = []
@@ -615,6 +625,7 @@ def _producer_worker(
             n_dropped_nonfinite = 0
             n_numerals_out_of_set = 0
             value_counts = dict.fromkeys(NUMBER_VALUE_COUNTER_KEYS, 0)
+            n_overlong_redrawn = 0
             n_skipped_task_blocks = 0
             units_counts = {status: 0 for status in UNITS_STATUSES}
             units_redraws = 0
@@ -758,8 +769,9 @@ def _producer_worker(
                     condition_mask_value = draw_condition_mask(rng, unconditional_prob)
 
                 # The target's numbers in the vocabulary's constants format (target_numerals).
+                problem_value_counts = dict.fromkeys(NUMBER_VALUE_COUNTER_KEYS, 0)
                 spelled_numerals = target_numerals(simplipy_engine, target_expression, site_numerals, literals,
-                                                   constants_format, tagged_canon_mode, value_counts)
+                                                   constants_format, tagged_canon_mode, problem_value_counts)
                 serialized_tokens, body_numeric, n_out_of_set = serialize_numeral_tokens(
                     skeleton, spelled_numerals, constants_format)
                 n_numerals_out_of_set += n_out_of_set
@@ -879,9 +891,16 @@ def _producer_worker(
                 body_ids = tokenizer.encode(tokens_to_encode, oov=tokenizer_oov)
                 input_ids = [bos_token_id, *body_ids, eos_token_id]
                 if len(input_ids) > max_seq_len:
+                    if worker_config.overlong == "redraw" and fixed_share is None:
+                        # The whole problem goes; the next draw takes its row. A fixed set's entries are all
+                        # served, so an over-length entry there still stops the stream.
+                        n_overlong_redrawn += 1
+                        continue
                     raise ValueError(
                         f"a training sequence of {len(input_ids)} tokens exceeds max_seq_len {max_seq_len}; the "
                         f"integer-fraction format never truncates (raise decoder_max_seq_len): {tokens_to_encode!r}")
+                for key, value in problem_value_counts.items():
+                    value_counts[key] += value
 
                 metadata = {
                     "skeleton": skeleton,
@@ -982,6 +1001,9 @@ def _producer_worker(
             payload["n_numerals_out_of_set"] = n_numerals_out_of_set
             if exact_format:
                 payload.update(value_counts)
+            # Problems redrawn because their sequence was longer than max_seq_len (overlong: redraw only).
+            if worker_config.overlong == "redraw":
+                payload["n_overlong_redrawn"] = n_overlong_redrawn
             # Instances whose tagged canonicalization folded a degenerate sub-expression to a non-finite spelling
             # while filling THIS batch.
             payload["n_dropped_nonfinite"] = n_dropped_nonfinite

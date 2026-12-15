@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   free parameters written as values and as `<constant>` (`n_fittable_values`, `n_fittable_placeholders`,
   `n_fittable_pi`). `flash_ansr.data.streaming.target_numerals` is the per-site decision; `prior.encode_candidate`
   writes candidates in the tokenizer's format.
+- **Long batches in pieces** (`length_split: {above_tokens, micro_batches}` in `train.yaml`). A batch whose targets
+  pad past `above_tokens` is taken in `micro_batches` micro-batches with the whole batch's token-weighted loss; any
+  other batch in one piece. `n_split_steps` counts the steps taken in pieces. Single process, with
+  `gradient_accumulation_steps: 1`.
+- **Sequences over the decoder's length can be redrawn** (`overlong: redraw` in a dataset config): the whole problem is
+  dropped and counted in `n_overlong_redrawn`. The default, `raise`, stops the stream as before.
+- `FlashANSRDataset.token_bucket_length(batch)`: the target length `collate` pads a raw batch to.
 
 ### Changed
 - **SimpliPy is pinned to a commit** that carries `SimpliPyEngine.number_form`, which no SimpliPy release has yet.
