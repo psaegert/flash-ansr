@@ -270,6 +270,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **Gradient accumulation trains the whole batch's mean.** With `gradient_accumulation_steps` K > 1, a training
+  step took each micro-batch's mean loss and divided by K. A token in micro-batch i then weighed (T / K) / T_i times
+  its weight in the full batch, where T_i is the micro-batch's supervised tokens and T the batch's. So tokens in
+  micro-batches of short targets counted more. On the test model's ragged batch the accumulated gradient was 0.16 to
+  0.18 away from the full batch's (relative L2).
+  - Every loss is now normalized by the whole batch's count: supervised tokens for the cross-entropy and the z-loss,
+    valid points for the outlier loss. The data-parallel path did that already, and both paths now share it.
+  - The logged training losses (`train_ce_loss`, `train_loss`, `train_z_loss`, `train_outlier_loss`) are the batch's
+    means. With K > 1 they were the sum of the K micro-batch means, about K times the mean.
+  - A step without accumulation is unchanged bit for bit, losses and parameter updates.
+- **Gradient accumulation runs under `torch.compile(mode="reduce-overhead")`.** With K > 1 the second micro-batch's
+  CUDA-graph replay overwrote the gradients the first had handed over, and torch raised "accessing gradient tensor
+  output of CUDAGraphs that has been overwritten". Each gradient now gets its own buffer once per step, before the
+  next micro-batch.
 - **The logged compute (`total_pflops`) counts the output heads.** The 6·N·D estimate took N from the encoder and
   decoder stacks only, so it left out the next-token head, which runs at every decoder position, and the outlier
   head, which runs at every data point. N is now split by the positions a weight runs on (`flops_parameter_counts`):

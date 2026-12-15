@@ -290,6 +290,15 @@ def _z_loss_sum(flat_logits: torch.Tensor, valid_labels: torch.Tensor) -> torch.
     return (log_z * log_z * valid_labels.to(log_z.dtype)).sum()
 
 
+def _per_count(total: torch.Tensor, count: torch.Tensor, scale: int) -> torch.Tensor:
+    """``total * scale / count``, the count clamped to 1; ``total / count`` when ``scale`` is 1, so a single-process
+    step without accumulation keeps its arithmetic bit for bit."""
+    count = count.to(total.dtype).clamp_min(1.0)
+    if scale == 1:
+        return total / count
+    return total * scale / count
+
+
 def margin_cross_entropy(flat_logits: torch.Tensor, flat_labels: torch.Tensor, ignore_index: int) -> torch.Tensor:
     """Per-position hard-target cross-entropy in the margin form of Barron, Gnanapragasam & Tschannen
     (2026, arXiv:2610.31642), in fp32, 0 at ``ignore_index``.
@@ -1070,11 +1079,11 @@ class Trainer:
         return logits, labels, valid
 
     def _outlier_loss(self, scored: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-                      count: torch.Tensor | None = None, scale: float = 1.0) -> torch.Tensor:
+                      count: torch.Tensor | None = None, scale: int = 1) -> torch.Tensor:
         """Mean BCE over the valid points: the masked form of the subset mean, no host sync.
 
-        A data-parallel rank passes the global ``count`` of valid points and ``scale`` = the number of ranks (see
-        :meth:`_train_step`)."""
+        A training step passes its whole batch's ``count`` of valid points and ``scale`` = micro-batches x ranks (see
+        :meth:`_train_step`); without them the mean is over these points."""
         logits, labels, valid = scored
         pos_weight = torch.tensor(self.outlier_pos_weight, device=logits.device, dtype=logits.dtype)
         per_point = nn.functional.binary_cross_entropy_with_logits(
@@ -1082,18 +1091,38 @@ class Trainer:
         weight = valid.to(per_point.dtype)
         if count is None:
             return (per_point * weight).sum() / weight.sum().clamp_min(1.0)
-        return (per_point * weight).sum() * scale / count.to(per_point.dtype).clamp_min(1.0)
+        return _per_count((per_point * weight).sum(), count, scale)
 
-    def _global_counts(self, valid_labels: torch.Tensor, micro_batch: dict[str, Any]) -> torch.Tensor:
-        """(supervised tokens, valid points) of a micro-batch summed over the ranks, float32 on the device.
+    def _own_gradients(self, owned: set[int]) -> None:
+        """Give every gradient a backward has just created its own buffer, before the next micro-batch's backward.
 
-        One small all-reduce per micro-batch, before the backward. The points are counted only where the outlier
-        loss runs, as :meth:`_outlier_loss` counts them."""
-        points = torch.zeros((), device=self.device)
-        if self.outlier_loss_weight > 0.0 and 'outlier_mask' in micro_batch:
-            points = micro_batch['data_attn_mask'].to(device=self.device, dtype=torch.bool).sum()
-        counts = torch.stack([valid_labels.sum().to(torch.float32), points.to(torch.float32)])
-        return all_reduce_sum_(counts, self.dist)
+        A backward that finds ``.grad`` unset hands the parameter its output tensor itself. Under
+        ``torch.compile(mode="reduce-overhead")`` that tensor lives in the CUDA graph's memory pool, and the next
+        micro-batch's replay overwrites it (torch raises "accessing gradient tensor output of CUDAGraphs that has been
+        overwritten by a subsequent run"). The copy, made once per parameter and step (``owned``), is what the later
+        micro-batches add into in place. A parameter without a gradient keeps ``.grad`` unset, as without
+        accumulation. The last micro-batch needs no copy: the optimizer reads the gradients and unsets them before
+        the next replay."""
+        for parameter in self.model.parameters():
+            if parameter.grad is not None and id(parameter) not in owned:
+                parameter.grad = parameter.grad.clone()
+                owned.add(id(parameter))
+
+    def _step_counts(self, micro_batches: list[dict[str, Any]]) -> torch.Tensor:
+        """(supervised tokens, valid points) of the step's whole batch, float32 on the device: summed over its
+        micro-batches and, in a data-parallel run, over the ranks (one small all-reduce per step, before the first
+        forward).
+
+        Counted after the label masks, as the losses count them; the points only where the outlier loss runs, as
+        :meth:`_outlier_loss` counts them."""
+        tokens = torch.zeros((), device=self.device, dtype=torch.float32)
+        points = torch.zeros((), device=self.device, dtype=torch.float32)
+        for micro_batch in micro_batches:
+            tokens = tokens + torch.ne(micro_batch['labels'], self.metrics_ignore_index).sum().to(torch.float32)
+            if self.outlier_loss_weight > 0.0 and 'outlier_mask' in micro_batch:
+                points = points + micro_batch['data_attn_mask'].to(
+                    device=self.device, dtype=torch.bool).sum().to(torch.float32)
+        return all_reduce_sum_(torch.stack([tokens, points]), self.dist)
 
     def _train_step(self, batch: dict[str, torch.Tensor], step: int, do_optimizer_step: bool = True) -> None:
         """Perform a single optimisation step with optional gradient accumulation.
@@ -1107,6 +1136,14 @@ class Trainer:
         do_optimizer_step : bool, default=True
             When ``False`` skip the optimiser update (useful for gradient
             accumulation across micro-batches).
+
+        Notes
+        -----
+        The step trains the mean over its WHOLE batch, whatever ``gradient_accumulation_steps`` and the number of
+        ranks: every loss is normalized by the batch's count (supervised tokens; valid points for the outlier loss),
+        summed over the micro-batches and the ranks, and the losses logged are those means. A per-micro-batch mean
+        would weight each token of micro-batch i by (T / K) / T_i instead of 1, so tokens in micro-batches of short
+        targets would count more.
         """
         self.model.train()
         device = self.device
@@ -1136,13 +1173,25 @@ class Trainer:
                 f"multiple of gradient_accumulation_steps (for pre-compiled datasets this can also "
                 f"be a ragged FINAL batch - re-compile with a compatible batch size)."
             )
-        for acc_step in range(self.gradient_accumulation_steps):
-            micro_batch_size = len(batch['x_tensors']) // self.gradient_accumulation_steps
+        n_micro = self.gradient_accumulation_steps
+        micro_batch_size = len(batch['x_tensors']) // n_micro
+        # Every micro-batch is collated and masked before the first forward, so the batch's counts are known when
+        # each micro-batch's loss is normalized.
+        micro_batches = []
+        for acc_step in range(n_micro):
             micro_batch = {k: v[acc_step * micro_batch_size:(acc_step + 1) * micro_batch_size] for k, v in batch.items()}
             micro_batch = self.train_dataset.collate(micro_batch, device=self.device)
             self._apply_prompt_mask(micro_batch)
             self._apply_task_mask(micro_batch)
             self._apply_float_target_mask(micro_batch)
+            micro_batches.append(micro_batch)
+        # Each loss is its sum over this micro-batch, divided by the whole batch's count (all micro-batches, all
+        # ranks) and multiplied by micro-batches x ranks: the division by the micro-batch count below and DDP's
+        # average of the ranks' gradients then leave the gradient of the batch's mean (see Notes).
+        counts = self._step_counts(micro_batches)
+        scale = n_micro * self.dist.world_size
+        owned: set[int] = set()
+        for acc_step, micro_batch in enumerate(micro_batches):
             data_tensor = assemble_data(micro_batch['x_tensors'], micro_batch['y_tensors'], micro_batch.get('err_tensors'), error_bars=bool(getattr(self.model, 'encoder_error_bars', False)))
 
             if self.amp_dtype == torch.float32:
@@ -1165,14 +1214,7 @@ class Trainer:
                 # The mean over the supervised positions, 0 when there are none: a sum with a clamped count,
                 # so no `.any()` sync. The margin form: exact target gradients at any margin.
                 ce_sum = margin_cross_entropy(flat_logits, flat_labels, self.metrics_ignore_index).sum()
-                if self.dist.enabled:
-                    # Data-parallel: each loss is normalized by its GLOBAL count and scaled by the number of ranks,
-                    # so DDP's average of the ranks' gradients is the gradient of the global mean, the objective one
-                    # process has at the whole batch. Per-rank means would weight a shard of short sequences more.
-                    global_counts = self._global_counts(valid_labels, micro_batch)
-                    ce_loss = ce_sum * self.dist.world_size / global_counts[0].clamp_min(1.0)
-                else:
-                    ce_loss = ce_sum / valid_labels.sum().clamp_min(1)
+                ce_loss = _per_count(ce_sum, counts[0], scale)
 
                 # wandb.watch on gradients wants every parameter in the graph; touch them all only
                 # then (one reduction per parameter per step, wasted otherwise).
@@ -1182,22 +1224,14 @@ class Trainer:
                 if self.outlier_loss_weight > 0.0:
                     scored = self._outlier_scores(micro_batch, logits=ddp_outlier_logits)
                     if scored is not None:
-                        if self.dist.enabled:
-                            outlier_loss = self._outlier_loss(
-                                scored, count=global_counts[1], scale=float(self.dist.world_size))
-                        else:
-                            outlier_loss = self._outlier_loss(scored)
+                        outlier_loss = self._outlier_loss(scored, count=counts[1], scale=scale)
                         if rank_metrics_step:
                             train_outlier_scores.append(scored[0][scored[2]].detach().float().cpu())
                             train_outlier_labels.append(scored[1][scored[2]].detach().cpu())
 
                 z_loss = torch.zeros((), device=self.device, dtype=ce_loss.dtype)
                 if self.z_loss_weight > 0.0:
-                    if self.dist.enabled:
-                        z_loss = (_z_loss_sum(flat_logits, valid_labels) * self.dist.world_size
-                                  / global_counts[0].clamp_min(1.0))
-                    else:
-                        z_loss = _z_loss(flat_logits, valid_labels)
+                    z_loss = _per_count(_z_loss_sum(flat_logits, valid_labels), counts[0], scale)
 
                 loss = (ce_loss
                         + self.outlier_loss_weight * outlier_loss
@@ -1206,9 +1240,12 @@ class Trainer:
                     loss = loss + anchor
 
             self.scaler.scale(loss).backward()
-            total_ce_loss = total_ce_loss + ce_loss.detach()
-            total_outlier_loss = total_outlier_loss + outlier_loss.detach()
-            total_z_loss = total_z_loss + z_loss.detach()
+            if acc_step < n_micro - 1:
+                self._own_gradients(owned)
+            # Logged: the batch's means (each term above carries the factor n_micro the backward divides out).
+            total_ce_loss = total_ce_loss + ce_loss.detach() / n_micro
+            total_outlier_loss = total_outlier_loss + outlier_loss.detach() / n_micro
+            total_z_loss = total_z_loss + z_loss.detach() / n_micro
             log_z_sum, absmean_sum, n_positions = _logit_scale(flat_logits, valid_labels)
             logit_scale_sums = [logit_scale_sums[0] + log_z_sum, logit_scale_sums[1] + absmean_sum, logit_scale_sums[2] + n_positions]
             with torch.no_grad():
@@ -1227,7 +1264,7 @@ class Trainer:
                     entry = split_ce_sums.setdefault(name, [zero, zero])
                     entry[0] = entry[0] + ce_sum
                     entry[1] = entry[1] + count
-            total_loss = total_loss + loss.detach() * self.gradient_accumulation_steps
+            total_loss = total_loss + loss.detach()
         pflops_share = 0.0
         if self.dist.enabled:
             # This rank's share; the step's reduction adds the shares, so total_pflops counts the global batch.

@@ -116,11 +116,32 @@ def parameters(trainer: Any) -> dict[str, torch.Tensor]:
     return {name: parameter.detach().clone() for name, parameter in trainer.model.named_parameters()}
 
 
+def normalize_by_own_shard(trainer: Any) -> None:
+    """The negative control of the gradient check: each rank normalizes its losses by its own shard's counts (times
+    the number of ranks, which DDP's average divides out), so the step trains the mean of the ranks' means, not the
+    batch's mean. The counts are taken without the all-reduce."""
+    from flash_ansr.train import train as train_module
+
+    step_counts = type(trainer)._step_counts
+
+    def own_shard_counts(micro_batches: list[dict[str, Any]]) -> torch.Tensor:
+        reduce = train_module.all_reduce_sum_
+        train_module.all_reduce_sum_ = lambda tensor, dist: tensor.mul_(dist.world_size)
+        try:
+            return step_counts(trainer, micro_batches)
+        finally:
+            train_module.all_reduce_sum_ = reduce
+
+    trainer._step_counts = own_shard_counts
+
+
 def scenario_step(options: dict[str, Any], rank: int, world_size: int) -> dict[str, Any]:
     """``steps`` training steps on the golden batch, each rank on its share of ``order``."""
     trainer = make_trainer(options["config_dir"], optimizer=options.get("optimizer"))
     if options.get("accumulation", 1) != 1:
         trainer.gradient_accumulation_steps = options["accumulation"]
+    if options.get("per_rank_means"):
+        normalize_by_own_shard(trainer)
     logged: list[dict[str, float]] = []
     grads: dict[str, torch.Tensor] = {}
     capture_logs(trainer, logged)

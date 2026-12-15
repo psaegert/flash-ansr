@@ -140,7 +140,8 @@ class TestTrainStep:
         return {
             "single": launch("step", os.path.join(out, "single"), options, None)[0],
             "ddp": launch("step", os.path.join(out, "ddp"), options, 2),
-            "per_rank_means": launch("step", os.path.join(out, "acc"), dict(options, accumulation=2), None)[0],
+            "accumulated": launch("step", os.path.join(out, "acc"), dict(options, accumulation=2), None)[0],
+            "per_rank_means": launch("step", os.path.join(out, "per_rank"), dict(options, per_rank_means=True), 2),
             "single_adamw": launch("step", os.path.join(out, "single_adamw"), adamw, None)[0],
             "ddp_adamw": launch("step", os.path.join(out, "ddp_adamw"), adamw, 2),
         }
@@ -168,10 +169,14 @@ class TestTrainStep:
         for result in runs["ddp"][1:]:
             assert_ranks_identical([runs["ddp"][0], result], key="grads")
 
+    def test_two_micro_batches_take_the_single_process_gradient(self, runs: dict[str, Any]) -> None:
+        # One process at two micro-batches of 4 trains the same objective as one piece: the batch's mean.
+        assert gradient_mismatches(runs["accumulated"]["grads"], runs["single"]["grads"]) == []
+
     def test_the_gradient_check_can_fail(self, runs: dict[str, Any]) -> None:
-        # Per-rank means (here: one process at two micro-batches of 4) weight the shards unequally: a different
+        # Per-rank means (each rank normalizes by its own shard's counts) weight the shards unequally: a different
         # objective, which the same tolerance must reject.
-        assert gradient_mismatches(runs["per_rank_means"]["grads"], runs["single"]["grads"]) != []
+        assert gradient_mismatches(runs["per_rank_means"][0]["grads"], runs["single"]["grads"]) != []
 
     @pytest.mark.parametrize("run", ["", "_adamw"])
     def test_rank_zero_logs_the_global_values(self, runs: dict[str, Any], run: str) -> None:
