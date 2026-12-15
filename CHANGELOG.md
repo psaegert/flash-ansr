@@ -247,6 +247,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **The logged compute (`total_pflops`) counts the output heads.** The 6·N·D estimate took N from the encoder and
+  decoder stacks only, so it left out the next-token head, which runs at every decoder position, and the outlier
+  head, which runs at every data point. N is now split by the positions a weight runs on (`flops_parameter_counts`):
+  encoder + outlier head per data point, decoder + next-token head per decoder position, and the numeric-channel
+  embedding per decoder position in steps whose batch carries a numeric channel. Runs logged before this change
+  report less compute than runs logged after it, by the heads' share.
 - **The split validation curves (`ce_split/val/...`) are logged without task blocks too**, like their training
   twins (`ce_split/train/...`). They were logged only when the batches carried task segments, so a run without task
   blocks logged `ce_split/train/expression/anchor` with no validation twin.

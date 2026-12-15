@@ -371,6 +371,26 @@ class _TrainingForward(nn.Module):
         return logits, outlier_logits, anchor
 
 
+def _trained(module: "nn.Module | None") -> int:
+    return 0 if module is None else sum(p.numel() for p in module.parameters() if p.requires_grad)
+
+
+def flops_parameter_counts(model: nn.Module) -> tuple[int, int, int]:
+    """``(encoder, decoder, numeric)``: the trained-parameter counts N of the 6·N·D compute measure.
+
+    N is split by the vectors a weight multiplies, since the two stacks run over different positions:
+    the ENCODER side acts on data points (the encoder and the per-point outlier head), the DECODER side
+    on decoder positions (the decoder and the next-token head). The numeric-channel embedding also acts
+    on decoder positions, but only in steps whose batch carries a numeric channel, so it is returned
+    apart. Embedding tables are counted; the pre-encoder has no weights. Step compute is
+    ``6 * (encoder * points + decoder * positions [+ numeric * positions]) * batch``.
+    """
+    encoder = _trained(model.encoder) + _trained(getattr(model, "outlier_head", None))
+    decoder = _trained(model.decoder) + _trained(getattr(model, "next_token_head", None))
+    numeric = _trained(getattr(model, "numeric_embedding", None))
+    return encoder, decoder, numeric
+
+
 class Trainer:
     """Manage end-to-end training for a ``FlashANSRModel``.
 
@@ -493,8 +513,7 @@ class Trainer:
                 "(set outlier_head: true in the model config)")
 
         self.total_pflops = 0.0
-        self.encoder_parameters = sum(p.numel() for p in self.model.encoder.parameters() if p.requires_grad)
-        self.decoder_parameters = sum(p.numel() for p in self.model.decoder.parameters() if p.requires_grad)
+        self.encoder_parameters, self.decoder_parameters, self.numeric_parameters = flops_parameter_counts(self.model)
         tokenizer_mapping = getattr(self.model.tokenizer, "token2idx", {})
         if not isinstance(tokenizer_mapping, dict):
             tokenizer_mapping = {}
@@ -911,23 +930,32 @@ class Trainer:
                 verbose=verbose
             )
 
-    def _update_total_pflops(self, encoder_tokens: int, decoder_tokens: int, batch_size: int) -> None:
-        """Accumulate an estimate of total pico floating-point operations.
+    def _update_total_pflops(self, encoder_tokens: int, decoder_tokens: int, batch_size: int,
+                             numeric: bool = False) -> None:
+        """Accumulate the 6·N·D estimate of the step's compute, in peta floating-point operations.
 
         Parameters
         ----------
         encoder_tokens : int
-            Number of encoder tokens processed in the current step.
+            Number of encoder positions (padded data points) per example in the current step.
         decoder_tokens : int
-            Number of decoder tokens processed in the current step.
+            Number of decoder positions (padded sequence length) per example in the current step.
         batch_size : int
             Size of the current batch (prior to micro batching).
+        numeric : bool
+            Whether the step's batch carries a numeric channel (the numeric-channel embedding then runs
+            at every decoder position).
         """
-        self.total_pflops += 6 * (self.encoder_parameters * encoder_tokens + self.decoder_parameters * decoder_tokens) * batch_size * 1e-15
+        self.total_pflops += self._pflops(encoder_tokens, decoder_tokens, batch_size, numeric=numeric)
 
-    def _pflops(self, encoder_tokens: int, decoder_tokens: int, batch_size: int) -> float:
-        """The estimate :meth:`_update_total_pflops` adds, returned instead (a data-parallel rank's share)."""
-        return 6 * (self.encoder_parameters * encoder_tokens + self.decoder_parameters * decoder_tokens) * batch_size * 1e-15
+    def _pflops(self, encoder_tokens: int, decoder_tokens: int, batch_size: int, numeric: bool = False) -> float:
+        """The estimate :meth:`_update_total_pflops` adds, returned instead (a data-parallel rank's share).
+
+        ``6 * (N_enc * encoder positions + N_dec * decoder positions) * batch`` with N from
+        :func:`flops_parameter_counts`; attention scores and optimizer work are not counted.
+        """
+        decoder = self.decoder_parameters + (getattr(self, "numeric_parameters", 0) if numeric else 0)
+        return 6 * (self.encoder_parameters * encoder_tokens + decoder * decoder_tokens) * batch_size * 1e-15
 
     def _apply_prompt_mask(self, batch: dict[str, torch.Tensor]) -> None:
         """Mask loss contributions for prompt tokens when available."""
@@ -1199,9 +1227,11 @@ class Trainer:
         pflops_share = 0.0
         if self.dist.enabled:
             # This rank's share; the step's reduction adds the shares, so total_pflops counts the global batch.
-            pflops_share = self._pflops(data_tensor.shape[1], micro_batch['input_ids'].shape[1], len(batch['x_tensors']))
+            pflops_share = self._pflops(data_tensor.shape[1], micro_batch['input_ids'].shape[1], len(batch['x_tensors']),
+                                        numeric=micro_batch.get('input_num') is not None)
         else:
-            self._update_total_pflops(encoder_tokens=data_tensor.shape[1], decoder_tokens=micro_batch['input_ids'].shape[1], batch_size=len(batch['x_tensors']))
+            self._update_total_pflops(encoder_tokens=data_tensor.shape[1], decoder_tokens=micro_batch['input_ids'].shape[1],
+                                      batch_size=len(batch['x_tensors']), numeric=micro_batch.get('input_num') is not None)
 
         # Unscale/clip/zero belong to the step, not the backward: with do_optimizer_step=False
         # the gradients must survive into the next call. zero_grad moves here (after the step)
