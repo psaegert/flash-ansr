@@ -23,12 +23,7 @@ import math
 import numpy as np
 import warnings
 
-from flash_ansr.utils.ieee754 import IEEE754_END_TOKEN, BYTE_TOKENS
-
-#: Membership set for the expanded-span content alphabet. A frozenset, not the source tuple:
-#: is_constant_token runs per token on the scoring hot path, where a linear scan costs 16
-#: comparisons today and 256 once the alphabet becomes bytes.
-_BYTE_TOKEN_SET = frozenset(BYTE_TOKENS)
+from flash_ansr.utils.skeleton import numeral_value
 
 #: Floor used to keep variance and FVU strictly positive before a division / log.
 FLOAT64_EPS: float = float(np.finfo(np.float64).eps)
@@ -142,25 +137,16 @@ def is_constant_token(token: str) -> bool:
 
     Recognises the ``<constant>`` placeholder, generated ``C_i`` symbols, a small set of named
     literals (signed/unsigned ``0``/``1``, ``np.pi``, ``np.e``, the float specials), any token
-    that parses as a Python ``float``, and the v24 ``ieee754_mixed`` constant forms: the compact
-    ``<float>`` token and the ``<ieee754>`` span OPENING tag. The byte tokens
-    ``<h0>``..``<hf>`` and the closing ``</ieee754>`` tag deliberately do NOT count, so a whole
-    10-token expanded span contributes exactly ONE constant to any per-token sum (the count
-    that feeds ``constants_penalty`` in :func:`score_from_fvu` must see one per span, not 10).
+    that parses as a Python ``float`` or is a one-token fraction (``4/9``, ``1/1.01``; simplipy
+    >= 0.16 writes every number as one token), and the compact ``<float>`` token.
     """
-    if token in ('<constant>', '<float>', '<ieee754>'):
+    if token in ('<constant>', '<float>'):
         return True
-    if token == IEEE754_END_TOKEN or token in _BYTE_TOKEN_SET:
-        return False
     if token.startswith('C_') and token[2:].isdigit():
         return True
     if token in {'0', '1', '(-1)', 'np.pi', 'np.e', 'float("inf")', 'float("-inf")', 'float("nan")'}:
         return True
-    try:
-        float(token)
-        return True
-    except ValueError:
-        return False
+    return numeral_value(token) is not None
 
 
 def count_constants(expression: Iterable[str] | None) -> int:
@@ -170,7 +156,7 @@ def count_constants(expression: Iterable[str] | None) -> int:
     return sum(1 for token in expression if is_constant_token(str(token)))
 
 
-# --- ranking modes (RANKING_SPEC.md) --------------------------------------------------------------
+# --- ranking modes (README, "Candidate ranking") --------------------------------------------------
 
 #: Every metric a ranking may declare, and how to read it off a result row. All are LOWER IS BETTER
 #: -- the front construction and the tie-break both assume it, so a "higher is better" metric would
@@ -209,7 +195,7 @@ def ranking_fvu(result: Mapping[str, Any]) -> Any:
 
 
 #: `mdl` is priced on the REALIZED expression; `n_nodes`, `n_constant_placeholders` and
-#: `n_typed_literals` are counted on the EMITTED one. That is deliberate (RANKING_SPEC.md section 3):
+#: `n_typed_literals` are counted on the EMITTED one. That is deliberate:
 #: the two spellings answer different questions, and mixing them silently would be the bug.
 RANKING_METRICS: dict[str, Any] = {
     # the FVU on the candidate's rows, or the two-part code over all rows (missing inputs); weighted under error bars
@@ -238,11 +224,8 @@ PARETO_RANK_NOT_COMPUTED = -1
 
 
 def _parses_as_float(token: str) -> bool:
-    try:
-        float(token)
-    except (TypeError, ValueError):
-        return False
-    return True
+    """A numeral token: anything ``float()`` reads, or a one-token fraction (``3/2``, ``1/1.01``)."""
+    return numeral_value(token) is not None
 
 
 class RankingError(ValueError):
@@ -250,12 +233,11 @@ class RankingError(ValueError):
 
 
 #: Mode 1's strength, per BIT of realized-expression description length: one decade of FVU per
-#: 100 bits. Owner ruling 2026-09-05 from the full-suite sweep (29 catalogs, 6,657 problems,
-#: ~/t3_bottleneck/arms/cv/sweep/SWEEP_T7_1M.md): 1e-2 sits at the start of the recovery knee --
-#: held-out recovery 0.2456 -> 0.2416 (48 lost / 21 gained) for a returned expression 31% shorter
-#: (14.9 -> 10.3 nodes) whose median description length is 1.11x the law's. The translation of the
-#: old `node_penalty = 0.05` into bits (4.5e-3) was the plateau's midpoint; the ruling trades 0.4
-#: points of recovery for answers close to the law's length. Not a tuning surface: a run that wants
+#: 100 bits. Chosen from a full-suite sweep (29 catalogs, 6,657 problems): 1e-2 sits at the start of
+#: the recovery knee -- held-out recovery 0.2456 -> 0.2416 (48 lost / 21 gained) for a returned
+#: expression 31% shorter (14.9 -> 10.3 nodes) whose median description length is 1.11x the law's.
+#: The translation of the old `node_penalty = 0.05` into bits (4.5e-3) was the plateau's midpoint;
+#: 1e-2 trades 0.4 points of recovery for answers close to the law's length. Not a tuning surface: a run that wants
 #: a different weight on `mdl` says so in `weighted` mode, where the number is visible.
 #: The FIXED weight of the pre-0.18 default ranking (S0 in the score study): 1e-2 decades of FVU per
 #: bit, whatever the support size. Pass ``mdl_strength=MDL_STRENGTH_S0`` to reproduce those numbers.
@@ -265,7 +247,7 @@ MDL_STRENGTH_S0 = 1e-2
 def two_part_strength(n_points: int) -> float:
     """The two-part code's weight in decades of FVU per bit, for a fit on ``n_points`` support points.
 
-    The default ranking since 0.18 (the score study's S1, owner ruling 2026-09-16): the candidate's
+    The default ranking since 0.18 (the score study's S1): the candidate's
     two-part description length ``(n/2) * log2(FVU) + bits``, i.e. the data coded under the
     candidate's residual variance plus the candidate's own price. Divided by ``(n/2) * log2(10)``
     that is ``log10(FVU) + bits * 2 / (n * log2(10))`` -- the same order, on the ``score_row``
@@ -368,7 +350,8 @@ def resolve_ranking(
     being ignored: a `ranking_weights` typed next to `ranking_mode='mdl'` would otherwise lie
     dormant until someone flipped the mode, and a `ranking_metrics` typo would wait for the first
     pareto run. The user-facing spellings are ``ranking_mode``, ``mdl_strength``,
-    ``ranking_weights``, ``ranking_metrics`` and ``ranking_tie_break`` (RANKING_SPEC.md section 4).
+    ``ranking_weights``, ``ranking_metrics`` and ``ranking_tie_break`` (the ``FlashANSR`` parameters in
+    docs/api.md).
     """
     if mode not in RANKING_MODES:
         raise ValueError(f"unknown ranking_mode {mode!r}; expected one of {RANKING_MODES}")
@@ -418,7 +401,7 @@ def resolve_ranking(
         raise ValueError(
             "ranking_metrics must contain 'fvu': it is the only term that measures FIT, and a front "
             "without it would order candidates on shape alone.")
-    # The tie-break may name a metric OUTSIDE the declared set -- that is deliberate (owner ruling):
+    # The tie-break may name a metric OUTSIDE the declared set -- that is deliberate:
     # ordering within a front is a separate question from which axes define the front.
     tb = 'fvu' if tie_break is None else str(tie_break)
     if tb not in RANKING_METRICS:

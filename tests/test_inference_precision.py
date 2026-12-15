@@ -1,4 +1,4 @@
-"""Inference precision (owner 2026-11-19: "Inference should run in bf16"): ComputeConfig.precision resolves to bf16
+"""Inference precision (inference runs in bf16 by default): ComputeConfig.precision resolves to bf16
 only where the device has native bf16, and the static decoder stores K/V in the layers' dtype, not the fp32 head's."""
 import contextlib
 
@@ -47,7 +47,6 @@ def model_fp32_head(tokenizer):  # type: ignore[no-untyped-def]
 
     cfg = load_config(get_path("configs", "test", "model.yaml"))
     kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
-    kwargs['head_fp32'] = True   # as every released model: the logits stay fp32 under autocast
     torch.manual_seed(0x24C2)
     return FlashANSRModel(simplipy_engine=SimpliPyEngine.load("base", install=True),
                           tokenizer=tokenizer, **kwargs).eval()

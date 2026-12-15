@@ -33,7 +33,7 @@ def test_the_install_is_the_one_that_loads_the_published_models() -> None:
 def test_rules_mined_by_simplipy_0_14_name_the_install(tmp_path) -> None:  # type: ignore[no-untyped-def]
     # The published v25.0-T8 case: their engine's rules were mined by simplipy 0.14.0, and SimpliPy 0.15 refuses
     # rule files mined before it, by the version their provenance sidecar records.
-    config = load_engine_config(simplipy_asset_path("acj-4-llm_0.15", install=True))
+    config = load_engine_config(simplipy_asset_path("acj-4-llm_0.16", install=True))
     config.update({"engine_generation": 2, "rules": "./rules.json"})
     for key in ("rules_corpus", "rules_permissive"):
         config.pop(key, None)
@@ -58,4 +58,4 @@ def test_a_retired_engine_name_keeps_simplipys_reason() -> None:
 
 
 def test_a_served_engine_loads() -> None:
-    assert FlashANSRModel.from_config(_model_config("acj-4-llm_0.15")).simplipy_engine is not None
+    assert FlashANSRModel.from_config(_model_config("acj-4-llm_0.16")).simplipy_engine is not None

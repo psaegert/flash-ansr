@@ -16,11 +16,13 @@ site keeps ONE shared behavior:
   binary-chain form is the classic prefix dialect the models were trained on.
 """
 import math
+import re
 import threading
 from fractions import Fraction
-from typing import TYPE_CHECKING, Iterable, cast
+from typing import TYPE_CHECKING, Any, Iterable, cast
 
 from simplipy import masking
+from simplipy.utils import is_numeric_string
 
 if TYPE_CHECKING:
     from simplipy import SimpliPyEngine
@@ -167,7 +169,7 @@ def simplify_and_mask(engine: "SimpliPyEngine", expression: list[str]) -> list[s
 def simplify_realized(engine: "SimpliPyEngine", expression: list[str]) -> list[str]:
     """Simplify ``expression`` and keep its literals: the canonical form of what was PROPOSED.
 
-    The dedup half of post-processing (owner ruling 2026-09-12). :func:`simplify_and_mask` exists
+    The dedup half of post-processing. :func:`simplify_and_mask` exists
     because the old pipeline used one representation for two jobs -- a lossy dedup key and the
     candidate itself -- and a token round-trip through a vocabulary with no numeral tokens forced the
     key's masking onto the candidate. With the two separated, the key is simply the canonical form of
@@ -183,20 +185,44 @@ def simplify_realized(engine: "SimpliPyEngine", expression: list[str]) -> list[s
     return simplified
 
 
-def fraction_float(numerator: str, denominator: str) -> float:
-    """The float of the exact fraction ``numerator / denominator`` (integer spellings): the
-    NEAREST float, as Python's ``int / int`` gives it, and +-inf beyond float range.
+_INTEGER_SPELLING = re.compile(r'\s*[+-]?[0-9]+\s*')
 
-    ``float(p) / float(q)`` rounds three times and lands an ulp or two off once ``p`` or ``q``
-    leaves 53 bits. Components longer than Python's integer-string limit (4,300 digits) keep
-    that old reading."""
+
+def fraction_float(numerator: str, denominator: str) -> float:
+    """The float of the exact fraction ``numerator / denominator``: the NEAREST float, rounded once
+    from the exact value, and +-inf beyond float range. ``numerator`` is an integer spelling;
+    ``denominator`` is an integer or a terminating decimal, the fraction numeral simplipy >= 0.16
+    writes as one token (``1/1.01`` is 100/101).
+
+    ``float(p) / float(q)`` rounds up to three times and lands an ulp or two off once ``p`` or ``q``
+    leaves 53 bits, or once ``q`` is a decimal no float holds. Components longer than Python's
+    integer-string limit (4,300 digits) keep that old reading."""
     try:
-        return float(Fraction(int(numerator), int(denominator)))
+        if _INTEGER_SPELLING.fullmatch(denominator):
+            return float(Fraction(int(numerator), int(denominator)))
+        return float(Fraction(int(numerator)) / Fraction(denominator))
     except OverflowError:
         negative = numerator.lstrip().startswith('-') != denominator.lstrip().startswith('-')
         return -math.inf if negative else math.inf
     except ValueError:
         return float(numerator) / float(denominator)
+
+
+def numeral_value(token: Any) -> float | None:
+    """The float a NUMERAL token reads as, or ``None`` when ``token`` is not one (a variable, an
+    operator, ``np.pi``, ``<constant>``): the ONE reading every flash-ansr site uses for a number
+    token. A spelling Python's ``float()`` accepts reads exactly as ``float()`` reads it, as before.
+    A one-token fraction of SimpliPy's numeral grammar (``4/9``, ``-4/9``, ``3/2``, ``1/1.01``;
+    simplipy >= 0.16 writes every number as one token) reads as its nearest float, rounded once
+    from the exact value (:func:`fraction_float`), +-inf beyond float range."""
+    try:
+        return float(token)
+    except (TypeError, ValueError):
+        pass
+    if isinstance(token, str) and '/' in token and is_numeric_string(token):
+        numerator, _, denominator = token.partition('/')
+        return fraction_float(numerator, denominator)
+    return None
 
 
 def _literal_value(token: str) -> float:
@@ -225,10 +251,10 @@ _SPECIAL_CONSTANT_TOKENS = ("np.pi", "np.e")
 
 
 def _mask_numeric_keep_specials(value: str, role: "masking.Role") -> str | None:
-    """The v24 target policy: every NUMERIC literal is extracted for ieee754
-    serialization; the symbolic constants stay as written (contract A3: the AC engine
-    keeps ``np.pi``/``np.e`` symbolic -- they have no decimal spelling to serialize and
-    remain vocabulary tokens in the tagged canonical dialect)."""
+    """The target policy: every NUMERIC literal is extracted to be spelled by its role;
+    the symbolic constants stay as written (contract A3: the AC engine keeps
+    ``np.pi``/``np.e`` symbolic -- they have no numeral spelling and remain vocabulary
+    tokens in the tagged canonical dialect)."""
     if value in _SPECIAL_CONSTANT_TOKENS:
         return None
     return "<constant>"
@@ -236,7 +262,7 @@ def _mask_numeric_keep_specials(value: str, role: "masking.Role") -> str | None:
 
 def mask_promptable(engine: "SimpliPyEngine", expression: "list[str]",
                     mode: str) -> "list[str]":
-    """The promptable-mask target (owner ruling 2026-08-24): simplipy's policy
+    """The promptable-mask target: simplipy's policy
     semantics under the v24 dialect's specials doctrine.
 
     ``mode`` is ``'all'`` (every numeric literal masked, simplipy ``mask_all``) or
@@ -245,7 +271,7 @@ def mask_promptable(engine: "SimpliPyEngine", expression: "list[str]",
     symbolic in the tagged canonical dialect (contract A3), exactly as the unmasked
     target path treats them. Runs with ``collect=True``: the degree-of-freedom
     collection is a ``simplify`` call and may restructure (``2*x0/3`` collects to
-    ``<constant>*x0``) -- ruled fine, it is the canonical skeleton.
+    ``<constant>*x0``) -- which is intended, it is the canonical skeleton.
     """
     if mode not in ("all", "fittable"):
         raise ValueError(f"mask mode must be 'all' or 'fittable', got {mode!r}")
@@ -265,18 +291,25 @@ def fittable_slots(engine: "SimpliPyEngine", expression: "list[str]") -> "list[b
     ``mask_fittable`` policy masks the literal (a fittable value), False where it
     keeps it (a structural literal -- pow exponent, rootn index).
 
-    The v24 promptable-mask worker decides placeholding PER SLOT with this, rather
-    than re-running ``engine.mask`` with collection: the slots are exactly the ones
-    the byte serialization fills, and per-slot decisions keep the placeheld values
-    recoverable for the ``<predict_constants>`` block. Note the slot granularity is
-    the LITERAL SITE, not the degree of freedom: the tagged canonical spells an exact
-    rational structurally (``2.5`` is ``5 <div> 2``, two sites), so such a
-    coefficient masks into two placeholders -- the serialization's own premise,
-    inherited, not introduced here.
+    The stream worker decides placeholding PER SLOT with this, rather than re-running
+    ``engine.mask`` with collection: the slots are exactly the ones the target
+    serialization fills. The slot granularity is the LITERAL SITE. Since simplipy 0.16 an exact rational is ONE numeral token in the
+    tagged canonical (``2.5`` is ``5/2``, one site, one placeholder); before, it was
+    ``5 <div> 2``, two sites for one degree of freedom.
     """
     sites = masking.literal_sites(list(expression), engine)
     return [masking.mask_fittable(value, role) is not None
             for _, value, role in sites if value not in _SPECIAL_CONSTANT_TOKENS]
+
+
+def literal_numerals(engine: "SimpliPyEngine", expression: list[str], keep_specials: bool = False) -> list[str]:
+    """The literal sites of ``expression`` as SimpliPy wrote them (``'2'``, ``'3/2'``, ``'0.25'``), in the order
+    :func:`mask_literals_positional` returns their values: the i-th numeral belongs to the i-th ``<constant>``
+    of its skeleton. The integer-fraction format spells a number from this string, never from its float."""
+    sites = masking.literal_sites(list(expression), engine)
+    if keep_specials:
+        sites = [site for site in sites if site[1] not in _SPECIAL_CONSTANT_TOKENS]
+    return [str(value) for _, value, _ in sites]
 
 
 def mask_literals_positional(engine: "SimpliPyEngine", expression: list[str],
@@ -300,7 +333,7 @@ def mask_literals_positional(engine: "SimpliPyEngine", expression: list[str],
 
     ``keep_specials=True`` is the v24 target-path policy (contract A3): ``np.pi`` and
     ``np.e`` stay as written -- they are symbolic in the tagged canonical dialect and
-    never serialize to an ieee754 span -- and are correspondingly EXCLUDED from the
+    never become a literal site -- and are correspondingly EXCLUDED from the
     returned values, keeping the 1:1 site<->``<constant>`` alignment.
     """
     tokens = list(expression)

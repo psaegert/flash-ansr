@@ -16,6 +16,9 @@ import torch
 import torch_optimizer
 from torch import Tensor, nn
 
+from flash_ansr.removed import refuse_changed
+from flash_ansr.train.distributed import SINGLE, DistContext, sharded_stack_map
+
 # Quintic Newton-Schulz coefficients (Jordan et al. 2024, the Muon iteration): fast convergence of
 # the singular values into a band around 1 rather than exact orthogonality.
 _NS_COEFFICIENTS = (3.4445, -4.7750, 2.0315)
@@ -38,13 +41,13 @@ ROLE_OUTPUT_PROJECTION = "output_projection"  # an output head's final projectio
 ROLE_VECTOR = "vector"                        # a bias or norm gain: AdamW, not decayed
 PARAMETER_ROLES = (ROLE_HIDDEN_MATRIX, ROLE_EMBEDDING, ROLE_CONSTANT, ROLE_OUTPUT_PROJECTION, ROLE_VECTOR)
 
-#: ``input_projections`` values. "adamuon" is the rule. "adamw" reproduces models trained before the rule, which
-#: kept the dense layers that read the model's raw numeric input (the model's ``input_projections()``) on AdamW
-#: as if they were lookup tables. Fed an always-active bit vector, such a layer turns AdamW's sign-like steps into
-#: one shift shared by every input, which can erase what the representation says about the data.
-INPUT_PROJECTIONS_RULE = "adamuon"
-INPUT_PROJECTIONS_LEGACY = "adamw"
-INPUT_PROJECTIONS = (INPUT_PROJECTIONS_RULE, INPUT_PROJECTIONS_LEGACY)
+#: The optimizer block's ``input_projections`` has one value: the dense layers that read the model's raw numeric
+#: input are hidden matrices like any dense map. Models trained before the rule kept them on AdamW as if they were
+#: lookup tables; fed an always-active bit vector, such a layer turns AdamW's sign-like steps into one shift shared
+#: by every input, which can erase what the representation says about the data.
+FIXED_OPTIMIZER_SETTINGS: dict[str, Any] = {"input_projections": "adamuon"}
+FIXED_OPTIMIZER_WHY: dict[str, str] = {
+    "input_projections": "the AdamW grouping of the input projections, which models trained before the role rule used"}
 
 
 def newton_schulz_orthogonalize_batched(matrices: Tensor, steps: int = 5, eps: float = 1e-7) -> Tensor:
@@ -92,7 +95,7 @@ def _declared_linear_weights(model: nn.Module, method: str) -> set[int]:
     return ids
 
 
-def parameter_roles(model: nn.Module, *, input_projections: str) -> dict[str, str]:
+def parameter_roles(model: nn.Module) -> dict[str, str]:
     """Role of every trainable parameter of ``model``, derived from ``ROLE_RULE`` by module type.
 
     ``nn.Linear`` weights are dense linear maps (``hidden_matrix``); ``nn.Embedding`` weights are lookup tables
@@ -103,15 +106,8 @@ def parameter_roles(model: nn.Module, *, input_projections: str) -> dict[str, st
 
     A two-dimensional parameter outside ``nn.Linear`` and ``nn.Embedding`` is refused rather than guessed: custom
     code could apply it as a dense map or read it as a table, and the rule needs to know which.
-
-    ``input_projections="adamw"`` reproduces the grouping of models trained before the rule: the layers the
-    model's ``input_projections()`` returns are then ``embedding`` (see ``INPUT_PROJECTIONS``). It has no default
-    here, so every caller states the grouping it means; ``build_optimizer`` holds the config default.
     """
-    if input_projections not in INPUT_PROJECTIONS:
-        raise ValueError(f"input_projections must be one of {INPUT_PROJECTIONS}, got {input_projections!r}")
     outputs = _declared_linear_weights(model, "output_projections")
-    legacy = _declared_linear_weights(model, "input_projections") if input_projections == INPUT_PROJECTIONS_LEGACY else set()
     linear = {id(m.weight) for m in model.modules() if isinstance(m, nn.Linear)}
     lookup = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
     roles: dict[str, str] = {}
@@ -121,7 +117,7 @@ def parameter_roles(model: nn.Module, *, input_projections: str) -> dict[str, st
         key = id(p)
         if key in outputs:
             roles[name] = ROLE_OUTPUT_PROJECTION
-        elif key in legacy or key in lookup:
+        elif key in lookup:
             roles[name] = ROLE_EMBEDDING
         elif key in linear:
             roles[name] = ROLE_HIDDEN_MATRIX
@@ -136,10 +132,10 @@ def parameter_roles(model: nn.Module, *, input_projections: str) -> dict[str, st
     return roles
 
 
-def _grouped_parameter_names(model: nn.Module, *, weight_decay: float, adam_weight_decay: float,
-                             input_projections: str) -> list[tuple[dict[str, Any], list[str]]]:
+def _grouped_parameter_names(model: nn.Module, *, weight_decay: float,
+                             adam_weight_decay: float) -> list[tuple[dict[str, Any], list[str]]]:
     """The AdaMuon groups as ``(options, parameter names)``, in the order the optimizer holds them."""
-    roles = parameter_roles(model, input_projections=input_projections)
+    roles = parameter_roles(model)
     params = dict(model.named_parameters())
     matrices = [n for n, r in roles.items() if r == ROLE_HIDDEN_MATRIX]
     for n in matrices:
@@ -157,8 +153,7 @@ def _grouped_parameter_names(model: nn.Module, *, weight_decay: float, adam_weig
     return grouped
 
 
-def adamuon_param_groups(model: nn.Module, *, weight_decay: float, adam_weight_decay: float,
-                         input_projections: str) -> list[dict[str, Any]]:
+def adamuon_param_groups(model: nn.Module, *, weight_decay: float, adam_weight_decay: float) -> list[dict[str, Any]]:
     """The three AdaMuon parameter groups, every trainable parameter in exactly one of them.
 
     hidden matrices -> AdaMuon with ``weight_decay``; lookup tables, learned constants and output projections ->
@@ -168,49 +163,7 @@ def adamuon_param_groups(model: nn.Module, *, weight_decay: float, adam_weight_d
     params = dict(model.named_parameters())
     return [{**options, "params": [params[n] for n in names]}
             for options, names in _grouped_parameter_names(model, weight_decay=weight_decay,
-                                                           adam_weight_decay=adam_weight_decay,
-                                                           input_projections=input_projections)]
-
-
-def regroup_adamuon_state(state_dict: dict[str, Any], model: nn.Module, *, saved_input_projections: str,
-                          input_projections: str, weight_decay: float, adam_weight_decay: float) -> dict[str, Any]:
-    """Carry an AdaMuon ``state_dict`` saved under one ``input_projections`` grouping over to another.
-
-    Every parameter that stays on the same update (AdaMuon or AdamW) keeps its moments; a parameter that changes
-    update starts from fresh state, since one update's moments mean nothing to the other. The groups' saved
-    options (learning rate, betas, ...) are kept, matched by group role. Returns a state dict for an optimizer
-    built with ``input_projections``.
-    """
-    saved = _grouped_parameter_names(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay,
-                                     input_projections=saved_input_projections)
-    target = _grouped_parameter_names(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay,
-                                      input_projections=input_projections)
-    saved_groups = state_dict["param_groups"]
-    if [len(names) for _, names in saved] != [len(g["params"]) for g in saved_groups]:
-        raise ValueError(
-            f"the saved optimizer state does not match input_projections={saved_input_projections!r} for this model "
-            f"(group sizes {[len(g['params']) for g in saved_groups]} vs {[len(names) for _, names in saved]})")
-    saved_by_name: dict[str, tuple[bool, Any]] = {}
-    for (options, names), group in zip(saved, saved_groups):
-        for name, index in zip(names, group["params"]):
-            saved_by_name[name] = (options["use_muon"], state_dict["state"].get(index))
-    options_by_role = {g["role"]: g for g in saved_groups}
-    new_state: dict[int, Any] = {}
-    new_groups: list[dict[str, Any]] = []
-    index = 0
-    for options, names in target:
-        base = options_by_role.get(options["role"])
-        if base is None:
-            raise ValueError(f"the saved optimizer state has no {options['role']!r} group")
-        indices = []
-        for name in names:
-            use_muon, state = saved_by_name[name]
-            if state is not None and use_muon == options["use_muon"]:
-                new_state[index] = state
-            indices.append(index)
-            index += 1
-        new_groups.append({**base, "params": indices})
-    return {"state": new_state, "param_groups": new_groups}
+                                                           adam_weight_decay=adam_weight_decay)]
 
 
 class AdaMuon(torch.optim.Optimizer):
@@ -232,6 +185,11 @@ class AdaMuon(torch.optim.Optimizer):
     ``lr`` is shared by all groups: the RMS-aligned rescaling makes the AdamW schedule the right
     schedule for the Muon groups too (the paper's point), so the trainer's ``lr: 1`` times the
     piecewise-linear schedule applies unchanged.
+
+    In a data-parallel job the trainer sets ``dist`` to the job's context: each rank then orthogonalizes its share of
+    every shape's stack and the shares are gathered, so every rank applies the same update and the state stays
+    identical across ranks. At one process (``dist`` is :data:`~flash_ansr.train.distributed.SINGLE`) the step is
+    unchanged.
     """
 
     def __init__(
@@ -263,6 +221,7 @@ class AdaMuon(torch.optim.Optimizer):
         # An Adam group that states no weight_decay of its own decays at the AdamW rate, not at
         # the Muon rate the group defaults would give it (set before the base class builds groups).
         self.adam_weight_decay = float(adam_weight_decay)
+        self.dist: DistContext = SINGLE
         super().__init__(params, defaults)
         for group in self.param_groups:
             if group["use_muon"]:
@@ -321,7 +280,8 @@ class AdaMuon(torch.optim.Optimizer):
             by_shape.setdefault(tuple(sign.shape), []).append(i)
         for indices in by_shape.values():
             stacked = torch.stack([signs[i] for i in indices])
-            ortho = newton_schulz_orthogonalize_batched(stacked, steps=ns_steps)
+            ortho = sharded_stack_map(
+                stacked, lambda share: newton_schulz_orthogonalize_batched(share, steps=ns_steps), self.dist)
             for j, i in enumerate(indices):
                 orthos[i] = ortho[j].to(params[i].dtype)
         orthos_list = [o for o in orthos if o is not None]
@@ -374,24 +334,21 @@ class AdaMuon(torch.optim.Optimizer):
 def build_optimizer(spec: dict[str, Any], model: nn.Module) -> torch.optim.Optimizer:
     """Build the optimizer a train.yaml ``optimizer`` block describes, for ``model``.
 
-    ``name: AdaMuon`` assigns the model's parameters by role (``adamuon_param_groups``); its
-    ``input_projections`` key selects the grouping (default ``"adamw"``, the grouping every model trained before
-    ``ROLE_RULE`` used, so their configs resume and reproduce unchanged; a fresh run must set ``"adamuon"``, see
-    ``flash_ansr.train.train.FRESH_RUN_TRAIN_SETTINGS``). The built optimizer records the value as
-    ``input_projections``. Every other name is looked up in ``torch.optim`` and ``torch_optimizer`` and gets
-    ``model.parameters()``.
+    ``name: AdaMuon`` assigns the model's parameters by role (``adamuon_param_groups``). Its
+    ``input_projections`` key has one value (``FIXED_OPTIMIZER_SETTINGS``): written with it, the key is ignored;
+    any other value is refused by name. Every other name is looked up in ``torch.optim`` and ``torch_optimizer``
+    and gets ``model.parameters()``.
     """
     name = spec["name"]
     kwargs = dict(spec.get("kwargs", {}))
     if name == "AdaMuon":
         weight_decay = float(kwargs.pop("weight_decay", 0.1))
         adam_weight_decay = float(kwargs.pop("adam_weight_decay", 0.01))
-        input_projections = str(kwargs.pop("input_projections", INPUT_PROJECTIONS_LEGACY))
-        groups = adamuon_param_groups(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay,
-                                      input_projections=input_projections)
-        optimizer = AdaMuon(groups, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay, **kwargs)
-        optimizer.input_projections = input_projections
-        return optimizer
+        refuse_changed(kwargs, FIXED_OPTIMIZER_SETTINGS, where="optimizer.kwargs", why=FIXED_OPTIMIZER_WHY)
+        for key in FIXED_OPTIMIZER_SETTINGS:
+            kwargs.pop(key, None)
+        groups = adamuon_param_groups(model, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay)
+        return AdaMuon(groups, weight_decay=weight_decay, adam_weight_decay=adam_weight_decay, **kwargs)
     return get_optimizer(name, params=model.parameters(), **kwargs)
 
 

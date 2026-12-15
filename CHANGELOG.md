@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Options of the T8.3 recipe that have one value now.** A config that writes the value is accepted and the key
+  ignored; any other value is refused with a message that names the key (flash-ansr 0.20.2 is the last release that
+  builds the others); an absent key means the value. The T8.3 configs no longer write these keys.
+  - The input encoding (model config): `pre_encoder_bits: 64`, `sanitize_input_num: true` and
+    `encoder_absent_inputs: zero`.
+  - The encoder: `encoder_attn_norm`, `encoder_ffn_norm` and `encoder_output_norm` are `rms_set`,
+    `encoder_block_norm_position: pre` and `encoder_mask_query_norms: true`. Every encoder attention block is
+    pre-norm with mask-aware RMS set norms, and its query-stream norms read a padded set's valid rows only.
+  - The head and the unconditioned memory: `head_pre_logits_norm: false`, `head_fp32: true`,
+    `optional_condition: true` and `null_memory_init_seed: 0`. Every model carries the learned `null_memory`, so
+    `guidance_weight` is no longer refused at load.
+  - The decoder: `decoder_block_self_attn_norm`, `decoder_block_cross_attn_norm`, `decoder_block_ffn_norm`,
+    `decoder_cross_attn_kv_norm` and `decoder_output_norm` are `rms`, `decoder_block_norm_position: pre`,
+    `decoder_use_rope_self_attn: true`, `decoder_use_rope_cross_attn: false`, `decoder_data_mode: cross_attention`
+    and `decoder_data_norm: rms`. Every block is pre-norm with RMSNorm, has RoPE on self-attention only, and
+    cross-attends to the RMS-normalized encoder memory.
+  - The data (dataset config and `FlashANSRDataset`): `absent_inputs: zero` and `padding: zero`. Random padding
+    needed `nan_bits` absent inputs, so it went with them.
+  - Training (train config): `cross_entropy: margin`. The trainer's loss is `margin_cross_entropy`, the same value
+    as the fused log-softmax form with exact target gradients at any margin; the fused training path is removed.
+  - Changed defaults, for a config that leaves a key out: `pre_encoder_bits` 32 -> 64, `sanitize_input_num`
+    false -> true, `encoder_absent_inputs` and the dataset's `absent_inputs` `nan_bits` -> `zero`, the three
+    encoder norms `none` -> `rms_set`, `encoder_mask_query_norms` false -> true, `optional_condition`
+    false -> true, `decoder_use_rope_self_attn` false -> true, the optimizer block's `input_projections`
+    `adamw` -> `adamuon`, and `cross_entropy` `softmax` -> `margin`. Every T8.3 config already wrote these values, so the T8.3 models and golden fixtures are
+    unchanged.
+- **The validation losses are means over the validation set's supervised tokens.** `val_ce_loss`, `val_z_loss`
+  and `val_loss` averaged the per-batch means, each weighted by its batch's padded length, so they moved with the
+  batch size and the padding. Each is now a sum over every supervised token of the validation set divided by the
+  number of those tokens, and `val_ce_loss` is computed with `margin_cross_entropy`, the training loss's form (the
+  same value as the fused log-softmax up to rounding). A validation curve logged by an earlier version uses the old
+  definition: a comparison against one must recompute it or say so.
+- **A self-attention block (SAB) builds no key/value norm.** Its fused `w_qkv` reads only the query stream, so its
+  `norm_kv` was computed each forward and discarded, and it never received a gradient. ISAB and PMA keep theirs, since
+  their cross-attention reads the key/value stream. Outputs are unchanged (the T8.3 golden fixtures hold bit for bit).
+  A state dict carrying `encoder.sabs.*.mab.norm_kv.*` no longer loads; models trained before this change run on their
+  pinned releases.
+- **Attention over a set or over the encoder memory has no key bias.** A key bias b adds the same q . b to every
+  logit of a query, which softmax cancels, so its gradient is zero in exact arithmetic and an optimizer step moved it
+  by rounding noise alone. The encoder's attentions (SAB, ISAB, PMA) build their fused projection without a bias and
+  add the query and value biases after the split (`q_bias`, `v_bias`); the decoder's cross-attention key projection
+  has no bias. Decoder self-attention keeps its key bias: rotary embeddings rotate it by position. With the same
+  weights, outputs agree with the previous code up to rounding; the T8.3 golden fixtures were regenerated. The
+  v25.0-T8.3-120M shape trains 16,640 parameters fewer. A state dict carrying the removed biases (`w_qkv.bias`,
+  `w_kv.bias`, `cross_attention.w_k.bias`) no longer loads; models trained before this change run on their pinned
+  releases.
 - **Saved `FitResult`s move to format 6**, which adds each candidate's `n_rows`, `coverage` and `fvu_all` and its
   error-bar fit (`wfvu`, `wfvu_all`, `chi2`, `ndf`, `chi2_ndf`); the ranking reads them. A result saved in an earlier
   format is refused at `FitResult.load` with a message saying so; re-run the fit.
@@ -17,13 +63,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every role from it; models name only their output heads (`output_projections()`). `FlashANSRModel.parameter_roles`,
   the hand-written list it replaces, is removed. Learned constant tensors (inducing points, seed vectors, the null
   memory) get their own role, `constant`, in the same AdamW group as before.
-- **The dense input projections move to AdaMuon for new runs.** The encoder's projection of the support rows and the
-  decoder's projection of numeric tokens were on AdamW as "input embeddings". They are dense maps over an
-  always-active bit vector, so they get orthogonalized updates: AdamW's sign-like steps there shift every instance's
-  encoding alike. The optimizer block's
-  `input_projections` selects the grouping. It defaults to `adamw`, the old grouping, so existing configs and
-  checkpoints resume and reproduce unchanged. A fresh run must set `adamuon`: the trainer refuses it otherwise
-  (`FRESH_RUN_TRAIN_SETTINGS`), unless `legacy_train_settings` names the key with a reason. The T8.3 config sets it.
+- **The dense input projections are on AdaMuon.** The encoder's projection of the support rows and the decoder's
+  projection of numeric tokens were on AdamW as "input embeddings". They are dense maps over an always-active bit
+  vector, so they get orthogonalized updates: AdamW's sign-like steps there shift every instance's encoding alike.
+  The optimizer block's `input_projections` has one value, `adamuon`: written with it, the key is ignored; `adamw`
+  or any other value is refused by name. A checkpoint trained before the rule does not resume: its optimizer state
+  does not fit the groups, and the error says why. flash-ansr 0.20.2 is the last release that builds that grouping.
+- **Requires simplipy 0.16, which writes every number as one token.** The spelling first shipped in simplipy 0.15.2,
+  which was yanked on 2026-12-08 and returns as the 0.16 minor release.
+  - Examples: `* 4/9 x1`, `pow x1 3/2`, `+ x1 1/1.01`. Before, a numeric ratio in a product stayed split
+    (`/ * 4 x1 9`), so it held two literals for one degree of freedom.
+  - The fraction numeral `p/q` has a numerator that is an integer and a denominator that is an integer or a
+    terminating decimal. It is one exact number: `1/1.01` is 100/101.
+- **Requires symbolic-data 0.21.1**, built on simplipy 0.16, the release with the structure x shape noise model,
+  errors in x and error bars that the T8.3 stream draws. 0.21.1 adds what the stream's counters and fixed sets use:
+  a placeholder names the skeleton it could not realize, and `ProblemCatalog.from_npz(path, indices=...)` reads
+  only the listed problems. symbolic-data 0.19 requires simplipy below 0.16, so the two
+  pins could not be installed together.
+- **The default engine is `acj-4-llm_0.16`, and the mode formerly named `f64` is written `Mode.strict`.** simplipy
+  0.16 refuses the 0.15 engine and the old mode names `f64` and `default`.
+  - The description length is now `complexity(e, certified=True, mode=Mode.strict)`.
+  - The training configs list `simplipy_engine_modes: ['strict', 'permissive']`.
+  - The rename alone changes no output: `f64` was the old name of the same mode.
+- **In the tagged dialect, the dataset requires only the operator tokens a tagged target can hold.** That is every
+  engine operator except `+ - * / inv` and the declared `max` / `min`, plus the delimiters and the lattice bags
+  (`flash_ansr.data.serialization.tagged_target_tokens`). The explicit dialect still requires every engine operator.
 
 ### Added
 - **`fit(y_err=)` weights the constant fit and the ranking.** With error bars of y (and the new
@@ -37,21 +101,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   row with a finite y and no usable bar on either side raises a ValueError. `error_weights='off'`
   fits and ranks as before, and the bars reach the encoder only; without `y_err` nothing changes. `x_err` is not
   used in the fit.
-- **Absent inputs can be read as zeros, and training data can carry missing values.** `encoder_absent_inputs: zero`
-  in model.yaml builds an encoder that reads every input number it is not given (an unused column, an absent error
-  bar, a missing value) as all of its bits at 0, and every known number as all of its bits at +-1. The dataset's
-  `absent_inputs: zero` writes those inputs as NaN for it (it needs `padding: zero`), and the trainer refuses a model
-  and data that disagree. The default, `nan_bits`, is the encoding every existing model was trained with: unused
-  columns as 0.0 and absent bars through NaN's bit pattern. Existing configs and checkpoints are unchanged.
-- `missing_values: {p_instance, rate_min, rate_max}` in the dataset config (with `absent_inputs: zero`) removes input
+- **Data-parallel training on the GPUs of one node.** `torchrun --standalone --nproc_per_node=N -m flash_ansr train`
+  runs one process per GPU (`NPROC_PER_NODE=N scripts/train.sh` does the same). `batch_size` is the global batch:
+  each rank draws its share from its own stream. Every loss is normalized by its count over all ranks, so N ranks
+  take the single-process step up to the order of summation, and AdaMuon splits each shape's Newton-Schulz stack
+  over the ranks. Each rank draws its own dropout masks and pre-encoder noise, and its stream workers draw from
+  fresh OS entropy, as in one process. Rank 0 logs and writes checkpoints in the single-process format, which resume at any number of
+  ranks with the same global batch (bit for bit at the same number; a resumed run draws new streams); validation
+  is split over the ranks. A data-parallel run refuses gradient accumulation, a global batch that does not split
+  evenly, pre-compiled datasets and finite catalogs. A run that `torchrun` did not
+  start is unchanged. See "Several GPUs on one node" in `docs/training.md`.
+- **Checkpoints record the global batch** (`global_batch` in `training_state.pt`), and a resume at another
+  `batch_size` is refused. A checkpoint written before has no record and resumes as before.
+- **The stream counts the problems the source could not realize.** symbolic-data yields a placeholder for an entry
+  it could not realize, and the worker skips it. `n_placeholders_skipped` counts these skips, logged with the other
+  stream counters (`data/` on wandb); `placeholders_skipped_reason/max_trials_exhausted` and `/entry_error` split
+  the count by reason. A placeholder that names its skeleton (symbolic-data names it for generated entries)
+  also counts once under `placeholders_skipped_op/<operator>` for each catalog operator in that skeleton, so the
+  per-operator counts overlap; one that names none counts under `placeholders_skipped_unnamed`.
+- **Fixed sets: a validation set stored in one file, served whole on every pass.** `scripts/build_val_file.py`
+  draws a dataset recipe once (seeded), drops by name the draws the stream cannot serve (a placeholder, by reason, or
+  a tagged form that is not finite; the domain rule is unchanged), writes the realized problems as a frozen
+  symbolic-data `.npz`, and writes a build log beside it: the seed, every dropped draw with its skeleton and reason,
+  counts by reason, the catalog and the files it names (e.g. a holdout list) by sha256, the package versions, and the
+  checks. A dataset config serves the file with `fixed_set: {path, sha256}`; the loader refuses a file with other
+  bytes and a config whose recipe differs from the one the file was built from, naming what differs.
+  - Each pass serves every entry exactly once over all ranks and workers: worker `w` of rank `r` serves the entries
+    `i` with `i % (world_size * num_workers) == r * num_workers + w`, in batches of at most `batch_size` (a share
+    that does not divide ends in a short batch), and each batch carries `index`, the file indices of its rows.
+  - The stream worker's own draws for an entry (the condition flag, the stated complexity, a change of units,
+    distractors, missing values) use a generator seeded from the file's seed and the entry's index, so an entry's
+    tokens and data are the same on every pass, in every worker and on every rank. The build serves the file three
+    times (two worker counts) and fails unless every entry's content is byte-identical.
+  - The trainer validates a fixed set whole: `val_size` must be null or the file's size, a data-parallel run splits
+    it over the ranks (a fixed set lifts the refusal of finite catalogs), and a fixed set is refused as training
+    data. Each pass records every example's expression cross-entropy (`index`, `expression_ce_sum`,
+    `expression_tokens`, `conditioned`, `complexity_present`), refused unless every entry was evaluated once;
+    rank 0 writes it to `<checkpoint_directory>/val_per_example/step_<k>.npz`, so two checkpoints compare paired by
+    example.
+  - A finite catalog outside a fixed set is refused by `iterate` (each stream worker would enumerate it from its
+    first entry).
+- **`FlashANSRDataset.last_batch_worker`** names the stream worker that filled the batch `iterate` yielded last
+  (diagnostics); each worker reports its index with the batches it fills.
+- **`FlashANSRDataset.iterate(seed=...)` makes the stream reproducible.** Worker `i` draws from the generator seeded
+  `(seed, i)`, so the same settings and worker count write the same instances. With one worker the batch order is
+  reproducible too; with several, the order still depends on timing. `None` (the default) draws fresh entropy, as before.
+- **Golden fixtures for the T8.3 recipe** (`tests/test_golden_t83.py`, written by `tests/data/make_golden_t83.py`).
+  They freeze the training stream, a small model's forward pass and greedy decode, and one training step, so code that
+  is removed later can be shown to leave all three unchanged.
+- **A new constants format, `uint_frac_masked`, replaces the IEEE-754 format.** The decoder writes no constant values: every
+  free parameter is `<constant>`, and only the structural numbers are written, from a fixed vocabulary.
+  - Free parameters are the literals SimpliPy's `masking.mask_fittable` masks: coefficients, the orders of
+    `bessely` and `besselk`, and the divisor of `mod`.
+  - A structural integer in [0, 100] is one token (`<2>`). A structural rational `p/q` in lowest terms with
+    2 <= q <= 100 and 1 <= p <= 100 is three tokens, `<frac> <p> <q>`. Any other structural number is `<constant>`,
+    and the stream counts it as `n_numerals_out_of_set`.
+  - There are no negative integers: SimpliPy's canonical form writes a negative power as the reciprocal of the
+    positive one (`pow x1 -2` is `<mul> <div> pow x1 2 </mul>`) and folds a negative Bessel order by symmetry
+    (`besselj -1 x1` is `neg besselj 1 x1`), so no structural number it keeps is negative.
+  - Examples: `pow x1 2` is written `pow x1 <2>`; `* 2.5 pow x1 1.5` is written
+    `<mul> <constant> pow x1 <frac> <3> <2> </mul>`; `besselj 2 x1` keeps its order, and `bessely 1 x1` is written
+    `bessely <constant> x1`.
+  - A number is spelled from SimpliPy's numeral string read as an exact `Fraction`, never from its float. At decode,
+    the tokens become SimpliPy numerals again (`2`, `3/2`); a malformed number (a fraction not in lowest terms, or a
+    denominator outside [2, 100]) makes the beam invalid.
+  - The tokenizer reads the format from its vocabulary (`Tokenizer.constants_format`); `constants_format` in
+    tokenizer.yaml declares it and is checked against it.
+  - Under this format the stream never truncates a sequence: one longer than `max_seq_len` stops the stream with an
+    error. The format requires the tagged dialect.
+  - Helpers: `flash_ansr.utils.numerals`, `serialize_numeral_tokens`, `literal_numerals`.
+- **The `v25.0-T8.3-120M` configs are rebuilt for the T8.3 training run.** They take the T8.3 recipe on simplipy
+  0.16 (`acj-4-llm_0.16`, modes strict and permissive) with the `uint_frac_masked` format, a decoder
+  window of 256 tokens, zeros for absent inputs, AdaMuon on the dense input projections, and a constant learning rate
+  after warm-up. The only task block is the stated complexity, a control the caller may give.
+  `erfc` and `harmonic` are drawn at weight 0.01 each.
+  - The vocabulary holds exactly the tokens the training stream can write, 170 in all: the numbers, `<constant>`,
+    the complexity control, the expression wrappers, `<pad>`, `<bos>` and `<eos>`, the tagged dialect's delimiters
+    and the engine's operators other than `+ - * / inv max min`, which the tagged dialect writes as bags.
+- **The encoder reads absent inputs as zeros, and training data can carry missing values.** The encoder reads every
+  input number it is not given (an unused column, an absent error bar, a missing value) as all of its bits at 0, and
+  every known number as all of its bits at +-1; the dataset writes those inputs as NaN for it. The released models
+  were trained with the earlier encoding (`nan_bits`: unused columns as 0.0, absent bars through NaN's bit pattern).
+- `missing_values: {p_instance, rate_min, rate_max}` in the dataset config removes input
   values at random: an instance has missing values with probability `p_instance`, draws a rate log-uniform on
   `[rate_min, rate_max]`, and each shown column then loses each value with a probability drawn uniformly on
   `[0, 2 x rate]`. A value goes missing whole, with its error bars; y is never missing. The stream counts
   `n_missing_instances` and `n_missing_values`.
-- `fit()` with a model built with `encoder_absent_inputs: zero` takes NaN in `X` as a missing value: the encoder sees
+- `fit()` with a model trained with missing values (`trained_with_missing_values: true`) takes NaN in `X` as a
+  missing value: the encoder sees
   it as absent, each candidate is fitted on the rows where y and the variables it reads are present, and `predict`
   returns NaN where such a variable is missing. Rows without y are not shown to the encoder. `inf` in `X` is refused,
-  and a model with the default encoding still refuses any non-finite `X`.
+  and any other model still refuses any non-finite `X`.
 - With missing values, candidates are ranked by one two-part code over every row with a finite y: a candidate's own
   rows under its residual variance, each row it cannot predict under the variance of y. The fit term of the score is
   `coverage * log10(fvu_all)` (`flash_ansr.scoring.ranking_fvu`), and a `pareto` front reads the same quantity: a row
@@ -62,12 +202,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Evaluating a candidate on `X` (`FlashANSR.predict`, `FitResult.predict`, `Candidate.evaluate`) never hands NaN to
   the expression: a row that misses a variable the expression reads gets NaN without being evaluated. This holds for
   every model.
-- `regroup_adamuon_state` carries an AdaMuon checkpoint's optimizer state from one `input_projections` grouping to
-  the other: tensors that keep their update keep their moments, the moved ones start fresh.
 - `module_grad_norms: true` in train.yaml logs every module's gradient norm before clipping, every step, as
   `grad_norm/<module>` (module paths cut to `module_grad_norm_depth` components, default 3). Off by default.
-- A checkpoint whose optimizer state does not fit the run's groups now fails with a message that names
-  `input_projections` and `regroup_adamuon_state`.
+- A checkpoint whose AdaMuon optimizer state does not fit the run's groups now fails with a message that names the
+  grouping before the role rule and the release that builds it.
+
+### Removed
+- **Training-time prompt preprocessing.** `preprocess` and `worker_preprocess` in train.yaml, the dataset config's
+  `preprocessor` block and `FlashANSRDataset(preprocessor=...)` are refused by name when on and ignored when written
+  off; the `preprocess` and `preprocess_in_worker` arguments of `Trainer.run`, `Trainer.run_training` and
+  `FlashANSRDataset.iterate` are gone. flash-ansr 0.20.2 already refused `preprocess=True` at the first batch.
+  Prompts at inference (`PromptSerializer`, `FlashANSRPreprocessor.serialize_prompt_prefix`) are unchanged.
+- **`gradient_checkpointing` in train.yaml.** The trainer never read it; gradient checkpointing is the model option
+  `use_checkpointing`. Written `false`, as older configs write it, the key is ignored; `true` is refused by name.
+- **The prefix decoder** (`decoder_data_mode: prefix`), which carried the encoder memory in the decoder's own
+  sequence instead of cross-attending to it, with its `data_tags`, `prefix_len` and attention-mask path. flash-ansr
+  0.20.2 is the last release that builds it.
+- **The post-norm blocks** of the encoder and the decoder, and the norm factory `get_norm_layer` with the norm types
+  only it built (`OriginalSetNorm`, `SetNormBase`, LayerNorm and identity norms). The encoder builds
+  `RMSSetNorm`s and the decoder `RMSNorm`s directly; `MAB`, `ISAB`, `PMA`, `SAB`, `SetTransformer`,
+  `TransformerDecoderBlock` and `TransformerDecoder` no longer take norm-type, norm-position, RoPE or data-mode
+  arguments.
+- **The fresh-run check**: `FRESH_RUN_SETTINGS`, `FRESH_RUN_TRAIN_SETTINGS`, the trainer's refusal of a fresh
+  run built without them, and the `legacy_model_settings` / `legacy_train_settings` overrides. Every option it
+  covered now has one value (below), so there is nothing left to check. A train config that sets one of the two
+  override keys is refused by name.
+- **The configuration bundles of earlier releases**: `configs/v24.0-T13`..`T16`, `configs/v25.0-T1`..`T7`,
+  `T7-20M`, `T8-{3M,20M,120M,1B}`, `T8.1-{3M,20M,120M}`, `configs/v26.0-3M` and `configs/test_set`, and six test
+  configs nothing read (`configs/test/{model,train}_{no_numeric_head,numeric_head,numeric_head_deterministic}.yaml`).
+  This release builds none of them. Each is in the repository at tag v0.19.1, where the README's training column
+  now links the T8 bundles.
+- **Attention options that no model uses.** Exclusive self-attention (`decoder_use_xsa_self_attn`) and the decoder's
+  attention output gates (`decoder_self_attn_gate`, `decoder_cross_attn_gate`) are removed. A model config that sets
+  one of them to true is refused with a message that names it; flash-ansr 0.20.2 is the last release that builds
+  them. Set to false, as older configs write them, the keys are ignored.
+- **The value-prediction verbs** `predict_constants`, `predict_y` and `predict_complexity`, and the value
+  distributions they returned (`ValueDistribution`, `ComplexityDistribution`).
+- **The `emission` option** of the sampling configs and `HybridConfig`, and **the mask modes** it selected
+  (`<mask_all>`, `<mask_fittable>`). A model writes one output format: every free parameter a `<constant>`.
+- **The IEEE-754 constants format** (`ieee754_bytes_f64`): the `<ieee754>` spans of byte tokens `<b00>`..`<bff>`,
+  their codec `flash_ansr.utils.ieee754`, and the stream's `n_dropped_truncation` counter (the remaining format never
+  truncates). A tokenizer config that declares the format is refused by name; a vocabulary that carries `<ieee754>`
+  is refused when the tokenizer is built and at `FlashANSR.load`, with a message that names the token. The encoder's
+  IEEE-754 input bits (`pre_encoder_bits`) are unchanged.
+- **`constrain_ieee754`**, the decode-time grammar over `<ieee754>` spans (`flash_ansr.decoding.constrained`).
+- **The explicit target dialect** (`target_dialect: explicit`). Training targets are the engine's tagged canonical
+  form, the form the `uint_frac_masked` format is defined on; `target_dialect` may be left out or set to `tagged`.
+  Results still render in prefix and infix notation.
+- **Hypothesized complexity**: `complexity_block.p_hypothesize`, the `<hypothesize>` boundary and
+  `complexity_prefix(hypothesize=...)`. The stated complexity stays.
+- **The training stream's `predict_y`, residual and mask blocks** (`predict_y_block`, `residual_block`,
+  `mask_block`), and the per-point `residual` batch key, which no trainer read.
+- A config key or keyword argument for one of these is refused with a message that names it when it is set; written
+  false, null or 0, as older configs write them, it is ignored. T8-era models run on flash-ansr 0.19.1 with
+  simplipy 0.14.8.
+
+### Fixed
+- **The split validation curves (`ce_split/val/...`) are logged without task blocks too**, like their training
+  twins (`ce_split/train/...`). They were logged only when the batches carried task segments, so a run without task
+  blocks logged `ce_split/train/expression/anchor` with no validation twin.
+- **A data worker's own error reaches the training loop.** A worker that failed reported its exception on the result
+  queue, and the consumer then failed on the missing `metadata` key instead. The consumer now raises the worker's
+  message and traceback.
+- **A fitted ratio of constants is refitted as one constant again:** a candidate whose fit folds to a fraction is
+  refined with one parameter for it.
+  - Under the one-token spelling, a fitted `c1 * x1 / c2` folds to one fraction literal (`* 4/9 x1`).
+  - `canonicalize_fitted` read that literal with `float()`, which refuses `4/9`. It treated the failure as a
+    symbol slot and kept the two-constant fit, skipping the merge this step exists for. Slots are now read as
+    numbers, so the candidate is refitted with one constant.
+- **One-token fractions are read as numbers everywhere a number token is read:**
+  - the refinement seed;
+  - masking;
+  - the hybrid's PySR bridge: `literal_value`, and `julia_literal` (`4/9` was a non-literal there);
+  - `convert_data.is_number`, which would have taken `3/2` for a variable;
+  - the constant count behind `constants_penalty`. `is_constant_token` did not count `4/9`, so a candidate with
+    fraction constants was ranked as having fewer constants;
+  - the units module.
+
+  All of them use one reader, `flash_ansr.utils.skeleton.numeral_value`. A spelling that `float()` accepts reads as
+  before. A fraction reads at its nearest float, rounded once from its exact value. `fraction_float` reads a
+  decimal denominator exactly: `1/1.001` was one ulp off as `float(1) / float(1.001)`.
+- **The constant ladder spells a rational as one token** (`4/9`, `* 4/9 np.pi`, `/ 7/2 np.pi`), as simplipy now
+  writes it. Prices are unchanged, because the certified price canonicalizes either spelling.
 
 ## [0.20.2] - 2026-12-06
 
@@ -197,7 +413,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.18.0] - 2026-09-16
 
-The default ranking is the two-part code (owner ruling 2026-09-16, from the n-scaled score study:
+The default ranking is the two-part code (chosen from the n-scaled score study:
 92 cells on a disjoint validation substrate, 804 laws, T8 models; recovery up at every noisy
 support size, +4 pp at 512 points with 5 % noise, fit within a fraction of a decade elsewhere).
 
@@ -219,7 +435,7 @@ support size, +4 pp at 512 points with 5 % noise, fit within a fraction of a dec
 
 ## [0.17.0] - 2026-09-14
 
-One verb, one result, one place for every knob (owner design 2026-09-14). The estimator's
+One verb, one result, one place for every knob. The estimator's
 policy -- the sampler, the refiner, the ranking, the compute -- is fixed at construction in four
 config objects; a call to `fit` carries only the problem and the question; `fit` returns the
 result and keeps it. Every heavy consumer already spoke the functional API, so the stateful
@@ -357,8 +573,8 @@ surface became sugar over the result object and the second result representation
   tuple -- arbitrary with respect to quality. On `(x - 0.3)**2` the pool held `pow - x1 0.3 2`
   (5 tokens, FVU 0) and `pow - x1 / 1.9715e16 6.5718e16 2` (7 tokens, FVU 2e-33) at the identical
   score -15.457710, and the ratio was printed because `'/'` is chr(47) against `'0'` at chr(48).
-  Length now comes before the token tuple: structural and parameter-free (owner ruling 2026-09-09
-  against arbitrary tie-break constants), and it is this project's own thesis applied to its output.
+  Length now comes before the token tuple: structural and parameter-free (no arbitrary tie-break
+  constants), and it is this project's own thesis applied to its output.
   It can only reorder EXACT ties -- verified across all 12 cells of the frozen penalty grid that no
   row moves past a better-scoring one -- so no fit, recovery or exactness metric can move; only which
   spelling is surfaced. The frozen 0.13.0 golden now compares order UP TO ties (everything it
@@ -886,7 +1102,7 @@ byte-identical behavior.
 - **Constrained decoding** (`constrain_ieee754`, default off): a decode-time grammar mask at the
   sampling, beam, and static logit sites guaranteeing every opened `<ieee754>` span emits exactly
   8 hex nibbles and closes within the length budget.
-- **v24.0 target format** (owner ruling 2026-08-18). Expanded constants are HEX NIBBLE spans:
+- **v24.0 target format**. Expanded constants are HEX NIBBLE spans:
   `<ieee754>` + 8 tokens over the 16-symbol `<h0>`..`<hf>` alphabet + `</ieee754>` = **10 tokens**
   (was 34 with the now-retired `<b0>`/`<b1>` bit tokens). Same float32 value semantics, 4x fewer
   autoregressive steps per constant; nibble order is big-endian (most-significant first). A new

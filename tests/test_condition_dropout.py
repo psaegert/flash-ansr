@@ -1,12 +1,12 @@
-"""Condition dropout (owner ruling): "I'd like to have 10% condition dropout, meaning in
-10% of the training instances, the data tokens are not included in the sequence and the
-model has to learn to predict unconditionally."
+"""Condition dropout: 10% condition dropout, meaning in 10% of the training instances
+the data tokens are not included in the sequence and the model has to learn to predict
+unconditionally.
 
 In the CURRENT architecture (cross-attention over SetTransformer memory) this is
 implemented via the EXISTING optional-condition/null-memory routing: a
 `condition_dropout: 0.10` data config key drops the condition per instance with
 probability 0.10 (seeded draw seam), routing the null-memory path during training.
-Under the planned v24 self-attn-only decoder this becomes span omission — the data
+Under a self-attn-only decoder this becomes span omission — the data
 tokens are literally omitted from the sequence — the cleaner formulation.
 
 T3-style acceptance: dropout rate over N collated instances within tolerance, plus
@@ -22,7 +22,8 @@ import torch
 
 from flash_ansr import FlashANSRDataset, get_path
 from flash_ansr.model.tokenizer import Tokenizer
-from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
+from flash_ansr.data.serialization import TAGGED_DELIMITER_TOKENS
+from flash_ansr.utils.numerals import NUMERAL_SPECIAL_TOKENS
 
 
 @pytest.fixture(scope="module")
@@ -115,39 +116,35 @@ class _DummySource:
 
 
 def _dummy_tokenizer() -> Tokenizer:
-    # The span tokens are mandatory: 'ieee754_mixed' is the only constant representation.
+    # The format's tokens and the tagged delimiters are mandatory.
     return Tokenizer(
-        vocab=["x1", "x2", "x3"],
+        vocab=["x1", "x2", "x3", *TAGGED_DELIMITER_TOKENS],
         special_tokens=["<pad>", "<bos>", "<eos>", "<constant>", "<expression>", "</expression>",
-                        *IEEE754_SPECIAL_TOKENS, "<float>"],
+                        *NUMERAL_SPECIAL_TOKENS, "<float>"],
     )
 
 
 def test_condition_dropout_constructor_key() -> None:
     tokenizer = _dummy_tokenizer()
 
-    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero",
-                          condition_dropout=0.10) as dataset:
+    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, condition_dropout=0.10) as dataset:
         assert dataset.condition_dropout == 0.10
         # The key maps onto the existing optional-condition routing probability.
         assert dataset.unconditional_prob == 0.10
 
     # Default: no dropout.
-    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero") as dataset:
+    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer) as dataset:
         assert dataset.condition_dropout == 0.0
 
     # The legacy alias still works and must agree when both are given.
-    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero",
-                          unconditional_prob=0.15) as dataset:
+    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, unconditional_prob=0.15) as dataset:
         assert dataset.condition_dropout == 0.15
 
     with pytest.raises(ValueError):
-        FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero",
-                         condition_dropout=0.10, unconditional_prob=0.15)
+        FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, condition_dropout=0.10, unconditional_prob=0.15)
 
     # Agreeing values are fine.
-    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero",
-                          condition_dropout=0.10, unconditional_prob=0.10) as dataset:
+    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, condition_dropout=0.10, unconditional_prob=0.10) as dataset:
         assert dataset.condition_dropout == 0.10
 
 
@@ -158,7 +155,6 @@ def test_condition_dropout_from_config_key() -> None:
             "sampling": {"n_support": "prior", "n_validation": 0, "noise": 0.0},
         },
         "tokenizer": get_path("configs", "test", "tokenizer.yaml"),
-        "padding": "zero",
         "condition_dropout": 0.10,
     }
     with FlashANSRDataset.from_config(config) as dataset:
@@ -177,8 +173,7 @@ def test_condition_dropout_from_config_key() -> None:
 def test_condition_dropout_rate_over_collated_instances(tokenizer: Tokenizer) -> None:
     n_batches, batch_size = 25, 16
     masks: list[bool] = []
-    with FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer, padding="zero",
-                          condition_dropout=0.10) as dataset:
+    with FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer, condition_dropout=0.10) as dataset:
         for batch in dataset.iterate(steps=n_batches, batch_size=batch_size):
             assert "condition_mask" in batch, "condition_dropout must emit condition_mask"
             collated = dataset.collate(batch, device="cpu")
@@ -198,6 +193,6 @@ def test_condition_dropout_rate_over_collated_instances(tokenizer: Tokenizer) ->
 
 def test_no_condition_dropout_keeps_stream_byte_identical(tokenizer: Tokenizer) -> None:
     """Without the key the feature is off: no condition_mask ever enters a batch."""
-    with FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer, padding="zero") as dataset:
+    with FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer) as dataset:
         for batch in dataset.iterate(steps=2, batch_size=4):
             assert "condition_mask" not in batch

@@ -10,7 +10,7 @@ import torch
 import yaml
 
 from flash_ansr import get_path
-from flash_ansr.train.train import FRESH_RUN_TRAIN_SETTINGS, Trainer, margin_cross_entropy
+from flash_ansr.train.train import Trainer, margin_cross_entropy
 
 IGNORE = 0
 
@@ -77,7 +77,7 @@ def test_half_precision_logits_are_computed_in_fp32():
     torch.testing.assert_close(ours, fused, rtol=1e-6, atol=1e-6)
 
 
-def _trainer(tmp_path, cross_entropy=None, legacy=None):
+def _trainer(tmp_path, cross_entropy=None):
     import shutil
     cfg_dir = tmp_path / "cfg"
     shutil.copytree(get_path("configs", "test"), cfg_dir)
@@ -87,32 +87,19 @@ def _trainer(tmp_path, cross_entropy=None, legacy=None):
         cfg.pop("cross_entropy", None)
     else:
         cfg["cross_entropy"] = cross_entropy
-    if legacy is not None:
-        cfg["legacy_train_settings"] = legacy
     train_yaml.write_text(yaml.safe_dump(cfg))
     return Trainer.from_config(str(train_yaml))
 
 
-def test_a_fresh_run_must_use_the_margin_form(tmp_path):
-    assert FRESH_RUN_TRAIN_SETTINGS["cross_entropy"] == "margin"
-    trainer = _trainer(tmp_path)
-    assert trainer.cross_entropy == "softmax"                 # the legacy default: old configs reproduce
-    with pytest.raises(ValueError, match="cross_entropy: 'margin'"):
-        trainer._check_fresh_run_settings()
-    _trainer(tmp_path / "b", cross_entropy="margin")._check_fresh_run_settings()
-    with pytest.raises(ValueError, match="needs a reason"):
-        _trainer(tmp_path / "c", legacy={"cross_entropy": ""})._check_fresh_run_settings()
-    _trainer(tmp_path / "d", legacy={"cross_entropy": "control arm reproducing T8"})._check_fresh_run_settings()
-
-
-def test_an_unknown_form_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="cross_entropy must be"):
-        _trainer(tmp_path, cross_entropy="sparsemax")
+def test_another_form_is_refused_by_name(tmp_path):
+    for other in ("softmax", "sparsemax"):
+        with pytest.raises(ValueError, match=f"cross_entropy='{other}'.*always 'margin'.*0.20.2"):
+            _trainer(tmp_path / other, cross_entropy=other)
 
 
 def test_a_training_step_runs_with_the_margin_form(tmp_path):
     trainer = _trainer(tmp_path, cross_entropy="margin")
     with mock.patch("wandb.init"), mock.patch("wandb.log"):
         trainer.run(project_name="neural-symbolic-regression-test", entity="psaegert", name="pytest-margin-ce",
-                    verbose=False, steps=1, device="cpu", preprocess=False, checkpoint_interval=None,
+                    verbose=False, steps=1, device="cpu", checkpoint_interval=None,
                     checkpoint_directory=None, wandb_mode="disabled")

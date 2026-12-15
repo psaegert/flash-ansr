@@ -37,7 +37,6 @@ def _build_resume_trainer(with_scheduler: bool = True, scaler_enabled: bool = Tr
     trainer.config = {}
     trainer.device = torch.device("cpu")
     trainer.metrics_ignore_index = -100
-    trainer.cross_entropy_loss = torch.nn.CrossEntropyLoss(ignore_index=-100)
     trainer.total_pflops = 0.0
     trainer.encoder_parameters = 1
     trainer.decoder_parameters = 1
@@ -81,13 +80,11 @@ def test_load_checkpoint_reconstructs_scheduler_and_scaler_absent() -> None:
 
 def test_run_training_uses_step_offset_for_resume_step_override() -> None:
     trainer = _build_resume_trainer(with_scheduler=False, scaler_enabled=False)
-    trainer.worker_preprocess = False
     trainer.num_workers = None
     trainer.decoder_max_seq_len = 8
 
     class _IterDataset:
-        def iterate(self, steps: int, batch_size: int, preprocess: bool, preprocess_in_worker: bool,
-                    num_workers: int | None, max_seq_len: int):
+        def iterate(self, steps: int, batch_size: int, num_workers: int | None, max_seq_len: int):
             for _ in range(steps):
                 yield {"x_tensors": [], "y_tensors": [], "input_ids": [], "data_attn_mask": [], "labels": []}
 
@@ -104,7 +101,6 @@ def test_run_training_uses_step_offset_for_resume_step_override() -> None:
 
     trainer.run_training(
         steps=5,
-        preprocess=False,
         device="cpu",
         compile_mode=None,
         checkpoint_interval=None,
@@ -112,7 +108,6 @@ def test_run_training_uses_step_offset_for_resume_step_override() -> None:
         validate_interval=None,
         validate_size=None,
         validate_batch_size=1,
-        preprocess_in_worker=None,
         resume_from=None,
         resume_step=3,
         verbose=False,
@@ -132,13 +127,10 @@ def test_resume_matches_baseline_loss_curve() -> None:
 
     # Materialize real training batches once for reuse to make runs comparable.
     base_trainer = Trainer.from_config(get_path('configs', 'test', 'train.yaml'))
-    base_trainer.worker_preprocess = False
     batches: list[dict[str, torch.Tensor]] = []
     for batch in base_trainer.train_dataset.iterate(
             steps=total_steps,
             batch_size=base_trainer.batch_size,
-            preprocess=False,
-            preprocess_in_worker=False,
             num_workers=base_trainer.num_workers,
             max_seq_len=base_trainer.decoder_max_seq_len):
         batches.append(copy.deepcopy(batch))
@@ -150,7 +142,6 @@ def test_resume_matches_baseline_loss_curve() -> None:
         random.seed(0)
 
         trainer = Trainer.from_config(get_path('configs', 'test', 'train.yaml'))
-        trainer.worker_preprocess = False
 
         def _iter_batches(*_args, **_kwargs):  # type: ignore[override]
             for b in batches_slice:
@@ -170,7 +161,6 @@ def test_resume_matches_baseline_loss_curve() -> None:
 
         trainer.run_training(
             steps=step_count,
-            preprocess=False,
             device="cpu",
             compile_mode=None,
             checkpoint_interval=None,
@@ -178,7 +168,6 @@ def test_resume_matches_baseline_loss_curve() -> None:
             validate_interval=None,
             validate_size=None,
             validate_batch_size=1,
-            preprocess_in_worker=False,
             resume_from=resume_from,
             resume_step=None,
             verbose=False,
@@ -196,7 +185,6 @@ def test_resume_matches_baseline_loss_curve() -> None:
         torch.manual_seed(0)
         random.seed(0)
         first_half_trainer = Trainer.from_config(get_path('configs', 'test', 'train.yaml'))
-        first_half_trainer.worker_preprocess = False
 
         def _iter_first_half(*_args, **_kwargs):  # type: ignore[override]
             for b in batches[:half_steps]:
@@ -209,7 +197,6 @@ def test_resume_matches_baseline_loss_curve() -> None:
         # Run half the steps and force a checkpoint at the end
         first_half_trainer.run_training(
             steps=half_steps,
-            preprocess=False,
             device="cpu",
             compile_mode=None,
             checkpoint_interval=None,
@@ -217,7 +204,6 @@ def test_resume_matches_baseline_loss_curve() -> None:
             validate_interval=None,
             validate_size=None,
             validate_batch_size=1,
-            preprocess_in_worker=False,
             resume_from=None,
             resume_step=None,
             verbose=False,

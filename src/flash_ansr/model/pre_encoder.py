@@ -68,7 +68,7 @@ class IEEE754PreEncoder(nn.Module):
     layer neither contribute nor receive a gradient. Without it, NaN keeps its IEEE-754 bit pattern (the encoding
     every model before this option was trained with).
 
-    One class for all three widths (owner ruling 2026-08-27): they differed only in a bit count,
+    One class for all three widths: they differed only in a bit count,
     and three near-identical copies is how a migration ends up half-applied. ``encoding_size``
     and therefore ``output_size`` follow ``bits``, so the encoder's input dimension tracks the
     numeric format automatically -- there is no literal to keep in sync.

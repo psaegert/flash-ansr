@@ -61,8 +61,8 @@ class ConstantLadderConfig:
     # in score order, the running best tightens as variants land). Measured on the stored 3M pools:
     # 23% of the candidates are tried, the returned answer differs on 1.6% of problems (a warm
     # re-fit that improved its parent by more than ``max_decades``), vNRR moves by 0.04 pp. It
-    # prunes the fit-quality / MDL Pareto front below rank 0, which the owner wants intact and evenly
-    # populated (2026-09-09), so the default re-spells EVERY candidate; True is for time-budgeted
+    # prunes the fit-quality / MDL Pareto front below rank 0, which is meant to stay intact and evenly
+    # populated, so the default re-spells EVERY candidate; True is for time-budgeted
     # runs where only the returned answer matters.
     pool_bound: bool = False
     confirm_decades: float = 0.1         # a verified score within this of its prediction ends the search
@@ -129,10 +129,16 @@ def _int_token(value: int) -> str:
     return str(int(value))
 
 
-def _rational_tokens(fraction: Fraction) -> tuple[str, ...]:
+def _fraction_token(fraction: Fraction) -> str:
+    """An exact rational as ONE numeral token (``4/9``, ``-4/9``), as simplipy >= 0.16 writes every
+    number; an integer as itself."""
     if fraction.denominator == 1:
-        return (_int_token(fraction.numerator),)
-    return ('/', _int_token(fraction.numerator), _int_token(fraction.denominator))
+        return _int_token(fraction.numerator)
+    return f'{_int_token(fraction.numerator)}/{_int_token(fraction.denominator)}'
+
+
+def _rational_tokens(fraction: Fraction) -> tuple[str, ...]:
+    return (_fraction_token(fraction),)
 
 
 def _convergents(value: float, max_denominator: int) -> list[Fraction]:
@@ -260,16 +266,13 @@ def spelling_menu(value: float, config: ConstantLadderConfig, tolerance: float |
             elif fraction.numerator == 1:
                 tokens = ('/', name, _int_token(fraction.denominator))
             else:
-                tokens = ('*', '/', _int_token(fraction.numerator), _int_token(fraction.denominator), name)
+                tokens = ('*', _fraction_token(fraction), name)
             offer(tokens, float(fraction) * s, 'special')
         # value ~ p / (q * s)
         ratio = value * s
         fraction = Fraction(ratio).limit_denominator(config.special_max_denominator)
         if fraction != 0 and abs(fraction.numerator) <= config.special_max_numerator and _surprising_enough(ratio, fraction, config):
-            if fraction.denominator == 1:
-                tokens = ('/', _int_token(fraction.numerator), name)
-            else:
-                tokens = ('/', _int_token(fraction.numerator), '*', _int_token(fraction.denominator), name)
+            tokens = ('/', _fraction_token(fraction), name)
             offer(tokens, float(fraction) / s, 'special')
     return menu
 
@@ -318,7 +321,7 @@ class SpellingPricer:
             return cached
         from simplipy.engine import Mode
         try:
-            value = float(self.engine.complexity(list(key), certified=True, mode=Mode.f64))
+            value = float(self.engine.complexity(list(key), certified=True, mode=Mode.strict))
         except Exception:
             value = float('inf')
         if len(self._cache) < 65536:

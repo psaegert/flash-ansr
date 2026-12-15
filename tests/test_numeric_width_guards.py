@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from flash_ansr.model.pre_encoder import IEEE75432PreEncoder, float32_to_ieee754_bits
-from flash_ansr.utils.ieee754 import IEEE754_N_BYTES
 
 
 def test_bit_decomposition_refuses_a_non_float32_tensor():
@@ -42,27 +41,13 @@ def test_pre_encoder_reports_its_own_width():
     assert enc.encoding_size == 32 and enc.output_size == 18 * 32
 
 
-def test_tasks_uses_the_shared_span_constant():
-    """tasks.py carried its own NIBBLES_PER_SPAN = 8 ten lines after importing the real one."""
-    import flash_ansr.tasks as tasks
-    assert not hasattr(tasks, "NIBBLES_PER_SPAN")
-    assert tasks.IEEE754_N_BYTES == IEEE754_N_BYTES
-
-
-def test_is_constant_token_uses_a_set_not_a_scan():
-    from flash_ansr import scoring
-    assert isinstance(scoring._BYTE_TOKEN_SET, frozenset)
-    from flash_ansr.utils.ieee754 import BYTE_TOKENS
-    assert scoring._BYTE_TOKEN_SET == frozenset(BYTE_TOKENS)
-
-
 # ---------------------------------------------------------------------------
 # The end-to-end guard: one dtype on every numeric surface the model reads.
 #
 # The per-site asserts above catch a mismatch once it reaches the pre-encoder. This one
 # catches it at the seam where it is INTRODUCED -- collate is the last place a batch can
-# still be normalized, and a single site left behind there is the failure the migration's
-# own plan flags as most likely to hide.
+# still be normalized, and a single site left behind there is the failure most likely to
+# go unnoticed.
 # ---------------------------------------------------------------------------
 
 class _DummyCatalog:
@@ -87,15 +72,16 @@ def test_collate_normalizes_every_numeric_surface():
     """
     from flash_ansr.data import FlashANSRDataset
     from flash_ansr.model.tokenizer import Tokenizer
-    from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
+    from flash_ansr.data.serialization import TAGGED_DELIMITER_TOKENS
+    from flash_ansr.utils.numerals import NUMERAL_SPECIAL_TOKENS
     from flash_ansr.utils.numeric import NUMERIC_DTYPE
 
     tokenizer = Tokenizer(
-        vocab=["x1", "x2"],
-        special_tokens=["<pad>", "<bos>", "<eos>", "<expression>", "</expression>",
-                        *IEEE754_SPECIAL_TOKENS, "<float>"],
+        vocab=["x1", "x2", *TAGGED_DELIMITER_TOKENS],
+        special_tokens=["<pad>", "<bos>", "<eos>", "<constant>", "<expression>", "</expression>",
+                        *NUMERAL_SPECIAL_TOKENS, "<float>"],
     )
-    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer, padding="zero") as dataset:
+    with FlashANSRDataset(source=_DummySource(), tokenizer=tokenizer) as dataset:
         batch = {
             "input_ids": [[tokenizer["<bos>"], tokenizer["x1"]],
                           [tokenizer["<bos>"], tokenizer["x2"]]],
@@ -105,11 +91,10 @@ def test_collate_normalizes_every_numeric_surface():
                           torch.zeros((2, 1), dtype=torch.float32)],
             "constants": [[0.1, 0.2], [0.3]],
             "input_num": [[float("nan"), 1.0], [float("nan"), 2.0]],
-            "residual": torch.zeros((2, 2), dtype=torch.float32),
         }
         collated = dataset.collate(batch, device="cpu")
 
-    for key in ("x_tensors", "y_tensors", "input_num", "residual"):
+    for key in ("x_tensors", "y_tensors", "input_num"):
         assert collated[key].dtype is NUMERIC_DTYPE, f"{key} left collate as {collated[key].dtype}"
     for tensor in collated["constants"]:
         assert tensor.dtype is NUMERIC_DTYPE, f"constants left collate as {tensor.dtype}"
@@ -127,5 +112,5 @@ def test_the_shared_dtype_and_the_configured_width_are_the_same_number():
     from flash_ansr.utils.paths import get_path
 
     model = FlashANSRModel.from_config(get_path("configs", "test", "model.yaml"))
-    assert _torch.finfo(NUMERIC_DTYPE).bits == model.pre_encoder_bits
+    assert _torch.finfo(NUMERIC_DTYPE).bits == model.pre_encoder.encoding_size
     assert model.pre_encoder.encoding_size == model.pre_encoder_numeric_tokens.encoding_size

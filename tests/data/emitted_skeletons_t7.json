@@ -1,5 +1,5 @@
 {
-"source": "t7-750000 doctrine-arm candidates (emitted spelling, fittable dialect): 240 draws with seed 7 from cv/mu/candidates_realized.json, deduplicated",
+"source": "candidates from the T7 checkpoint at step 750,000 (emitted spelling, fittable dialect): 240 draws with seed 7, deduplicated",
 "expressions": [
 [
 "*",

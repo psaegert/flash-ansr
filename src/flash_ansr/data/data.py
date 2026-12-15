@@ -1,10 +1,10 @@
 """The :class:`FlashANSRDataset` training-data wrapper.
 
 Wraps a :class:`symbolic_data.ProblemSource` (backed by a catalog) so that on-the-fly sampled or
-pre-generated symbolic-regression problems can be tokenized, preprocessed and collated into the
+pre-generated symbolic-regression problems can be tokenized and collated into the
 padded tensor batches consumed during training.
 """
-import copy
+import collections
 import math
 import os
 import time
@@ -21,37 +21,43 @@ from tqdm import tqdm
 from flash_ansr.data.collate import BatchFormatter
 from flash_ansr.data.serialization import (
     COMPLEXITY_RANGE_TOKEN,
-    HYPOTHESIS_TOKEN,
-    MASK_MODE_TOKENS,
-    PREDICT_CONSTANTS_TOKENS,
     COMPLEXITY_TOKENS,
-    PREDICT_RESIDUAL_TOKENS,
-    PREDICT_Y_TOKENS,
     COMPACT_CONSTANT_TOKEN,
     TAGGED_DELIMITER_TOKENS,
-    TAGGED_LATTICE_BAGS,
-    TARGET_DIALECT_EXPLICIT,
+    TARGET_DIALECT_EXPLICIT_REMOVED,
     TARGET_DIALECT_TAGGED,
-    TARGET_DIALECTS,
+    tagged_target_tokens,
 )
 from flash_ansr.data.holdout_family import check_holdout_family
 from flash_ansr.data.streaming import SharedMemoryWorkerPool
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
-from flash_ansr.data.missing_values import ABSENT_INPUTS, MISSING_COUNTER_KEYS, validate_missing_values
-from flash_ansr.data.noise_block import NOISE_TOKENS
+from flash_ansr.data.fixed_set import FIXED_SET_META_KEY, FixedSet
+from flash_ansr.data.missing_values import MISSING_COUNTER_KEYS, validate_missing_values
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
-from flash_ansr.utils.ieee754 import IEEE754_SPECIAL_TOKENS
+from flash_ansr.utils import numerals
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
 from symbolic_data import LampleChartonCatalog, ProblemSource
 from flash_ansr.model.tokenizer import Tokenizer
-from flash_ansr.preprocessing import FlashANSRPreprocessor
+from flash_ansr.removed import NEVER_RELEASED, T8_ERA_PIN, is_off, refuse_changed, refuse_removed
 from flash_ansr.utils.config_io import load_config, save_config
+from flash_ansr.utils.cpus import available_cores
 from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.metrics import (
     build_expression_callable,
     estimate_curvature_metric,
     estimate_fisher_metric,
 )
+
+
+def check_target_dialect(target_dialect: "str | None", *, where: str) -> str:
+    """The target dialect a config or caller names: ``'tagged'`` (also for ``None``, the default); the removed
+    ``'explicit'`` dialect is refused by name, any other value as unknown."""
+    if target_dialect is None or target_dialect == TARGET_DIALECT_TAGGED:
+        return TARGET_DIALECT_TAGGED
+    if target_dialect == TARGET_DIALECT_EXPLICIT_REMOVED:
+        raise ValueError(f"{where} sets target_dialect={target_dialect!r}, but the explicit target dialect was "
+                         f"removed: targets are the engine's tagged canonical form; {T8_ERA_PIN}")
+    raise ValueError(f"Unknown target_dialect {target_dialect!r}: the one target dialect is {TARGET_DIALECT_TAGGED!r}.")
 
 
 def _validate_task_block(raw: "dict[str, Any] | None", *, name: str,
@@ -86,9 +92,37 @@ def _validate_task_block(raw: "dict[str, Any] | None", *, name: str,
 
 COMPLEXITY_FORMS = ("exact", "spread", "bounds")
 
+#: Dataset options that were removed, refused by name when set (see :mod:`flash_ansr.removed`).
+REMOVED_DATASET_KEYS: dict[str, str] = {
+    "predict_y_block": "the <predict_y> block was removed; " + T8_ERA_PIN,
+    "residual_block": "the <predict_residual> block was removed; " + T8_ERA_PIN,
+    "mask_block": ("the mask modes and the <predict_constants> block were removed: in the one output format every "
+                   "free parameter is a <constant>; " + T8_ERA_PIN),
+    "noise_block": "the noise block was removed; " + NEVER_RELEASED,
+    "preprocessor": "training-time prompt preprocessing was removed: flash-ansr 0.20.2 already refused it at the first batch. Prompts at inference are unaffected.",
+}
+
+#: Options that have one value now, each with that value: written with it, the key is ignored; any other value is
+#: refused by name; absent, it means the value.
+FIXED_DATASET_SETTINGS: dict[str, Any] = {
+    # every input the encoder is not given is written as NaN
+    "absent_inputs": "zero",
+    # an unused input column is not shown (its values are NaN), apart from the distractors
+    "padding": "zero",
+}
+#: Why an option of FIXED_DATASET_SETTINGS has one value, where that does not follow from the option alone.
+FIXED_DATASET_WHY: dict[str, str] = {
+    "padding": "random padding needed nan_bits absent inputs, and absent inputs are always zero",
+}
+#: Removed keys inside ``complexity_block``.
+REMOVED_COMPLEXITY_KEYS: dict[str, str] = {
+    "p_hypothesize": ("hypothesized complexity was removed; the stated complexity (p_present) stays; "
+                      + T8_ERA_PIN),
+}
+
 
 def _validate_complexity_forms(raw: Any) -> dict[str, float]:
-    """``complexity_block.forms``: the mixture over the three STATED forms (owner 2026-12-05) -- ``exact`` (one value),
+    """``complexity_block.forms``: the mixture over the three STATED forms -- ``exact`` (one value),
     ``spread`` (a mean and a spread) and ``bounds`` (a lower and an upper bound). Non-negative weights over a subset of
     the three, normalized here; at least one positive."""
     if not isinstance(raw, dict) or not raw or not set(raw) <= set(COMPLEXITY_FORMS):
@@ -102,7 +136,7 @@ def _validate_complexity_forms(raw: Any) -> dict[str, float]:
 
 def _validate_complexity_spread(raw: Any) -> dict[str, float]:
     """``complexity_block.spread``: the log-normal prior of the stated spread sigma, in simplipy complexity units --
-    exactly ``median`` and ``log_sd``, both positive (no bounds on sigma itself; owner 2026-11-13)."""
+    exactly ``median`` and ``log_sd``, both positive (no bounds on sigma itself)."""
     if not isinstance(raw, dict) or set(raw) != {"median", "log_sd"}:
         raise ValueError(f"complexity_block.spread must carry exactly ['log_sd', 'median'], got {raw!r}")
     out = {key: float(raw[key]) for key in ("median", "log_sd")}
@@ -114,8 +148,8 @@ def _validate_complexity_spread(raw: Any) -> dict[str, float]:
 class FlashANSRDataset:
     """Dataset wrapper for amortized neural symbolic regression training.
 
-    Manages skeleton sampling, support point generation, optional prompt
-    preprocessing, and collation into model-ready batches. Can also compile
+    Manages skeleton sampling, support point generation and collation into
+    model-ready batches. Can also compile
     streaming output into an on-disk `datasets.Dataset` for deterministic
     iteration.
 
@@ -126,11 +160,6 @@ class FlashANSRDataset:
         + support points) from its underlying generative catalog.
     tokenizer : Tokenizer
         Tokenizer used for expression serialization and padding.
-    padding : {"random", "zero"}
-        Strategy for padding numeric support points.
-    preprocessor : FlashANSRPreprocessor, optional
-        Prompt-aware preprocessor; when provided, prompt metadata can be
-        injected during sampling or in worker processes.
 
     Notes
     -----
@@ -145,36 +174,35 @@ class FlashANSRDataset:
         self,
         source: ProblemSource,
         tokenizer: Tokenizer,
-        padding: Literal["random", "zero"],
-        preprocessor: FlashANSRPreprocessor | None = None,
         unconditional_prob: float = 0.0,
         condition_dropout: float | None = None,
-        target_dialect: str = TARGET_DIALECT_EXPLICIT,
+        target_dialect: "str | None" = TARGET_DIALECT_TAGGED,
         complexity_block: "dict[str, Any] | None" = None,
-        predict_y_block: "dict[str, Any] | None" = None,
-        residual_block: "dict[str, Any] | None" = None,
-        mask_block: "dict[str, Any] | None" = None,
         units_block: "dict[str, Any] | None" = None,
         distractor_block: "dict[str, Any] | None" = None,
         error_bars: bool = False,
-        noise_block: "dict[str, Any] | None" = None,
-        absent_inputs: str = "nan_bits",
         missing_values: "dict[str, Any] | None" = None,
+        fixed_set: FixedSet | None = None,
+        **removed: Any,
     ) -> None:
+        refuse_removed(removed, REMOVED_DATASET_KEYS, where="FlashANSRDataset")
+        refuse_changed(removed, FIXED_DATASET_SETTINGS, where="FlashANSRDataset", why=FIXED_DATASET_WHY)
+        unknown = sorted(set(removed) - set(REMOVED_DATASET_KEYS) - set(FIXED_DATASET_SETTINGS))
+        if unknown:
+            raise TypeError(f"FlashANSRDataset got unexpected keyword arguments {unknown}")
         self.source = source
         self.tokenizer = tokenizer
-        self.padding = padding
-        self.preprocessor = preprocessor
+        #: A fixed set (flash_ansr.data.fixed_set) this dataset serves instead of drawing from ``source``; ``source``
+        #: still supplies the catalog's engine, variables and support bound.
+        self.fixed_set = fixed_set
         # Fraction of generated examples emitted UNCONDITIONED (no condition) -> first-class optional
         # condition (CFG). 0.0 = every example conditioned (original behavior). Set only on the TRAIN
         # dataset; keep 0.0 on val so validation CE stays a pure conditioned metric.
         #
-        # `condition_dropout` is the v24 canonical name for the same probability (owner ruling:
-        # "10% condition dropout ... the model has to learn to predict unconditionally"). In this
-        # cross-attention architecture a dropped instance routes to the model's learned null_memory
-        # (see streaming.draw_condition_mask); under the planned v24 self-attn-only decoder it
-        # becomes span omission -- the data tokens omitted from the sequence -- the cleaner
-        # formulation. Both spellings accepted; giving both with different values is an error.
+        # `condition_dropout` is the v24 canonical name for the same probability (10% condition
+        # dropout: the model has to learn to predict unconditionally). A dropped instance routes to
+        # the model's learned null_memory (see streaming.draw_condition_mask). Both spellings
+        # accepted; giving both with different values is an error.
         if condition_dropout is not None:
             condition_dropout = float(condition_dropout)
             if unconditional_prob and float(unconditional_prob) != condition_dropout:
@@ -186,42 +214,33 @@ class FlashANSRDataset:
             self.unconditional_prob = condition_dropout
         else:
             self.unconditional_prob = float(unconditional_prob)
-        # Expression constants ride <ieee754> spans; <float> carries the numbers the CALLER
-        # supplies (predict_y's x, a prompted complexity). Both token sets are required.
-        required_tokens = (*IEEE754_SPECIAL_TOKENS, COMPACT_CONSTANT_TOKEN)
+        # Targets are written in the integer-fraction format: structural numbers ride integer tokens and every
+        # free parameter is <constant>; <float> carries the numbers the CALLER supplies (a stated complexity).
+        # The format's tokens and <float> are required.
+        required_tokens = ("<constant>", *numerals.NUMERAL_SPECIAL_TOKENS, COMPACT_CONSTANT_TOKEN)
         missing_tokens = [token for token in required_tokens if token not in tokenizer]
         if missing_tokens:
             raise ValueError(
-                f"the v24 numeric format requires the special tokens "
+                f"the {numerals.CONSTANTS_FORMAT!r} constants format requires the special tokens "
                 f"{list(required_tokens)}, but the tokenizer is missing {missing_tokens}."
             )
-        # Target-dialect gate: 'explicit' (default) targets the binary-prefix expression;
-        # 'tagged' targets the engine's TAGGED CANONICAL output (contract A3) and requires
-        # the tagged delimiter tokens in the tokenizer.
-        if target_dialect not in TARGET_DIALECTS:
+        # Targets are the engine's TAGGED CANONICAL output (contract A3), the form the integer-fraction format's
+        # fittable-slot walk is defined on; they need the tagged delimiter tokens.
+        check_target_dialect(target_dialect, where="FlashANSRDataset")
+        missing_delimiters = [token for token in TAGGED_DELIMITER_TOKENS if token not in tokenizer]
+        if missing_delimiters:
             raise ValueError(
-                f"Unknown target_dialect {target_dialect!r}; expected one of {TARGET_DIALECTS}."
+                f"tagged targets require the delimiter tokens {list(TAGGED_DELIMITER_TOKENS)}, but the tokenizer is "
+                f"missing {missing_delimiters}."
             )
-        if target_dialect == TARGET_DIALECT_TAGGED:
-            missing_delimiters = [token for token in TAGGED_DELIMITER_TOKENS if token not in tokenizer]
-            if missing_delimiters:
-                raise ValueError(
-                    f"target_dialect 'tagged' requires the tagged delimiter tokens "
-                    f"{list(TAGGED_DELIMITER_TOKENS)}, but the tokenizer is missing "
-                    f"{missing_delimiters}."
-                )
-        # Every operator the catalog's engine knows must be in the vocabulary, and in the tagged dialect the bags of its
-        # max and min as well (SimpliPy 0.15 spells them <max> ... </max>, <min> ... </min>): simplification can produce
-        # an operator the catalog never samples -- on SimpliPy 0.15, 1 in 300 test-catalog draws carried an atan2
-        # nobody drew -- and an unknown target token kills the data worker mid-stream, where it surfaced only as a
-        # missing 'metadata' key. Refused here instead, by name.
+        # Every operator token the catalog's engine can put into a target must be in the vocabulary: every one the
+        # tagged dialect does not write as a bag, plus the bags (serialization.tagged_target_tokens). Simplification can produce an operator the catalog never samples --
+        # on SimpliPy 0.15, 1 in 300 test-catalog draws carried an atan2 nobody drew -- and an unknown target token
+        # kills the data worker mid-stream, where it surfaced only as a missing 'metadata' key. Refused here instead,
+        # by name.
         engine = getattr(getattr(source, "catalog", None), "simplipy_engine", None)
         if engine is not None:
-            engine_tokens = set(engine.operator_arity)
-            if target_dialect == TARGET_DIALECT_TAGGED:
-                for operator, bag in TAGGED_LATTICE_BAGS.items():
-                    if operator in engine_tokens:
-                        engine_tokens.update(bag)
+            engine_tokens = tagged_target_tokens(engine.operator_arity)
             missing_engine_tokens = sorted(token for token in engine_tokens if token not in tokenizer)
             if missing_engine_tokens:
                 raise ValueError(
@@ -229,26 +248,27 @@ class FlashANSRDataset:
                     "target (simplification may produce any engine operator, sampled or not). Add them to the "
                     "tokenizer's operators."
                 )
-        self.target_dialect = target_dialect
-        # v24 task blocks (owner ruling 2026-08-24): the optional <complexity> block and the
-        # <predict_y> auxiliary block, requiring the expression wrappers and their block
-        # tokens up front. A PROMPTED complexity is compact, a HYPOTHESIZED one is spelled
-        # in bits, and no instance carries both (owner ruling 2026-08-27).
-        # An optional `spread` (owner rulings 2026-11-13) turns the stated complexity into a mean and a spread:
+        # The task block: the optional stated <complexity>, compact on the numeric channel, requiring the expression
+        # wrappers and its block tokens up front.
+        # An optional `spread` turns the stated complexity into a mean and a spread:
         # the block carries (mu + sigma * eps, sigma), sigma log-normal in complexity units, eps standard normal.
-        # Optional `forms` and `bounds` (owner 2026-12-05, T8.3 rehearsal): a stated complexity comes in one of three
+        # Optional `forms` and `bounds`: a stated complexity comes in one of three
         # forms -- exact, (mean, spread), or a [lower, upper] range drawn uniformly around the true value, its half-width
         # log-normal like the spread -- mixed by `forms`. Without `forms`, a config with `spread` states the spread form
         # and one without states the exact form, as before.
         extras: dict[str, Any] = {}
         if isinstance(complexity_block, dict):
             complexity_block = dict(complexity_block)
+            refuse_removed(complexity_block, REMOVED_COMPLEXITY_KEYS, where="complexity_block")
+            for key in REMOVED_COMPLEXITY_KEYS:     # written off (0.0), as older configs write it: ignored
+                if key in complexity_block and is_off(complexity_block[key]):
+                    complexity_block.pop(key)
             for key in ("spread", "bounds", "forms"):
                 if key in complexity_block:
                     extras[key] = complexity_block.pop(key)
         self.complexity_block = _validate_task_block(
             complexity_block, name="complexity_block",
-            probability_keys=("p_present", "p_hypothesize"))
+            probability_keys=("p_present",))
         if self.complexity_block is not None:
             for key in ("spread", "bounds"):
                 if key in extras:
@@ -265,91 +285,18 @@ class FlashANSRDataset:
                 raise ValueError(f"complexity_block.forms 'bounds' requires the {COMPLEXITY_RANGE_TOKEN} token "
                                  f"in the tokenizer")
             self.complexity_block["forms"] = forms
-        if self.complexity_block is not None:
-            if self.complexity_block["p_present"] + self.complexity_block["p_hypothesize"] > 1.0:
-                raise ValueError("complexity_block: p_present + p_hypothesize must not exceed 1.0 "
-                                 "(the remainder is the block-absent fraction)")
-            if self.complexity_block["p_hypothesize"] > 0.0 and HYPOTHESIS_TOKEN not in tokenizer:
-                raise ValueError(f"complexity_block.p_hypothesize > 0 requires the {HYPOTHESIS_TOKEN} "
-                                 f"token in the tokenizer")
-        self.predict_y_block = _validate_task_block(
-            predict_y_block, name="predict_y_block", probability_keys=("p_present", "p_conditional"),
-            int_keys=("min_n_support",))
-        # <predict_residual>: the observed-minus-predicted displacement at one point. It
-        # needs a noise mixture to have a target at all -- without one the residual is
-        # identically 0.0 and the block teaches only "emit eight zero bytes" -- so the
-        # source is checked here rather than letting a run train on a degenerate task.
-        self.residual_block = _validate_task_block(
-            residual_block, name="residual_block", probability_keys=("p_present", "p_conditional"),
-            int_keys=("min_n_support",))
-        if self.residual_block is not None and getattr(source, "noise_spec", None) is None:
-            raise ValueError(
-                "residual_block requires a source with a noise mixture: without one the "
-                "observed targets ARE the clean ones, every residual is exactly 0.0, and the "
-                "block has nothing to teach. Configure sampling.noise, or remove the block.")
-        # The promptable-mask + constant-infilling feature (owner rulings 2026-08-24):
-        # 'all'/'fittable' emission formats behind harness-owned flags, the unflagged
-        # per-slot partial circumstance, and the <predict_constants> block probabilities.
-        # All six priors pinned, never defaulted.
-        self.mask_block = _validate_task_block(
-            mask_block, name="mask_block",
-            probability_keys=("p_mask_all", "p_mask_fittable", "p_partial", "p_placeheld",
-                              "p_predict_constants_flagged", "p_predict_constants_partial"))
-        if self.mask_block is not None:
-            if self.mask_block["p_mask_all"] + self.mask_block["p_mask_fittable"] > 1.0:
-                raise ValueError("mask_block: p_mask_all + p_mask_fittable must not exceed 1.0 "
-                                 "(the remainder is the unmasked fraction)")
-            required = sorted(MASK_MODE_TOKENS.values()) + ["<constant>",
-                                                            *PREDICT_CONSTANTS_TOKENS]
-            missing_tokens = [t for t in required if t not in tokenizer]
-            if missing_tokens:
-                raise ValueError(f"mask_block requires tokens {required}, missing {missing_tokens}.")
-            if target_dialect != TARGET_DIALECT_TAGGED:
-                raise ValueError(
-                    "mask_block requires target_dialect='tagged': the per-slot site walk "
-                    "is defined on the tagged canonical (the explicit path's site filters "
-                    "diverge on np.pi/np.e and would break slot alignment).")
-        # Units augmentation (owner rulings 2026-10-08/09; flash_ansr.data.units): a change of units along
+        # Units augmentation (flash_ansr.data.units): a change of units along
         # the law's own dimensional symmetry. The dimension inference reads the TAGGED canonical target.
         self.units_block = validate_units_block(units_block)
-        if self.units_block is not None and target_dialect != TARGET_DIALECT_TAGGED:
-            raise ValueError("units_block requires target_dialect='tagged': the law's dimensions are inferred "
-                             "on the tagged canonical target.")
-        # Distractors (owner rulings 2026-11-13; flash_ansr.data.distractors): some unused input columns keep their
-        # drawn values. They only exist where unused columns are zeroed at all.
+        # Distractors (flash_ansr.data.distractors): some unused input columns keep their drawn values.
         self.distractor_block = validate_distractor_block(distractor_block)
-        # Error bars (owner 2026-12-05): emit each point's lower/upper bars ("err_tensors"), for a model built with
+        # Error bars: emit each point's lower/upper bars ("err_tensors"), for a model built with
         # encoder_error_bars. The bars come from the source's structure x shape noise model (symbolic-data).
         self.error_bars = bool(error_bars)
-        # The noise block (owner 2026-12-05; flash_ansr.data.noise_block): the generating noise model as a task block,
-        # hypothesized after <hypothesize> or prompted, like complexity. Needs the structure x shape noise model.
-        self.noise_block = _validate_task_block(noise_block, name="noise_block",
-                                                probability_keys=("p_present", "p_hypothesize"))
-        if self.noise_block is not None:
-            if self.noise_block["p_present"] + self.noise_block["p_hypothesize"] > 1.0:
-                raise ValueError("noise_block: p_present + p_hypothesize must not exceed 1.0")
-            spec = getattr(source, "noise_spec", None)
-            if spec is None or getattr(spec, "structure", None) is None:
-                raise ValueError("noise_block needs a source with symbolic-data's structure x shape noise model "
-                                 "(source.sampling.noise with structure and shape)")
-            needed = [*NOISE_TOKENS, *((HYPOTHESIS_TOKEN,) if self.noise_block["p_hypothesize"] > 0.0 else ())]
-            missing = [t for t in needed if t not in tokenizer]
-            if missing:
-                raise ValueError(f"noise_block needs these tokens in the tokenizer: {missing}")
-        if self.distractor_block is not None and padding != "zero":
-            raise ValueError("distractor_block requires padding='zero': with any other padding no column is zeroed.")
-        # Absent inputs (flash_ansr.data.missing_values): "zero" writes every input the encoder does not know -- an
-        # unused column, an absent bar, a missing value -- as NaN, for a model built with encoder_absent_inputs: zero.
-        if absent_inputs not in ABSENT_INPUTS:
-            raise ValueError(f"absent_inputs must be one of {ABSENT_INPUTS}, got {absent_inputs!r}")
-        if absent_inputs == "zero" and padding != "zero":
-            raise ValueError("absent_inputs='zero' requires padding='zero': only then is an unused column absent.")
-        self.absent_inputs = absent_inputs
+        # Absent inputs (flash_ansr.data.missing_values): every input the encoder does not know -- an unused column,
+        # an absent bar, a missing value -- is written as NaN, which the encoder reads as all-zero bits.
         self.missing_values = validate_missing_values(missing_values)
-        if self.missing_values is not None and absent_inputs != "zero":
-            raise ValueError("missing_values requires absent_inputs='zero': a missing value is shown as absent.")
-        if (self.complexity_block is not None or self.predict_y_block is not None
-                or self.mask_block is not None or self.residual_block is not None):
+        if self.complexity_block is not None:
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
             if missing_wrappers:
                 raise ValueError(f"task blocks require the expression wrappers, missing {missing_wrappers}.")
@@ -357,37 +304,21 @@ class FlashANSRDataset:
             missing_tokens = [t for t in COMPLEXITY_TOKENS if t not in tokenizer]
             if missing_tokens:
                 raise ValueError(f"complexity_block requires tokens {list(COMPLEXITY_TOKENS)}, missing {missing_tokens}.")
-        if self.predict_y_block is not None:
-            missing_tokens = [t for t in PREDICT_Y_TOKENS if t not in tokenizer]
-            if missing_tokens:
-                raise ValueError(f"predict_y_block requires tokens {list(PREDICT_Y_TOKENS)}, missing {missing_tokens}.")
-        if self.residual_block is not None:
-            missing_tokens = [t for t in PREDICT_RESIDUAL_TOKENS if t not in tokenizer]
-            if missing_tokens:
-                raise ValueError(f"residual_block requires tokens {list(PREDICT_RESIDUAL_TOKENS)}, missing {missing_tokens}.")
         self.data = None
         #: Monotone worker-counter sums (skipped blocks, restructure gate, drops).
         self.stream_counters: dict[str, int] = {}
+        #: The index of the stream worker that filled the batch ``iterate`` yielded last (diagnostics).
+        self.last_batch_worker: int | None = None
 
         self._collator = BatchFormatter(tokenizer=tokenizer)
         self._stream = SharedMemoryWorkerPool(
             source=source,
             tokenizer=tokenizer,
-            padding=padding,
-            target_dialect=target_dialect,
             complexity_block=self.complexity_block,
-            predict_y_block=self.predict_y_block,
-            residual_block=self.residual_block,
-            mask_block=self.mask_block,
             units_block=self.units_block,
             distractor_block=self.distractor_block,
             error_bars=self.error_bars,
-            noise_block=self.noise_block,
-            absent_inputs=self.absent_inputs,
             missing_values=self.missing_values,
-        )
-        self._preprocessor_prompt_config = (
-            copy.deepcopy(preprocessor.prompt_config) if preprocessor is not None else None
         )
 
     def __del__(self) -> None:  # pragma: no cover - defensive cleanup
@@ -435,14 +366,18 @@ class FlashANSRDataset:
         Returns
         -------
         FlashANSRDataset
-            Dataset wrapper with tokenizer and optional preprocessor wired.
+            Dataset wrapper with its tokenizer wired.
         """
         config_ = load_config(config)
 
         if "dataset" in config_.keys():
             config_ = config_["dataset"]
 
-        for key in ("source", "tokenizer", "padding"):
+        # Before anything is built: a removed option is refused by name, not after the catalog has loaded.
+        refuse_removed(config_, REMOVED_DATASET_KEYS, where="dataset config")
+        refuse_changed(config_, FIXED_DATASET_SETTINGS, where="dataset config", why=FIXED_DATASET_WHY)
+        target_dialect = check_target_dialect(config_.get("target_dialect"), where="dataset config")
+        for key in ("source", "tokenizer"):
             if key not in config_:
                 raise ValueError(f"Dataset config is missing required key {key!r}.")
 
@@ -473,7 +408,7 @@ class FlashANSRDataset:
 
         # The catalog's `simplify` is symbolic-data's parameter, which flash-ansr only passes
         # through -- and symbolic-data still offers its own `simplify='sympy'` skeleton path.
-        # flash-ansr removed SymPy simplification (owner ruling, 2026-08-18: it is an ablation of
+        # flash-ansr removed SymPy simplification (2026-08-18: it is an ablation of
         # the product simplifier, and ablations do not live in production code), so the removal on
         # this side is a REFUSAL at the boundary: flash-ansr will not build a data source that
         # routes into it. Checked on the constructed catalog rather than the raw config so every
@@ -493,35 +428,31 @@ class FlashANSRDataset:
 
         tokenizer = Tokenizer.from_config(config_["tokenizer"])
 
-        preprocessor_cfg = config_.get("preprocessor") if isinstance(config_, dict) else None
-        preprocessor: FlashANSRPreprocessor | None = None
-        if preprocessor_cfg is not None:
-            preprocessor = FlashANSRPreprocessor.from_config(
-                preprocessor_cfg,
-                simplipy_engine=source_obj.catalog.simplipy_engine,
-                tokenizer=tokenizer,
-                catalog=source_obj.catalog,
-            )
+        # A fixed set: the file (relative to the config) and its sha256, checked against the file and against the
+        # recipe the file was built from (flash_ansr.data.fixed_set).
+        fixed_set = None
+        if FIXED_SET_META_KEY in config_:
+            block = config_[FIXED_SET_META_KEY]
+            if not isinstance(block, dict) or set(block) != {"path", "sha256"}:
+                raise ValueError(f"{FIXED_SET_META_KEY} takes exactly the keys 'path' and 'sha256', got {block!r}")
+            path = substitute_root_path(str(block["path"]))
+            if isinstance(config, str) and not os.path.isabs(path):
+                path = os.path.join(os.path.dirname(substitute_root_path(config)), path)
+            fixed_set = FixedSet.open(os.path.normpath(path), str(block["sha256"]), config_)
 
         return cls(
             source=source_obj,
             tokenizer=tokenizer,
-            padding=config_["padding"],
-            preprocessor=preprocessor,
             unconditional_prob=config_.get("unconditional_prob", 0.0),
             # v24 canonical key for the same probability; the constructor rejects a conflict.
             condition_dropout=config_.get("condition_dropout"),
-            target_dialect=config_.get("target_dialect", TARGET_DIALECT_EXPLICIT),
+            target_dialect=target_dialect,
             complexity_block=config_.get("complexity_block"),
-            predict_y_block=config_.get("predict_y_block"),
-            residual_block=config_.get("residual_block"),
-            mask_block=config_.get("mask_block"),
             units_block=config_.get("units_block"),
             distractor_block=config_.get("distractor_block"),
             error_bars=bool(config_.get("error_bars", False)),
-            noise_block=config_.get("noise_block"),
-            absent_inputs=config_.get("absent_inputs", "nan_bits"),
             missing_values=config_.get("missing_values"),
+            fixed_set=fixed_set,
         )
 
     def save(
@@ -662,13 +593,6 @@ class FlashANSRDataset:
             )
         )
 
-    @staticmethod
-    def _inject_preprocessed_fields(batch: dict[str, Any], samples: list[dict[str, Any]]) -> None:
-        if not samples:
-            return
-        for key in samples[0].keys():
-            batch[key] = [sample[key] for sample in samples]
-
     def _compute_expression_metrics(self, batch: dict[str, Any], metrics: Sequence[str] | str) -> None:
         expressions = batch.get("expression")
         x_tensors = batch.get("x_tensors")
@@ -753,8 +677,9 @@ class FlashANSRDataset:
         max_n_support: int | None,
         num_workers: int | None,
         tokenizer_oov: Literal["unk", "raise"],
-        worker_preprocess: bool,
         unconditional_prob: float = 0.0,
+        seed: int | None = None,
+        fixed_shares: "list[Any] | None" = None,
     ) -> None:
         self._stream.initialize(
             prefetch_factor=prefetch_factor,
@@ -764,9 +689,9 @@ class FlashANSRDataset:
             max_n_support=max_n_support,
             num_workers=num_workers,
             tokenizer_oov=tokenizer_oov,
-            worker_preprocess=worker_preprocess,
-            preprocessor_prompt_config=self._preprocessor_prompt_config,
             unconditional_prob=unconditional_prob,
+            seed=seed,
+            fixed_shares=fixed_shares,
         )
 
     def shutdown(self) -> None:
@@ -782,8 +707,6 @@ class FlashANSRDataset:
         max_seq_len: int = 512,
         max_n_support: int | None = None,
         n_per_equation: int = 1,
-        preprocess: bool = False,
-        preprocess_in_worker: bool | None = None,
         include_metrics: Sequence[str] | str | None = None,
         tokenizer_oov: Literal["unk", "raise"] = "raise",
         num_workers: int | None = None,
@@ -793,8 +716,10 @@ class FlashANSRDataset:
         keep_alive: bool = False,
         tqdm_kwargs: dict[str, Any] | None = None,
         verbose: bool = False,
+        seed: int | None = None,
+        shard: tuple[int, int] = (0, 1),
     ) -> Generator[dict[str, Any], None, None]:
-        """Stream batches of synthetic data.
+        """Stream batches of synthetic data, or serve one pass of a fixed set.
 
         Parameters
         ----------
@@ -812,10 +737,6 @@ class FlashANSRDataset:
             Upper bound for support points; used for padding.
         n_per_equation : int, default 1
             Number of datasets to draw per skeleton before moving on.
-        preprocess : bool, default False
-            Whether to run the preprocessor on generated batches.
-        preprocess_in_worker : bool, optional
-            Force preprocessing inside workers (True), main process (False), or auto-select (None).
         include_metrics : Sequence[str] or str or None, default None
             Metrics to compute for each sampled expression. Supported values: "fisher", "hessian".
         tokenizer_oov : {"unk", "raise"}, default "raise"
@@ -834,6 +755,18 @@ class FlashANSRDataset:
             Additional arguments forwarded to tqdm progress bars.
         verbose : bool, default False
             Enable progress reporting.
+        seed : int, optional
+            A test hook: seed the workers' generators (worker ``i`` draws from ``(seed, i)``), so a stream with
+            the same settings and worker count writes the same instances. ``None`` (the default) draws fresh
+            entropy. With more than one worker the ORDER of the batches still depends on timing; one worker gives
+            a reproducible stream. Training runs do not seed their stream, and no training config sets this:
+            every run draws fresh entropy.
+        shard : (int, int), default (0, 1)
+            A fixed set only: ``(rank, world_size)`` of a data-parallel run. Rank ``rank`` serves its workers' shares
+            of the file (flash_ansr.data.fixed_set), so the ranks together serve every entry once.
+
+        A fixed set yields exactly one pass: ``size`` is ``None`` or the file's size, ``steps`` is ``None``, and each
+        batch carries ``index``, the file indices of its rows. The last batch of a worker's share can be short.
 
         Yields
         ------
@@ -844,36 +777,6 @@ class FlashANSRDataset:
             batch_size = 1
 
         tqdm_kwargs = dict(tqdm_kwargs) if tqdm_kwargs else {}
-
-        if preprocess:
-            # The prompt serializer rebuilds the expression body from the RAW skeleton
-            # (PromptFeatures.expression_tokens), which would silently discard the mixed
-            # constant serialization. Refuse loudly until the prompt path is threaded.
-            raise NotImplementedError(
-                "preprocess=True is not supported yet: prompt serialization would rebuild the "
-                "expression body from the raw skeleton and drop the mixed constant forms."
-            )
-
-        use_worker_preprocess = False
-        if preprocess:
-            if self.preprocessor is None:
-                if preprocess_in_worker:
-                    warnings.warn(
-                        "worker preprocessing requested but no preprocessor configured; falling back to main process.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-            else:
-                if preprocess_in_worker is None:
-                    use_worker_preprocess = True
-                else:
-                    use_worker_preprocess = bool(preprocess_in_worker)
-
-        if self._stream.is_initialized and self._stream.worker_preprocess_enabled != use_worker_preprocess:
-            raise RuntimeError(
-                "Cannot switch worker preprocessing mode while workers are active. "
-                "Call `dataset.shutdown()` before iterating with a new mode."
-            )
 
         if self.data is not None:
             if include_metrics:
@@ -889,6 +792,20 @@ class FlashANSRDataset:
             yield from tqdm(self.data, **precompiled_kwargs)
             return
 
+        if self.fixed_set is not None:
+            yield from self._iterate_fixed(
+                size=size, steps=steps, batch_size=batch_size, max_seq_len=max_seq_len, max_n_support=max_n_support,
+                n_per_equation=n_per_equation, include_metrics=include_metrics, tokenizer_oov=tokenizer_oov,
+                num_workers=num_workers, prefetch_factor=prefetch_factor, persistent=persistent,
+                unconditional_prob=unconditional_prob, keep_alive=keep_alive, tqdm_kwargs=tqdm_kwargs,
+                verbose=verbose, seed=seed, shard=shard)
+            return
+        if getattr(self.source, "mode", "generate") != "generate":
+            # Every stream worker would enumerate a finite catalog from its first entry, so a pool of several
+            # workers repeats entries, and one worker fails when the catalog runs out.
+            raise ValueError(
+                "this dataset reads a finite catalog, which streams only as a fixed set: build the file with "
+                "scripts/build_val_file.py and serve it with a `fixed_set: {path, sha256}` block")
         if steps is None and size is None:
             raise ValueError("Either size or steps must be specified.")
 
@@ -905,8 +822,8 @@ class FlashANSRDataset:
             max_n_support=max_n_support,
             num_workers=num_workers,
             tokenizer_oov=tokenizer_oov,
-            worker_preprocess=use_worker_preprocess,
             unconditional_prob=effective_unconditional_prob,
+            seed=seed,
         )
 
         if not self._stream.buffers:
@@ -931,79 +848,15 @@ class FlashANSRDataset:
                 completed_slot_idx, metadata_and_constants = self._stream.get_completed_slot()
                 if metadata_and_constants is None:
                     raise RuntimeError("Worker returned empty payload.")
+                if "worker_error" in metadata_and_constants:
+                    # The worker's own exception, reported before it died: raise it here by its message instead
+                    # of failing on the payload's missing 'metadata' key.
+                    raise RuntimeError(
+                        f"A data worker failed: {metadata_and_constants['worker_error']}\n"
+                        f"{metadata_and_constants.get('worker_traceback', '')}")
 
-                metadata_batch = metadata_and_constants["metadata"]
-                metadata_fields: dict[str, list[Any]] = {}
-                if metadata_batch:
-                    for key in metadata_batch[0]:
-                        metadata_fields[key] = [entry[key] for entry in metadata_batch]
-
-                # Worker health counters ("counted, never silent" -- audit 2026-08-24:
-                # they were shipped in the payload and read by nobody). Monotone sums
-                # over the run, logged by the trainer.
-                for counter_key in ("n_skipped_task_blocks",
-                                    "n_dropped_nonfinite", "n_dropped_truncation",
-                                    *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
-                                    *MISSING_COUNTER_KEYS):
-                    value = metadata_and_constants.get(counter_key)
-                    if value is not None:
-                        self.stream_counters[counter_key] = (
-                            self.stream_counters.get(counter_key, 0) + int(value))
-
-                batch_dict = {
-                    "x_tensors": torch.from_numpy(self._stream.buffers["x_tensors"][completed_slot_idx]),
-                    "y_tensors": torch.from_numpy(self._stream.buffers["y_tensors"][completed_slot_idx]),
-                    "data_attn_mask": torch.from_numpy(self._stream.buffers["data_attn_mask"][completed_slot_idx]).to(torch.bool),
-                    "input_ids": torch.from_numpy(self._stream.buffers["input_ids"][completed_slot_idx]),
-                    "constants": [
-                        torch.from_numpy(c)
-                        for c in metadata_and_constants["constants"]
-                    ],
-                }
-                if self._stream.error_bars:   # a COPY: the ring slot is recycled on refill (see residual below)
-                    batch_dict["err_tensors"] = torch.from_numpy(
-                        self._stream.buffers["err_tensors"][completed_slot_idx]).clone()
-                # T0 contract (key present <=> feature on): the contamination labels are
-                # emitted only when the source runs a noise mixture.
-                if getattr(self._stream.source, "noise_spec", None) is not None:
-                    batch_dict["outlier_mask"] = torch.from_numpy(
-                        self._stream.buffers["outlier_mask"][completed_slot_idx]).to(torch.bool)
-                    # clone(), NOT .to(): a same-dtype cast is a no-op that would hand back a
-                    # VIEW onto the worker ring, which the pool recycles on refill --
-                    # dereferencing one after the next batch is a hard SIGSEGV, not an
-                    # exception. Anything that outlives its batch must COPY. outlier_mask
-                    # escapes this only because its bool cast copies.
-                    batch_dict["residual"] = torch.from_numpy(
-                        self._stream.buffers["residual"][completed_slot_idx]).clone()
-                batch_dict.update(metadata_fields)
-
-                preprocessed_batch = metadata_and_constants.get("preprocessed")
-                if preprocess:
-                    if use_worker_preprocess:
-                        if preprocessed_batch is not None:
-                            self._inject_preprocessed_fields(batch_dict, preprocessed_batch)
-                        elif self.preprocessor:
-                            batch_dict = self.preprocessor.format(batch_dict)
-                    elif self.preprocessor:
-                        batch_dict = self.preprocessor.format(batch_dict)
-
-                self._collator.ensure_numeric_channel(batch_dict)
-
-                if include_metrics:
-                    self._compute_expression_metrics(batch_dict, include_metrics)
-
-                if persistent:
-                    cloned_batch: dict[str, Any] = {}
-                    for key, value in batch_dict.items():
-                        if isinstance(value, torch.Tensor):
-                            cloned_batch[key] = value.clone()
-                        elif key == "constants" and isinstance(value, list):
-                            cloned_batch[key] = [tensor.clone() for tensor in value]
-                        elif key == "constants":
-                            cloned_batch[key] = value
-                        else:
-                            cloned_batch[key] = value
-                    batch_dict = cloned_batch
+                batch_dict = self._assemble_batch(completed_slot_idx, metadata_and_constants, include_metrics,
+                                                  persistent)
 
                 yield batch_dict
 
@@ -1021,6 +874,141 @@ class FlashANSRDataset:
             # abandoned generator leaves jobs in flight, so that case still shuts down.
             if not (keep_alive and drained):
                 self.shutdown()
+
+    def _iterate_fixed(self, *, size: int | None, steps: int | None, batch_size: int, max_seq_len: int,
+                       max_n_support: int | None, n_per_equation: int, include_metrics: "Sequence[str] | str | None",
+                       tokenizer_oov: Literal["unk", "raise"], num_workers: int | None, prefetch_factor: int,
+                       persistent: bool, unconditional_prob: float | None, keep_alive: bool,
+                       tqdm_kwargs: dict[str, Any], verbose: bool, seed: int | None,
+                       shard: tuple[int, int]) -> Generator[dict[str, Any], None, None]:
+        """One pass of the fixed set: this rank's workers each serve their share, in batches of ``batch_size``."""
+        assert self.fixed_set is not None
+        if steps is not None or (size is not None and size != self.fixed_set.size):
+            raise ValueError(f"a fixed set is served whole, one pass of its {self.fixed_set.size} entries: pass "
+                             f"size=None or size={self.fixed_set.size} and no steps (got size={size}, steps={steps})")
+        if seed is not None:
+            raise ValueError("a fixed set seeds its own per-example draws; iterate it without seed")
+        if n_per_equation != 1:
+            raise ValueError("a fixed set serves each entry once: n_per_equation must be 1")
+        rank, world_size = shard
+        if not 0 <= rank < world_size:
+            raise ValueError(f"shard {shard} names no rank of the run")
+        workers = available_cores() if num_workers is None else int(num_workers)
+        shares = self.fixed_set.shares(rank, world_size, workers)
+        self._initialize_stream(
+            prefetch_factor=prefetch_factor, batch_size=batch_size, n_per_equation=1, max_seq_len=max_seq_len,
+            max_n_support=max_n_support, num_workers=workers, tokenizer_oov=tokenizer_oov,
+            unconditional_prob=self.unconditional_prob if unconditional_prob is None else float(unconditional_prob),
+            fixed_shares=shares)
+        # Each worker's jobs: its share in file order, cut into batches. A worker refills only its own jobs, so at
+        # most `prefetch_factor` slots per worker are in flight and the pool's slots always suffice.
+        jobs = [collections.deque(share.indices[k:k + batch_size] for k in range(0, len(share.indices), batch_size))
+                for share in shares]
+        total = sum(len(queue) for queue in jobs)
+        progress_kwargs = dict(tqdm_kwargs or {})
+        progress_kwargs.setdefault("total", total)
+        progress_kwargs.setdefault("desc", "Fixed set")
+        progress_kwargs.setdefault("disable", not verbose)
+        pbar = tqdm(**progress_kwargs)
+        drained = False
+        try:
+            for _ in range(prefetch_factor):
+                for worker, queue in enumerate(jobs):
+                    if queue:
+                        self._stream.submit_share_job(self._stream.acquire_slot(), worker, queue.popleft())
+            for _ in range(total):
+                completed_slot_idx, payload = self._stream.get_completed_slot()
+                if payload is None:
+                    raise RuntimeError("Worker returned empty payload.")
+                if "worker_error" in payload:
+                    raise RuntimeError(f"A data worker failed: {payload['worker_error']}\n"
+                                       f"{payload.get('worker_traceback', '')}")
+                batch_dict = self._assemble_batch(completed_slot_idx, payload, include_metrics, persistent,
+                                                  n_rows=len(payload["metadata"]))
+                batch_dict["index"] = torch.tensor(payload["indices"], dtype=torch.long)
+                yield batch_dict
+                pbar.update(1)
+                self._stream.release_slot(completed_slot_idx)
+                worker = int(payload["worker"])
+                if jobs[worker]:
+                    self._stream.submit_share_job(self._stream.acquire_slot(), worker, jobs[worker].popleft())
+            drained = True
+        finally:
+            pbar.close()
+            if not (keep_alive and drained):
+                self.shutdown()
+
+    def _assemble_batch(self, completed_slot_idx: int, metadata_and_constants: dict[str, Any],
+                        include_metrics: "Sequence[str] | str | None", persistent: bool,
+                        n_rows: int | None = None) -> dict[str, Any]:
+        """The batch a worker wrote into slot ``completed_slot_idx``, with its counters added to ``stream_counters``.
+        ``n_rows`` keeps the slot's first rows only (a fixed set's short batch); ``None`` keeps the whole slot."""
+        def rows(buffer: np.ndarray) -> np.ndarray:
+            return buffer if n_rows is None else buffer[:n_rows]
+
+        metadata_batch = metadata_and_constants["metadata"]
+        self.last_batch_worker = metadata_and_constants.get("worker")
+        metadata_fields: dict[str, list[Any]] = {}
+        if metadata_batch:
+            for key in metadata_batch[0]:
+                metadata_fields[key] = [entry[key] for entry in metadata_batch]
+
+        # Worker health counters ("counted, never silent" -- audit 2026-08-24:
+        # they were shipped in the payload and read by nobody). Monotone sums
+        # over the run, logged by the trainer.
+        for counter_key in ("n_skipped_task_blocks",
+                            "n_dropped_nonfinite", "n_numerals_out_of_set",
+                            *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
+                            *MISSING_COUNTER_KEYS):
+            value = metadata_and_constants.get(counter_key)
+            if value is not None:
+                self.stream_counters[counter_key] = (
+                    self.stream_counters.get(counter_key, 0) + int(value))
+        # Skipped placeholders, every key in every batch (streaming.placeholder_counter_keys).
+        for counter_key, value in metadata_and_constants.get("placeholder_counts", {}).items():
+            self.stream_counters[counter_key] = self.stream_counters.get(counter_key, 0) + int(value)
+
+        batch_dict = {
+            "x_tensors": torch.from_numpy(rows(self._stream.buffers["x_tensors"][completed_slot_idx])),
+            "y_tensors": torch.from_numpy(rows(self._stream.buffers["y_tensors"][completed_slot_idx])),
+            "data_attn_mask": torch.from_numpy(rows(self._stream.buffers["data_attn_mask"][completed_slot_idx])).to(torch.bool),
+            "input_ids": torch.from_numpy(rows(self._stream.buffers["input_ids"][completed_slot_idx])),
+            "constants": [
+                torch.from_numpy(c)
+                for c in metadata_and_constants["constants"]
+            ],
+        }
+        # clone(), NOT .to() or a bare view: the pool recycles the ring slot on refill, and dereferencing a
+        # view after the next batch is a hard SIGSEGV, not an exception. Anything that outlives its batch
+        # must COPY (outlier_mask's bool cast copies).
+        if self._stream.error_bars:
+            batch_dict["err_tensors"] = torch.from_numpy(
+                rows(self._stream.buffers["err_tensors"][completed_slot_idx])).clone()
+        # T0 contract (key present <=> feature on): the contamination labels are
+        # emitted only when the source runs a noise mixture.
+        if getattr(self._stream.source, "noise_spec", None) is not None:
+            batch_dict["outlier_mask"] = torch.from_numpy(
+                rows(self._stream.buffers["outlier_mask"][completed_slot_idx])).to(torch.bool)
+        batch_dict.update(metadata_fields)
+
+        self._collator.ensure_numeric_channel(batch_dict)
+
+        if include_metrics:
+            self._compute_expression_metrics(batch_dict, include_metrics)
+
+        if persistent:
+            cloned_batch: dict[str, Any] = {}
+            for key, value in batch_dict.items():
+                if isinstance(value, torch.Tensor):
+                    cloned_batch[key] = value.clone()
+                elif key == "constants" and isinstance(value, list):
+                    cloned_batch[key] = [tensor.clone() for tensor in value]
+                elif key == "constants":
+                    cloned_batch[key] = value
+                else:
+                    cloned_batch[key] = value
+            batch_dict = cloned_batch
+        return batch_dict
 
     def _benchmark(self, n_samples: int, batch_size: int, verbose: bool = False) -> dict[str, Any]:
         iteration_times = []
@@ -1045,6 +1033,8 @@ class FlashANSRDataset:
         }
 
     def __len__(self) -> int:
+        if self.fixed_set is not None:
+            return self.fixed_set.size
         if self.data is None:
             raise ValueError("No dataset to get the length of. Please generate or load a dataset first.")
 

@@ -6,11 +6,10 @@ import pytest
 from simplipy import SimpliPyEngine
 
 from flash_ansr import FlashANSR, FlashANSRModel, Tokenizer
-from flash_ansr.data.serialization import replace_ieee754_spans_with_constants
 from flash_ansr.prior import PriorSampler, resolve_prior_catalog
 from flash_ansr.scoring import RankingError
 from flash_ansr.utils.generation import PriorSamplingConfig, SoftmaxSamplingConfig, create_generation_config
-from flash_ansr.utils.ieee754 import BYTE_TOKENS, IEEE754_END_TOKEN, IEEE754_START_TOKEN
+from flash_ansr.utils.numerals import realize_numbers
 from flash_ansr.utils.paths import get_path
 
 
@@ -76,19 +75,13 @@ class TestSampler:
         beams, log_probs, completed, rewards = sampler.draw(24)
         assert len(beams) == 24 and len({tuple(b) for b in beams}) == 24
         assert all(np.isnan(lp) for lp in log_probs) and all(completed) and all(np.isnan(r) for r in rewards)
-        byte_ids = [int(tokenizer[token]) for token in BYTE_TOKENS]
-        n_placeholders = n_spans = 0
+        n_placeholders = 0
         for beam in beams:
             body = tokenizer.extract_expression_from_beam(beam)[0]
-            mapped, span_values = replace_ieee754_spans_with_constants(
-                body, start_id=int(tokenizer[IEEE754_START_TOKEN]), end_id=int(tokenizer[IEEE754_END_TOKEN]),
-                byte_ids=byte_ids, constant_id=int(tokenizer["<constant>"]))
-            tokens = tokenizer.decode_expression(mapped)
-            assert engine.is_valid(tokens), tokens
-            raw = tokenizer.decode_expression(body)
-            n_placeholders += raw.count("<constant>")
-            n_spans += len(span_values or [])
-        # fittable literals travel as <constant> placeholders; a spelled literal only rides a span
+            tokens = realize_numbers([tokenizer.idx2token[int(index)] for index in body])
+            assert tokens is not None and engine.is_valid(tokens), tokens
+            n_placeholders += tokens.count("<constant>")
+        # fittable literals travel as <constant> placeholders; a structural literal is spelled
         assert n_placeholders > 0
         assert sampler.n_attempts >= 24
 

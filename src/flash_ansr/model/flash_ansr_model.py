@@ -3,6 +3,7 @@ import os
 import warnings
 from typing import Any, Callable, Literal, Tuple, TypeAlias, cast
 
+import numpy as np
 import torch
 
 from flash_ansr.utils.numeric import NUMERIC_DTYPE
@@ -18,11 +19,12 @@ from flash_ansr.utils.paths import substitute_root_path
 from flash_ansr.utils.skeleton import (
     NonFiniteExpressionError, record_non_finite_drop, simplify_realized)
 from flash_ansr.model.tokenizer import Tokenizer
+from flash_ansr.removed import NEVER_RELEASED, PIN_0202, T8_ERA_PIN, refuse_changed, refuse_removed
 from flash_ansr.model.pre_encoder import IEEE754PreEncoder
 from flash_ansr.preprocessing import FlashANSRPreprocessor, PromptPrefix
 from flash_ansr.model.encoders import SetTransformer
 from flash_ansr.model.decoders import TransformerDecoder
-from flash_ansr.model.decoders.static_kv import StaticKVCache
+from flash_ansr.model.decoders.static_kv import StaticKVCache, StepGraphs
 from flash_ansr.utils.generation import validate_simplify
 
 
@@ -31,6 +33,14 @@ TerminalFunction: TypeAlias = Callable[[Tuple[int, ...]], bool]
 
 # The install that loads models trained with SimpliPy 0.14's rules, such as the published v25.0-T8 models.
 LEGACY_ENGINE_INSTALL = 'pip install "flash-ansr==0.19.1" "simplipy==0.14.8"'
+
+# Prompt options that were removed, refused by name when set (see :mod:`flash_ansr.removed`).
+REMOVED_PROMPT_KEYS: dict[str, str] = {
+    "hypothesize": "hypothesized complexity (the <hypothesize> boundary) was removed; the stated complexity "
+                   "stays; " + T8_ERA_PIN,
+    "mask": "the mask modes (<mask_all>, <mask_fittable>) were removed: in the one output format every free "
+            "parameter is a <constant>; " + T8_ERA_PIN,
+}
 
 
 def engine_refusal_message(engine: Any, refusal: Exception) -> str:
@@ -46,6 +56,26 @@ def engine_refusal_message(engine: Any, refusal: Exception) -> str:
             f"{simplipy.__version__} (flash-ansr {flash_ansr.__version__}) does not load. A model gives its answers "
             f"only with the engine it was trained with, so do not load another engine for it. Models trained with "
             f"SimpliPy 0.14's rules, such as the published v25.0-T8 models, load with:\n    {LEGACY_ENGINE_INSTALL}")
+
+
+def shape_logits(logits: torch.Tensor, top_k: int, top_p: float, temperature: float) -> torch.Tensor:
+    """The logits of the sampling distribution: top-k, then temperature, then top-p (nucleus), each removing tokens
+    with -inf. Out of place: the caller's logits stay as they were. (The cached sampler broadcasts one prefill's
+    logits to every mini-batch as a stride-0 view; shaped in place, the first mini-batch shaped them for all the
+    others, which then scored their first token from shaped logits, or the write raised.)"""
+    if top_k > 0:
+        top_k_val = min(top_k, logits.size(-1))
+        logits = logits.masked_fill(logits < torch.topk(logits, top_k_val, dim=1)[0][..., -1, None], -float('inf'))
+    if temperature != 1.0:
+        logits = logits / temperature
+    if top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+        cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
+        sorted_to_remove = cumulative_probs > top_p
+        sorted_to_remove[..., 1:] = sorted_to_remove[..., :-1].clone()
+        sorted_to_remove[..., 0] = 0
+        logits = logits.masked_fill(sorted_to_remove.scatter(1, sorted_indices, sorted_to_remove), -float('inf'))
+    return logits
 
 
 # Engagement counter for the static-decode path: incremented every time `_sample_top_kp_static` runs.
@@ -72,38 +102,75 @@ _DEPLOYED_STATIC_ENABLED = True
 # transient of ~18.6 free) with margin and trips on a gross over-budget chunk.
 _VRAM_GUARD_FRACTION = 0.9
 
-#: How the encoder reads an absent input (see ``FlashANSRModel.__init__``): "nan_bits" (the encoding of every model
-#: before the option) or "zero".
-ENCODER_ABSENT_INPUTS = ("nan_bits", "zero")
-
-# Fixes that shipped behind a legacy default, so that checkpoints trained before them load and run
-# bit-identically: the model-config key and the value a model trained FROM NOW ON must carry. Loading
-# (from_config, load) keeps the legacy default; a fresh training run refuses a model that does not carry
-# the value here (Trainer.run, via FlashANSRModel.fresh_run_deviations). A default-off fix with no such
-# check stayed off: 900e20d (2026-07-13) added encoder_mask_query_norms and sanitize_input_num, and every
-# model trained after it, the v25.0-T8 series included, was trained without them because each run
-# config was copied from one written before the keys existed. A key from_config reads with a default
-# must be classified here or as a plain default (tests/test_models/test_fresh_run_settings.py).
-FRESH_RUN_SETTINGS: dict[str, Any] = {
-    # ISAB self-refinement set norms over the valid rows only: the encoding does not depend on how
-    # many zero rows the batch pads a set with (training pads, inference does not).
-    "encoder_mask_query_norms": True,
-    # The numeric embedding is zero where input_num is NaN (no payload), not the embedding of NaN's bits.
-    "sanitize_input_num": True,
-    # The head runs in float32 under mixed precision (owner ruling 2026-09-08).
-    "head_fp32": True,
-    # Binary64 support rows: 32 bits overflow or flush a fraction of the training support to zero.
-    "pre_encoder_bits": 64,
-    # An input the encoder is not given (an unused column, an absent error bar, a missing value) reaches it as
-    # all-zero bits, the one spelling of "not known", instead of the bit pattern of 0.0 or of NaN.
-    "encoder_absent_inputs": "zero",
+_PIN_0202 = PIN_0202
+_NEVER_RELEASED = NEVER_RELEASED
+#: Architecture options that were removed, each with where a model that used it still runs. A config that sets one
+#: to true is refused (from_config); false, as older configs write it, is ignored.
+REMOVED_MODEL_KEYS: dict[str, str] = {
+    "decoder_use_xsa_self_attn": "exclusive self-attention was removed; " + _PIN_0202,
+    "decoder_self_attn_gate": "attention output gates were removed; " + _PIN_0202,
+    "decoder_cross_attn_gate": "attention output gates were removed; " + _PIN_0202,
+    "decoder_attn_qk_norm": "QK-norm was removed; " + _NEVER_RELEASED,
+    "encoder_attn_gate": "attention output gates were removed; " + _NEVER_RELEASED,
+    "encoder_attn_qk_norm": "QK-norm was removed; " + _NEVER_RELEASED,
 }
+
+#: Options that have one value now, each with that value. A config that writes the value is accepted and the key
+#: ignored; any other value is refused by name (from_config); an absent key means the value.
+FIXED_MODEL_SETTINGS: dict[str, Any] = {
+    # every input number reaches the encoder and the numeric channel as its 64 IEEE-754 bits
+    "pre_encoder_bits": 64,
+    # a token without a number adds no numeric embedding
+    "sanitize_input_num": True,
+    # an input the encoder is not given reads as all-zero bits
+    "encoder_absent_inputs": "zero",
+    # every encoder attention block is pre-norm with mask-aware RMS set norms, which read a padded set's valid rows
+    "encoder_attn_norm": "rms_set",
+    "encoder_ffn_norm": "rms_set",
+    "encoder_output_norm": "rms_set",
+    "encoder_block_norm_position": "pre",
+    "encoder_mask_query_norms": True,
+    # the head has no LayerNorm before the logit projection and runs in float32 outside autocast
+    "head_pre_logits_norm": False,
+    "head_fp32": True,
+    # the model carries the learned unconditioned memory (null_memory), initialized from its own generator
+    "optional_condition": True,
+    "null_memory_init_seed": 0,
+    # every decoder block is pre-norm with RMSNorm, RoPE on self-attention only, and cross-attends to the memory,
+    # which is RMS-normalized once
+    "decoder_block_self_attn_norm": "rms",
+    "decoder_block_cross_attn_norm": "rms",
+    "decoder_block_ffn_norm": "rms",
+    "decoder_cross_attn_kv_norm": "rms",
+    "decoder_output_norm": "rms",
+    "decoder_block_norm_position": "pre",
+    "decoder_use_rope_self_attn": True,
+    "decoder_use_rope_cross_attn": False,
+    "decoder_data_mode": "cross_attention",
+    "decoder_data_norm": "rms",
+}
+
+#: The width of the bit encoding of every input number, the numeric dtype's.
+PRE_ENCODER_BITS = 64
+#: The seed of the local generator that initializes the learned unconditioned memory (``null_memory``).
+NULL_MEMORY_INIT_SEED = 0
 
 # Per-row pad the spill-guard uses, DELIBERATELY LARGER than suggest_batch_size_dims's cap overhead (1.6)
 # so the guard is an INDEPENDENT backstop: a guard self-consistent with the cap could never catch a cap
 # under-estimate. At 2.0 the guard passes the validated static b256 but trips b384+ (the measured spill
 # onset) -- tighter than the cap, looser than reality, exactly a backstop.
 _GUARD_OVERHEAD = 2.0
+
+# The static decode's self-attention reads only the slots [0, live) that hold some row's tokens; live is rounded up to
+# a multiple of _LIVE_SLOT_BUCKET, so a step's shapes repeat and a CUDA graph per shape can replay them. At fewer than
+# _LIVE_BUCKET_ROWS rows the multiple grows as the rows shrink (32 x 128 // rows slots), so a step never reads more than
+# about 32 x 128 slot-rows past what it needs, and few-row steps, where a graph pays most, come in fewer shapes.
+_LIVE_SLOT_BUCKET = 32
+_LIVE_BUCKET_ROWS = 128
+
+# Once the queue of draws is empty, the static decode steps only the rows still holding a draw, rounded up to a power
+# of two, but never fewer rows than this: below it a step costs about the same at any row count.
+_TAIL_MIN_ROWS = 32
 
 
 class FlashANSRModel(nn.Module):
@@ -112,10 +179,7 @@ class FlashANSRModel(nn.Module):
     Couples a :class:`~flash_ansr.model.encoders.SetTransformer` set encoder (fed by an IEEE-754
     bit pre-encoder) with an autoregressive :class:`~flash_ansr.model.decoders.TransformerDecoder`,
     and exposes the top-k-p sampling routine used to generate candidate
-    expression skeletons. ``decoder_data_mode`` selects how the encoder memory reaches the
-    decoder: cross-attention in every block (v25 and earlier) or, since v26, as a prefix of the
-    decoder's own sequence (``tokens[0] <data> memory </data> tokens[1:]``, bidirectional over the
-    data block, causal over the expression, no cross-attention).
+    expression skeletons. Every decoder block cross-attends to the encoder memory.
     """
 
     def __init__(
@@ -134,9 +198,6 @@ class FlashANSRModel(nn.Module):
         encoder_n_seeds: int = 1,
         encoder_ffn_hidden_dim: int = 2048,
         encoder_dropout: float = 0.1,
-        encoder_attn_norm: str = "none",
-        encoder_ffn_norm: str = "none",
-        encoder_output_norm: str = "none",
 
         decoder_input_dim: int = 512,
         decoder_model_dim: int = 512,
@@ -145,92 +206,37 @@ class FlashANSRModel(nn.Module):
         decoder_max_seq_len: int = 4096,
         decoder_ffn_hidden_dim: int = None,
         decoder_dropout: float = 0.1,
-        decoder_block_self_attn_norm: str = "rms",
-        decoder_block_cross_attn_norm: str = "rms",
-        decoder_block_ffn_norm: str = "rms",
-        decoder_cross_attn_kv_norm: str = "rms",
-        decoder_output_norm: str = "rms",
-        decoder_use_rope_self_attn: bool = False,
-        decoder_use_rope_cross_attn: bool = False,
-        decoder_use_xsa_self_attn: bool = False,
-        decoder_self_attn_gate: bool = False,
-        decoder_cross_attn_gate: bool = False,
-        decoder_attn_qk_norm: bool = False,
-        encoder_attn_gate: bool = False,
-        encoder_attn_qk_norm: bool = False,
-
-        decoder_block_norm_position: str = "pre",
-        encoder_block_norm_position: str = "pre",
-        pre_encoder_bits: int = 32,
 
         use_checkpointing: bool = False,
 
-        optional_condition: bool = False,
-        null_memory_init_seed: int = 0,
         outlier_head: bool = False,
-        head_pre_logits_norm: bool = False,
-        head_fp32: bool = True,
 
-        encoder_mask_query_norms: bool = False,
-        sanitize_input_num: bool = False,
         encoder_error_bars: bool = False,
-        encoder_absent_inputs: str = "nan_bits",
         trained_with_missing_values: bool = False,
-
-        decoder_data_mode: str = "cross_attention",
-        decoder_data_norm: str = "rms",
     ) -> None:
         super().__init__()
-
-        # How the data reaches the expression tokens (see decoders/transformer.py): the v25
-        # cross-attention decoder, or the v26 prefix decoder that carries the encoder memory in
-        # its own sequence, bidirectional over the data block, no cross-attention. The default
-        # keeps every existing checkpoint loading unchanged.
-        if decoder_data_mode not in ("cross_attention", "prefix"):
-            raise ValueError(f"decoder_data_mode must be 'cross_attention' or 'prefix', got {decoder_data_mode!r}")
-        self.decoder_data_mode = decoder_data_mode
 
         self.simplipy_engine = simplipy_engine
         self.tokenizer = tokenizer
         self.encoder_max_n_variables = encoder_max_n_variables
-        # Zero the numeric-token embedding inputs at positions whose input_num is NaN (i.e. no
-        # numeric payload). NaN must be detected on the RAW values: the IEEE-754 bit pre-encoder
-        # maps NaN to a valid ±1 bit pattern, so isnan on the pre-encodings never fires. Legacy
-        # models (flag False) were trained WITH the NaN-pattern embedding at every non-constant
-        # position and must keep receiving it.
-        self.sanitize_input_num = sanitize_input_num
 
-        # 64 joins 16 and 32 (v25). The DEFAULT stays 32: `runs/v24.0-T16/checkpoint_*/model.yaml`
-        # omits the key entirely and relies on it, so flipping the default would silently rebuild
-        # those checkpoints at the wrong width. Every new config pins the value explicitly.
-        if pre_encoder_bits not in (16, 32, 64):
-            raise ValueError(f"pre_encoder_bits must be 16, 32 or 64, got {pre_encoder_bits}")
-        self.pre_encoder_bits = pre_encoder_bits
-
-        # Error bars (owner 2026-12-05; flash_ansr.data.error_bars): each point carries [x, y, lower bars, upper bars],
+        # Error bars (flash_ansr.data.error_bars): each point carries [x, y, lower bars, upper bars],
         # three columns per coordinate, NaN where no bar is given. Off by default: older checkpoints load unchanged.
         self.encoder_error_bars = bool(encoder_error_bars)
         self.encoder_data_columns = encoder_max_n_variables * (3 if self.encoder_error_bars else 1)
 
-        # Absent inputs (an unused column, an absent error bar, a missing value). "zero": every input number is
-        # ±1 bits when its value is known and all zeros when it is not, NaN being the one spelling of "not known"
-        # upstream. "nan_bits": unused columns arrive as 0.0 and absent bars as NaN, both read through their bit
-        # patterns -- the encoding of every model before the option, and the default, so they load unchanged.
-        if encoder_absent_inputs not in ENCODER_ABSENT_INPUTS:
-            raise ValueError(f"encoder_absent_inputs must be one of {ENCODER_ABSENT_INPUTS}, got {encoder_absent_inputs!r}")
-        self.encoder_absent_inputs = encoder_absent_inputs
+        # Absent inputs (an unused column, an absent error bar, a missing value): every input number is ±1 bits when
+        # its value is known and all zeros when it is not, NaN being the one spelling of "not known" upstream.
         # A record of the training data, not a setting: whether the encoder was trained on instances with missing
         # values (the dataset's missing_values prior). The trainer writes it into each checkpoint's model.yaml
         # (record_trained_with_missing_values); fit() takes NaN in X only from a model that has it.
-        if trained_with_missing_values and encoder_absent_inputs != "zero":
-            raise ValueError("trained_with_missing_values needs encoder_absent_inputs: zero, the only encoding that "
-                             "shows a missing value to the encoder")
         self.trained_with_missing_values = bool(trained_with_missing_values)
         self.pre_encoder = IEEE754PreEncoder(
-            input_size=self.encoder_data_columns, bits=pre_encoder_bits,
-            absent_as_zero=encoder_absent_inputs == "zero")
+            input_size=self.encoder_data_columns, bits=PRE_ENCODER_BITS, absent_as_zero=True)
 
-        self.pre_encoder_numeric_tokens = IEEE754PreEncoder(input_size=1, bits=pre_encoder_bits)
+        # The numeric channel: a token's number as its bits. A token without a number (NaN) gets no numeric
+        # embedding at all (see forward), so its bits are never read.
+        self.pre_encoder_numeric_tokens = IEEE754PreEncoder(input_size=1, bits=PRE_ENCODER_BITS)
         self.pre_encoder_noise_scale = pre_encoder_noise_scale
         self.numeric_embedding = nn.Linear(self.pre_encoder_numeric_tokens.output_size, decoder_input_dim)
 
@@ -245,14 +251,7 @@ class FlashANSRModel(nn.Module):
             n_seeds=encoder_n_seeds,
             ffn_hidden_dim=encoder_ffn_hidden_dim,
             dropout=encoder_dropout,
-            attn_norm=encoder_attn_norm,
-            ffn_norm=encoder_ffn_norm,
-            output_norm=encoder_output_norm,
-            norm_position=encoder_block_norm_position,
             use_checkpointing=use_checkpointing,
-            mask_query_norms=encoder_mask_query_norms,
-            attn_gate=encoder_attn_gate,
-            attn_qk_norm=encoder_attn_qk_norm,
         )
 
         if self.encoder.output_dim != decoder_model_dim:
@@ -269,45 +268,19 @@ class FlashANSRModel(nn.Module):
             max_seq_len=decoder_max_seq_len,
             ffn_hidden_dim=decoder_ffn_hidden_dim,
             dropout=decoder_dropout,
-            block_self_attn_norm_type=decoder_block_self_attn_norm,
-            block_cross_attn_norm_type=decoder_block_cross_attn_norm,
-            block_ffn_norm_type=decoder_block_ffn_norm,
-            cross_attn_kv_norm_type=decoder_cross_attn_kv_norm,
-            output_norm_type=decoder_output_norm,
-            use_rope_self_attn=decoder_use_rope_self_attn,
-            use_rope_cross_attn=decoder_use_rope_cross_attn,
-            use_xsa_self_attn=decoder_use_xsa_self_attn,
-            gate_self_attn=decoder_self_attn_gate,
-            gate_cross_attn=decoder_cross_attn_gate,
-            qk_norm_self_attn=decoder_attn_qk_norm,
-            qk_norm_cross_attn=decoder_attn_qk_norm,
-            block_norm_position=decoder_block_norm_position,
             use_checkpointing=use_checkpointing,
-            data_mode=decoder_data_mode,
-            memory_len=encoder_n_seeds,
-            data_norm_type=decoder_data_norm,
         )
 
-        # Optional LayerNorm between the head MLP and the logit projection. The T4
-        # divergence forensics (2026-09-01) localized the v25 grad-norm runaway to a
-        # mutual amplification between this projection's byte-token rows and the head's
-        # internal activations (||h|| 22 -> 207 over 500k steps at byte positions; the
-        # trunk is protected by decoder.output_norm, the head MLP re-amplifies). The norm
-        # bounds h and removes the amplifier structurally. Default False so existing
-        # checkpoints load unchanged.
-        self.head_pre_logits_norm = bool(head_pre_logits_norm)
-        head_layers: list[nn.Module] = [
+        # The next-token head: an MLP and the logit projection, with no LayerNorm between them. A norm there
+        # carries the loss-flat logit-offset drift in its own gain and bias instead of removing it; the z-loss is
+        # the restoring force, and decoder.output_norm bounds the activations the head reads. The head runs in
+        # float32 under mixed precision (see _logits): a bf16 logit at |logit| ~ 24 has a resolution of 0.125,
+        # which the cross-entropy, the z-loss and the sampling temperature all see.
+        self.next_token_head = nn.Sequential(
             nn.Linear(decoder_model_dim, decoder_model_dim),
             nn.GELU(),
-            nn.Dropout(p=decoder_dropout)]
-        if self.head_pre_logits_norm:
-            head_layers.append(nn.LayerNorm(decoder_model_dim))
-        head_layers.append(nn.Linear(decoder_model_dim, len(self.tokenizer)))
-        self.next_token_head = nn.Sequential(*head_layers)
-        # The head runs in float32 under mixed precision (see _logits): a bf16 logit at
-        # |logit| ~ 24 has a resolution of 0.125, which the cross-entropy, the z-loss and the
-        # sampling temperature all see. Compute-only, so every checkpoint loads unchanged.
-        self.head_fp32 = bool(head_fp32)
+            nn.Dropout(p=decoder_dropout),
+            nn.Linear(decoder_model_dim, len(self.tokenizer)))
 
         # Per-point outlier head (noise mixture): a small MLP over the encoder's post-ISAB
         # per-point representations (pre-pooling), trained with BCE against the source's
@@ -320,31 +293,21 @@ class FlashANSRModel(nn.Module):
                 nn.Linear(encoder_dim, encoder_dim),
                 nn.GELU(),
                 nn.Linear(encoder_dim, 1))
-        # Per-point RESIDUAL head: predicts y_observed - f(x) at every support point, as the
-        # 8 IEEE-754 bytes of that float64 (owner ruling 2026-08-27: one numeric format
-        # everywhere). Reads the same pre-pooling representations as the outlier head, from the
-        # same encoder pass. The two are NOT redundant -- the outlier mask is the GENERATIVE
-        # contamination label, and a kappa < 1 outlier is labelled while barely displaced.
+        # The per-point representations the outlier head reads, captured in _create_memory.
         self.point_representations: torch.Tensor | None = None
 
         self.preprocessor = FlashANSRPreprocessor(simplipy_engine=simplipy_engine, tokenizer=tokenizer)
 
         self.memory: torch.Tensor | None = None
 
-        # Optional condition (classifier-free guidance), default OFF -> exactly the original behavior.
-        # When enabled, the model carries a learned `null_memory` and `forward` accepts a per-example
-        # `condition_mask` (True = conditioned, use the (X, y) encoder memory; False = unconditioned, use
-        # `null_memory`). Conditioning is thus a FIRST-CLASS, DATA-DRIVEN input mode: the data marks each
-        # example conditioned or not, and train/inference are symmetric (NO self.training gating, NOT a
-        # train-time dropout). The `null_memory` parameter is created ONLY when enabled, so existing
-        # checkpoints/configs load unchanged, and is initialized from a LOCAL generator so enabling the
-        # feature consumes zero global RNG. (PROPOSAL_cfg_condition_dropout.md)
-        self.optional_condition = bool(optional_condition)
-        self.null_memory_init_seed = int(null_memory_init_seed)
-        if self.optional_condition:
-            _null_gen = torch.Generator(device="cpu").manual_seed(self.null_memory_init_seed)
-            null_init = torch.randn(1, encoder_n_seeds, self.encoder.output_dim, generator=_null_gen) * 0.01
-            self.null_memory = nn.Parameter(null_init)
+        # The learned unconditioned memory (classifier-free guidance). `forward` takes a per-example
+        # `condition_mask` (True = conditioned: the (X, y) encoder memory; False = unconditioned: `null_memory`).
+        # The data marks each example, and training and inference treat it alike (no self.training gating, not a
+        # train-time dropout). `null_memory` is initialized from a local generator, so building it consumes no
+        # global RNG.
+        _null_gen = torch.Generator(device="cpu").manual_seed(NULL_MEMORY_INIT_SEED)
+        null_init = torch.randn(1, encoder_n_seeds, self.encoder.output_dim, generator=_null_gen) * 0.01
+        self.null_memory = nn.Parameter(null_init)
 
     @property
     def device(self) -> torch.device:
@@ -372,14 +335,10 @@ class FlashANSRModel(nn.Module):
         """Whether the static-shape decode path (`_sample_top_kp_static`) is faithful for THIS model.
 
         Returns ``(ok, reason)``; ``reason`` names the first failing precondition (empty when ok). The
-        static path was VALIDATED (greedy bit-identical + stochastic-logit gate) ONLY for the deployed
-        config: every decoder layer pre-norm, RoPE-self / no-cross-RoPE. XSA is supported (its
-        own-value orthogonalization is bit-identical static-vs-dynamic; see test_xsa_static.py).
-        The static forward enforces some of these (cross-RoPE raises inside ``forward_static_*``;
-        self-RoPE is applied conditionally on ``use_rope``), but a post-norm or otherwise-untested config
-        could diverge with NO error. So this is a POSITIVE, every-layer capability gate -- only run the path
-        on a config it was validated for -- broader than the inside raises, which remain a hard backstop.
-        Pure attribute reads; the deployed default and the cert harness both gate on this."""
+        static path was VALIDATED (greedy bit-identical + stochastic-logit gate) for the decoder's one
+        form: every layer pre-norm, RoPE on self-attention, none on cross-attention. This is a POSITIVE,
+        every-layer capability gate on that form. Pure attribute reads; the deployed default and the
+        cert harness both gate on this."""
         decoder = getattr(self, 'decoder', None)
         if decoder is None or not getattr(decoder, 'layers', None):
             return False, "no decoder layers"
@@ -389,13 +348,11 @@ class FlashANSRModel(nn.Module):
         except AttributeError:
             return False, "decoder_max_seq_len unavailable"
         for i, layer in enumerate(decoder.layers):
-            if getattr(layer, 'norm_position', 'pre') != 'pre':
-                return False, f"layer {i} is post-norm (static decode assumes pre-norm)"
             sa = getattr(layer, 'self_attention', None)
             ca = getattr(layer, 'cross_attention', None)
             if sa is None:
                 return False, f"layer {i} missing self attention"
-            if ca is None and getattr(layer, 'use_cross_attention', True):
+            if ca is None:
                 return False, f"layer {i} missing cross attention"
             if not getattr(sa, 'use_rope', False):
                 return False, f"layer {i} self-attention has no RoPE (static applies it unconditionally)"
@@ -435,22 +392,6 @@ class FlashANSRModel(nn.Module):
             return False
         return int(static_batch) < int(draws)        # multi-chunk -> static
 
-    def fresh_run_settings(self) -> dict[str, Any]:
-        """The value of every :data:`FRESH_RUN_SETTINGS` key, read off the BUILT modules (not the config
-        that asked for them), so a key the constructor dropped on the way still shows."""
-        return {
-            "encoder_mask_query_norms": all(isab.mab_self.mask_query_norms for isab in self.encoder.isabs),
-            "sanitize_input_num": bool(self.sanitize_input_num),
-            "head_fp32": bool(self.head_fp32),
-            "pre_encoder_bits": int(self.pre_encoder.bits),
-            "encoder_absent_inputs": "zero" if self.pre_encoder.absent_as_zero else "nan_bits",
-        }
-
-    def fresh_run_deviations(self) -> dict[str, tuple[Any, Any]]:
-        """``{key: (built value, required value)}`` for every fix this model is built without."""
-        built = self.fresh_run_settings()
-        return {key: (built[key], wanted) for key, wanted in FRESH_RUN_SETTINGS.items() if built[key] != wanted}
-
     def output_projections(self) -> list[nn.Linear]:
         """The output heads' final projections: the one exception to the optimizer role rule
         (``flash_ansr.train.optimizers.ROLE_RULE``), which puts every other dense linear map on AdaMuon."""
@@ -458,13 +399,6 @@ class FlashANSRModel(nn.Module):
         if self.outlier_head is not None:
             heads.append(self.outlier_head[-1])
         return heads
-
-    def input_projections(self) -> list[nn.Linear]:
-        """The dense layers that read the model's raw numeric input: the encoder's projection of the
-        support rows and the decoder's projection of numeric tokens. Under the role rule they are
-        hidden matrices like any dense map; models trained before the rule kept them on AdamW, which
-        ``input_projections: adamw`` in the optimizer config reproduces."""
-        return [self.encoder.embedding, self.numeric_embedding]
 
     @classmethod
     def from_config(cls, config: dict[str, Any] | str) -> "FlashANSRModel":
@@ -493,22 +427,23 @@ class FlashANSRModel(nn.Module):
 
         # Validate the required keys up front so a missing/renamed field yields one clear, actionable
         # error instead of an opaque bare KeyError from deep inside the constructor call below. Keys
-        # read via .get(...) with a default (optional_condition, pre_encoder_bits, the *_norm_position
-        # and xsa/rope-optional flags, ...) are intentionally NOT required here.
+        # read via .get(...) with a default (outlier_head, encoder_error_bars, ...) are
+        # intentionally NOT required here.
         required_keys: tuple[str, ...] = (
             "simplipy_engine", "tokenizer", "pre_encoder_noise_scale",
             "encoder_max_n_variables", "encoder_dim", "encoder_n_heads", "encoder_n_isab",
             "encoder_n_sab", "encoder_n_inducing_points", "encoder_n_seeds", "encoder_ffn_hidden_dim",
-            "encoder_dropout", "encoder_attn_norm", "encoder_ffn_norm", "encoder_output_norm",
+            "encoder_dropout",
             "decoder_input_dim", "decoder_model_dim", "decoder_n_layers", "decoder_n_heads",
-            "decoder_max_seq_len", "decoder_ffn_hidden_dim", "decoder_dropout",
-            "decoder_block_self_attn_norm", "decoder_block_ffn_norm",
-            "decoder_output_norm", "decoder_use_rope_self_attn", "use_checkpointing",
+            "decoder_max_seq_len", "decoder_ffn_hidden_dim", "decoder_dropout", "use_checkpointing",
         )
-        # The cross-attention keys describe sublayers the prefix decoder does not have.
-        data_mode = config_.get("decoder_data_mode", "cross_attention")
-        if data_mode == "cross_attention":
-            required_keys += ("decoder_block_cross_attn_norm", "decoder_cross_attn_kv_norm", "decoder_use_rope_cross_attn")
+        # A removed architecture option is refused by name when a config turns it on: building the model without it
+        # would silently be a different model. Set to false (as older configs write it), the key is ignored.
+        enabled_removed = [key for key in REMOVED_MODEL_KEYS if config_.get(key, False)]
+        if enabled_removed:
+            raise ValueError("; ".join(f"model config sets {key}: true, but {REMOVED_MODEL_KEYS[key]}"
+                                       for key in enabled_removed))
+        refuse_changed(config_, FIXED_MODEL_SETTINGS, where="model config")
         missing_keys = [key for key in required_keys if key not in config_]
         if missing_keys:
             raise KeyError(
@@ -542,9 +477,6 @@ class FlashANSRModel(nn.Module):
             encoder_n_seeds=config_["encoder_n_seeds"],
             encoder_ffn_hidden_dim=config_["encoder_ffn_hidden_dim"],
             encoder_dropout=config_["encoder_dropout"],
-            encoder_attn_norm=config_["encoder_attn_norm"],
-            encoder_ffn_norm=config_["encoder_ffn_norm"],
-            encoder_output_norm=config_["encoder_output_norm"],
 
             decoder_input_dim=config_["decoder_input_dim"],
             decoder_model_dim=config_["decoder_model_dim"],
@@ -553,54 +485,22 @@ class FlashANSRModel(nn.Module):
             decoder_max_seq_len=config_["decoder_max_seq_len"],
             decoder_ffn_hidden_dim=config_["decoder_ffn_hidden_dim"],
             decoder_dropout=config_["decoder_dropout"],
-            decoder_block_self_attn_norm=config_["decoder_block_self_attn_norm"],
-            decoder_block_cross_attn_norm=config_.get("decoder_block_cross_attn_norm", "rms"),
-            decoder_block_ffn_norm=config_["decoder_block_ffn_norm"],
-            decoder_cross_attn_kv_norm=config_.get("decoder_cross_attn_kv_norm", "rms"),
-            decoder_output_norm=config_["decoder_output_norm"],
-            decoder_use_rope_self_attn=config_["decoder_use_rope_self_attn"],
-            decoder_use_rope_cross_attn=config_.get("decoder_use_rope_cross_attn", False),
-            decoder_use_xsa_self_attn=config_.get("decoder_use_xsa_self_attn", False),
-            decoder_self_attn_gate=config_.get("decoder_self_attn_gate", False),
-            decoder_cross_attn_gate=config_.get("decoder_cross_attn_gate", False),
-            # The attention-stability fix (owner 2026-12-05): QK-norm in the decoder's self- and cross-attention, and
-            # the output gate plus QK-norm in every encoder attention block. Off by default: older checkpoints load.
-            decoder_attn_qk_norm=config_.get("decoder_attn_qk_norm", False),
-            encoder_attn_gate=config_.get("encoder_attn_gate", False),
-            encoder_attn_qk_norm=config_.get("encoder_attn_qk_norm", False),
-
-            decoder_block_norm_position=config_.get("decoder_block_norm_position", "pre"),
-            encoder_block_norm_position=config_.get("encoder_block_norm_position", "pre"),
-            pre_encoder_bits=config_.get("pre_encoder_bits", 32),
 
             use_checkpointing=config_["use_checkpointing"],
 
-            optional_condition=config_.get("optional_condition", False),
-            null_memory_init_seed=config_.get("null_memory_init_seed", 0),
             outlier_head=config_.get("outlier_head", False),
-            head_pre_logits_norm=config_.get("head_pre_logits_norm", False),
-            head_fp32=config_.get("head_fp32", True),
 
-            encoder_mask_query_norms=config_.get("encoder_mask_query_norms", False),
-            sanitize_input_num=config_.get("sanitize_input_num", False),
             encoder_error_bars=config_.get("encoder_error_bars", False),
-            encoder_absent_inputs=config_.get("encoder_absent_inputs", "nan_bits"),
             trained_with_missing_values=config_.get("trained_with_missing_values", False),
-
-            decoder_data_mode=data_mode,
-            decoder_data_norm=config_.get("decoder_data_norm", "rms"),
         )
 
     def _logits(self, decoder_output: torch.Tensor) -> torch.Tensor:
         """The next-token logits from the decoder's output.
 
-        With ``head_fp32`` the head (its MLP and the logit projection) runs outside autocast in the
-        dtype of its own weights -- float32 under mixed-precision training, where the trunk runs in
-        bf16 -- so the logits the loss, the z-loss and the sampler see carry float32 resolution.
-        Without it the head follows the ambient autocast dtype like every other layer.
+        The head (its MLP and the logit projection) runs outside autocast in the dtype of its own
+        weights -- float32 under mixed-precision training, where the trunk runs in bf16 -- so the
+        logits the loss, the z-loss and the sampler see carry float32 resolution.
         """
-        if not self.head_fp32:
-            return self.next_token_head(decoder_output)
         weight_dtype = self.next_token_head[-1].weight.dtype
         with torch.autocast(device_type=decoder_output.device.type, enabled=False):
             return self.next_token_head(decoder_output.to(weight_dtype))
@@ -627,8 +527,7 @@ class FlashANSRModel(nn.Module):
         # exactly zero, as inference sees them.
         if self.training:
             noise = torch.randn_like(data_pre_encodings) * self.pre_encoder_noise_scale
-            if self.pre_encoder.absent_as_zero:
-                noise = noise * (data_pre_encodings != 0)
+            noise = noise * (data_pre_encodings != 0)
             data_pre_encodings = data_pre_encodings + noise
 
         # Encoder forward pass; with the outlier head enabled, the per-point (pre-pooling)
@@ -679,7 +578,7 @@ class FlashANSRModel(nn.Module):
             The next-token logits, or ``(logits, past_key_values)`` when ``use_cache`` is True.
         """
         if memory is not None:
-            # Never register a passed nn.Parameter (e.g. an optional-condition model's `null_memory`)
+            # Never register a passed nn.Parameter (e.g. `null_memory`)
             # as the 'memory' attribute: nn.Module.__setattr__ would move it into `_parameters` and the
             # next plain-tensor forward would raise. A detached view keeps the cross-attention math
             # identical (inference reads memory read-only; the train-time null routing uses torch.where
@@ -697,11 +596,6 @@ class FlashANSRModel(nn.Module):
         # routes gradients to the encoder for conditioned rows and to `null_memory` for unconditioned
         # rows. `condition_mask=None` -> every example conditioned (backward-compatible default).
         if condition_mask is not None:
-            if not self.optional_condition:
-                raise ValueError(
-                    "condition_mask was provided but this model has no `null_memory` "
-                    "(set optional_condition=True in the model config to enable the unconditional mode)."
-                )
             cm = condition_mask.to(device=self.memory.device, dtype=torch.bool).view(-1, 1, 1)
             self.memory = torch.where(cm, self.memory, self.null_memory.to(self.memory.dtype))
 
@@ -713,18 +607,14 @@ class FlashANSRModel(nn.Module):
             numeric_embeddings = self.numeric_embedding(input_num_pre_encodings)
             if numeric_embeddings.dim() == 4 and numeric_embeddings.size(-2) == 1:
                 numeric_embeddings = numeric_embeddings.squeeze(-2)
-            if self.sanitize_input_num:
-                # NaN marks "no numeric payload at this position". Detect it on the RAW values:
-                # the bit pre-encoder maps NaN to a valid ±1 pattern, so checking the
-                # pre-encodings (as legacy code did) can never fire. Zero the embedding OUTPUT
-                # (not the input bits): numeric_embedding has a bias, so a zeroed bit-vector
-                # would still inject a learned constant. Legacy models keep the NaN-pattern
-                # embedding they were trained with (flag defaults to False).
-                payload_mask = ~torch.isnan(input_num)
-                if payload_mask.dim() == numeric_embeddings.dim():
-                    numeric_embeddings = numeric_embeddings * payload_mask
-                else:
-                    numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
+            # NaN marks "no number at this position". Detected on the RAW values: the bit pre-encoder maps NaN to
+            # a valid ±1 pattern. The embedding OUTPUT is zeroed, not the input bits: numeric_embedding has a bias,
+            # so a zeroed bit-vector would still add a learned constant.
+            payload_mask = ~torch.isnan(input_num)
+            if payload_mask.dim() == numeric_embeddings.dim():
+                numeric_embeddings = numeric_embeddings * payload_mask
+            else:
+                numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
         else:
             numeric_embeddings = None
 
@@ -789,49 +679,42 @@ class FlashANSRModel(nn.Module):
         input_num: torch.Tensor | None,
         memory: torch.Tensor,
         static_cache: StaticKVCache,
-        position: "int | torch.Tensor",
+        positions: torch.Tensor,
+        live: int,
     ) -> torch.Tensor:
-        """Static-shape (graph-capturable) single-token decode step. Mirrors ``forward`` (numeric
-        embedding routing identical) but the decoder writes K/V into ``static_cache`` at ``position``
-        and reads the full buffer under a causal mask, instead of the dynamic cat-grow path. Returns
-        logits only (the cache is mutated in place). Deployed decoder configuration only (see static_kv.py).
-        ``position`` is the token's index; the prefix decoder's cache holds the data prefix in front
-        of the tokens, so the slot written is ``position + decoder.prefix_len``."""
+        """Static-shape single-token decode step, each row at its own position. Mirrors ``forward`` (numeric
+        embedding routing identical) but the decoder writes K/V into ``static_cache`` at ``positions`` (one
+        absolute slot per row) and self-attention reads the slots [0, ``live``) under a per-row causal mask,
+        instead of the dynamic cat-grow path. Returns logits only (the cache is mutated in place). See
+        static_kv.py."""
         self.memory = memory
         if input_num is not None:
             input_num_pre_encodings = self.pre_encoder_numeric_tokens(input_num)
             numeric_embeddings = self.numeric_embedding(input_num_pre_encodings)
             if numeric_embeddings.dim() == 4 and numeric_embeddings.size(-2) == 1:
                 numeric_embeddings = numeric_embeddings.squeeze(-2)
-            if self.sanitize_input_num:
-                # See forward(): zero the embedding OUTPUT at NaN (no-payload) positions.
-                payload_mask = ~torch.isnan(input_num)
-                if payload_mask.dim() == numeric_embeddings.dim():
-                    numeric_embeddings = numeric_embeddings * payload_mask
-                else:
-                    numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
+            # See forward(): zero the embedding OUTPUT at NaN (no-number) positions.
+            payload_mask = ~torch.isnan(input_num)
+            if payload_mask.dim() == numeric_embeddings.dim():
+                numeric_embeddings = numeric_embeddings * payload_mask
+            else:
+                numeric_embeddings = numeric_embeddings * payload_mask.unsqueeze(-1)
         else:
             numeric_embeddings = None
 
-        decoder_output = self.decoder.forward_static(input_tokens, self.memory, numeric_embeddings, static_cache, position + self.decoder.prefix_len)
+        decoder_output = self.decoder.forward_static(input_tokens, self.memory, numeric_embeddings, static_cache, positions, live)
         return self._logits(decoder_output)
 
     def complexity_prefix(self, mu: "float | int | None" = None, *,
                           sigma: "float | None" = None,
                           bounds: "tuple[float, float] | None" = None,
-                          hypothesize: bool = False,
-                          mask: "str | None" = None) -> tuple[list[int], list[float]]:
-        """The generation prompt, up to the point where the model takes over.
+                          **removed: Any) -> tuple[list[int], list[float]]:
+        """The generation prompt, up to the point where the model takes over::
 
-        The prompt is everything GIVEN, in canonical order, and it ends at the boundary
-        (owner ruling 2026-08-27)::
+            <bos> <complexity> <float> </complexity> <expression>
 
-            <bos> [mask flag] [<complexity> <float> </complexity>] <hypothesize>
-            <bos> [mask flag] [<complexity> <float> </complexity>] <expression>
-
-        With ``<hypothesize>`` the model authors the property blocks it wants and then
-        opens the expression itself; without it the harness opens ``<expression>`` and the
-        model writes only the body. Either way generation starts at the LAST token here.
+        The harness opens ``<expression>`` and the model writes only the body; generation starts at the
+        LAST token here.
 
         ``mu`` conditions on a stated complexity: it rides the numeric channel of a compact
         ``<float>``, because a number the CALLER supplies is compact. Sweep it over a grid
@@ -840,53 +723,35 @@ class FlashANSRModel(nn.Module):
 
         ``sigma`` adds a spread to the stated ``mu`` (both in mu units) for a model trained with
         ``complexity_block.spread``: the block then carries two ``<float>`` tokens, mean then spread.
-
-        ``mu`` and ``hypothesize`` COMPOSE: state what you know, let the model hypothesize
-        the rest. What you stated may not be hypothesized again -- the decode grammar bans
-        re-opening a block already in the prefix, so the two never contradict each other.
-
-        ``mask`` selects the promptable target format (owner ruling 2026-08-24): ``'all'``
-        or ``'fittable'`` insert the harness-owned flag directly after ``<bos>``, so the
-        model emits the expression under simplipy's corresponding masking policy --
-        constants as ``<constant>`` placeholders for a downstream fitter instead of
-        predicted values. ``None`` (the default) is the unmasked format. It composes with
-        everything and may be used alone.
+        ``bounds=(low, high)`` states a complexity range instead.
 
         Returns ``(initial_tokens, input_num)`` for generation.
         """
+        refuse_removed(removed, REMOVED_PROMPT_KEYS, where="complexity_prefix")
+        unknown = sorted(set(removed) - set(REMOVED_PROMPT_KEYS))
+        if unknown:
+            raise TypeError(f"complexity_prefix got unexpected keyword arguments {unknown}")
         if sigma is not None and mu is None:
             raise ValueError("sigma is the spread of a stated complexity: give mu as well")
         if bounds is not None and (mu is not None or sigma is not None):
             raise ValueError("bounds=(low, high) states a complexity range on its own: drop mu and sigma")
-        if mu is None and bounds is None and not hypothesize and mask is None:
-            raise ValueError("give at least one of mu=<value> (condition on a stated "
-                             "complexity), hypothesize=True (let the model author property "
-                             "blocks), or mask=... (promptable target format)")
+        if mu is None and bounds is None:
+            raise ValueError("give mu=<value> (a stated complexity) or bounds=(low, high) (a stated range)")
         # Deferred import: flash_ansr.data imports the model package, not the other way around.
         from flash_ansr.data.serialization import (
-            COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPLEXITY_START_TOKEN,
-            HYPOTHESIS_TOKEN, MASK_MODE_TOKENS)
+            COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPLEXITY_START_TOKEN)
 
         required: list[str] = []
-        if mask is not None:
-            if mask not in MASK_MODE_TOKENS:
-                raise ValueError(f"mask must be one of {sorted(MASK_MODE_TOKENS)} or None, got {mask!r}")
-            required.append(MASK_MODE_TOKENS[mask])
         if mu is not None:
             required += [COMPLEXITY_START_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
         if bounds is not None:
             required += [COMPLEXITY_START_TOKEN, COMPLEXITY_RANGE_TOKEN, COMPACT_CONSTANT_TOKEN, COMPLEXITY_END_TOKEN]
-        if hypothesize:
-            required.append(HYPOTHESIS_TOKEN)
         missing = [token for token in required if token not in self.tokenizer]
         if missing:
             raise ValueError(f"this checkpoint's vocabulary is missing {missing}")
 
         tokens = [self.tokenizer['<bos>']]
         numeric = [float("nan")]
-        if mask is not None:
-            tokens.append(self.tokenizer[MASK_MODE_TOKENS[mask]])
-            numeric.append(float("nan"))
         if mu is not None:
             if sigma is None:
                 tokens += [self.tokenizer[COMPLEXITY_START_TOKEN],
@@ -907,32 +772,12 @@ class FlashANSRModel(nn.Module):
                        self.tokenizer[COMPACT_CONSTANT_TOKEN], self.tokenizer[COMPACT_CONSTANT_TOKEN],
                        self.tokenizer[COMPLEXITY_END_TOKEN]]
             numeric += [float("nan"), float("nan"), low, high, float("nan")]
-        if hypothesize:
-            # The boundary. The model was never trained to utter it -- only the harness may
-            # hand over the pen -- and everything after it carries loss.
-            tokens.append(self.tokenizer[HYPOTHESIS_TOKEN])
-            numeric.append(float("nan"))
-        elif '<expression>' in self.tokenizer:
-            # No boundary, so generation starts after <expression> and the model writes the
-            # body only. Force-feeding a token it would have emitted anyway removes a step
-            # where it could emit something else. Vocabularies without the wrappers (the
-            # pre-v24 lane) simply end the prompt earlier, as they always did.
+        if '<expression>' in self.tokenizer:
+            # Generation starts after <expression> and the model writes the body only. Force-feeding a
+            # token it would have emitted anyway removes a step where it could emit something else.
             tokens.append(self.tokenizer['<expression>'])
             numeric.append(float("nan"))
         return tokens, numeric
-
-    def _has_numeric_channel(self) -> bool:
-        """True when this checkpoint's vocabulary carries the ieee754 mixed representation.
-
-        Cached: it is asked once per generation call and the tokenizer never changes under a
-        loaded model.
-        """
-        cached = getattr(self, '_numeric_channel_flag', None)
-        if cached is None:
-            from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
-            cached = IEEE754_START_TOKEN in self.tokenizer
-            self._numeric_channel_flag = cached
-        return bool(cached)
 
     def _resolve_generation_prefix(
         self,
@@ -948,21 +793,7 @@ class FlashANSRModel(nn.Module):
 
         if initial_tokens is not None:
             tokens = list(initial_tokens)
-            if input_num is not None:
-                numeric = [float(value) for value in input_num]
-            elif self._has_numeric_channel():
-                # A mixed-representation checkpoint was trained with input_num on EVERY instance,
-                # NaN-filled at non-payload positions, so the constant vector W*bits(NaN)+b was added
-                # at every position of every training sequence. Passing None instead skips the numeric
-                # embedding entirely and silently changes the model: measured on T16 with the prefix
-                # [<bos>, <expression>], the numeric channel present gave a well-formed 8-content span
-                # at log-prob -5.45, absent gave a span that ran past 8 positions and never closed, at
-                # -15.64 (max |logit diff| 5.43 after a single step). T16 is a NIBBLE-lane
-                # checkpoint, so those two numbers illustrate the failure mode rather than
-                # measuring v25; the reason to default to what training emitted is unchanged.
-                numeric = [float('nan')] * len(tokens)
-            else:
-                numeric = None
+            numeric = [float(value) for value in input_num] if input_num is not None else None
             return tokens, numeric
 
         if self.preprocessor is None:
@@ -997,7 +828,6 @@ class FlashANSRModel(nn.Module):
         input_num: list[float] | None = None,
         memory: torch.Tensor | None = None,
         guidance_weight: float | None = None,
-        constrain_ieee754: bool = False,
     ) -> tuple[list[list[int]], list[float], list[bool]] | tuple[list[list[int]], list[float]]:
         """Decode candidate expressions from ``data`` by top-k / top-p (nucleus) sampling.
 
@@ -1051,11 +881,6 @@ class FlashANSRModel(nn.Module):
         guidance_weight : float, optional
             Classifier-free guidance weight (optional-condition models only): ``1`` is a pure
             conditioned decode, ``0`` a pure prior decode, ``>1`` amplifies the data signal.
-        constrain_ieee754 : bool, optional
-            Apply the v24 constrained-decoding vocabulary mask (grammar over ``<ieee754>``
-            spans; ``<float>`` forbidden outright). Applied AFTER the CFG combine and BEFORE
-            top-k / temperature / top-p; like those, it shapes only the sampling distribution
-            (``original_scores`` stays the raw conditioned log-likelihood). Defaults to False.
 
         Returns
         -------
@@ -1067,14 +892,14 @@ class FlashANSRModel(nn.Module):
         # entirely, so a guard only in `_postprocess_sampled` would let the request through.
         simplify = validate_simplify(simplify)
 
-        # Static-shape, position-indexed-KV decode (Stage 1b): route to the chunk-major static loop.
+        # Static-shape, position-indexed-KV decode: route to the row-refill static loop.
         # `static_decode` is tri-state: None -> the deployed default for capable models, True/False explicit
         # (resolved + capability-gated by `_resolve_static_decode`; unsupported True -> warn + dynamic).
         # Direct callers needing the dynamic path's activation hooks (recorder/interventions) pass False.
         # The dynamic path below is byte-unchanged when the resolved value is False.
         static_decode = self._resolve_static_decode(static_decode)
 
-        # Classifier-free guidance (optional-condition models only). The guidance weight w combines the
+        # Classifier-free guidance. The guidance weight w combines the
         # conditioned next-token logits (real (X, y) encoder memory) with the unconditioned logits (the
         # learned `null_memory`):  guided = uncond + w * (cond - uncond).
         #   w == 1 -> pure conditioned decode (byte-identical to the plain path; the cond fast-path);
@@ -1086,11 +911,6 @@ class FlashANSRModel(nn.Module):
         guided = False
         uncond_memory: torch.Tensor | None = None
         if guidance_weight is not None:
-            if not self.optional_condition:
-                raise ValueError(
-                    "guidance_weight was provided but this model has no `null_memory` "
-                    "(set optional_condition=True in the model config to enable guided decoding)."
-                )
             guidance_weight = float(guidance_weight)
             # `.detach()` is load-bearing: `null_memory` is an nn.Parameter and `.to()` returns it
             # unchanged when already on the target device, so assigning it to `self.memory` inside
@@ -1112,16 +932,9 @@ class FlashANSRModel(nn.Module):
                 batch_size=batch_size, temperature=temperature, valid_only=valid_only,
                 simplify=simplify, unique=unique, verbose=verbose, return_raw=return_raw,
                 prompt_prefix=prompt_prefix, initial_tokens=initial_tokens,
-                input_num=input_num, memory=memory, constrain_ieee754=constrain_ieee754)
+                input_num=input_num, memory=memory)
 
         device = data.device
-
-        # v24 constrained decoding (T6/T7): a stateless vocabulary mask recomputed per step
-        # from each row's token prefix (correct under KV cache + mini-batching by construction).
-        grammar = None
-        if constrain_ieee754:
-            from flash_ansr.decoding.constrained import IEEE754GrammarConstraint
-            grammar = IEEE754GrammarConstraint(self.tokenizer)
 
         # --- 1. Vectorized Initialization ---
         base_tokens, base_input_num = self._resolve_generation_prefix(
@@ -1240,33 +1053,7 @@ class FlashANSRModel(nn.Module):
                         next_token_uncond = logits_uncond[:, -1, :]
                         next_token_logits = next_token_uncond + guidance_weight * (next_token_logits - next_token_uncond)
 
-                    if grammar is not None:
-                        # Hard grammar constraint: applied AFTER the CFG combine, BEFORE the
-                        # top_k/temperature/top_p shaping. Like those transforms it steers only
-                        # WHICH tokens are drawn; `original_scores` above stays the raw
-                        # conditioned log-likelihood.
-                        forbidden = grammar.forbidden(
-                            sequences[batch_indices, :current_length],
-                            remaining=max_len - current_length)
-                        next_token_logits = next_token_logits.masked_fill(forbidden, -float('inf'))
-
-                    if top_k > 0:
-                        top_k_val = min(top_k, next_token_logits.size(-1))
-                        ignore_mask = next_token_logits < torch.topk(next_token_logits, top_k_val, dim=1)[0][..., -1, None]
-                        next_token_logits[ignore_mask] = -float('inf')
-
-                    if temperature != 1.0:
-                        next_token_logits /= temperature
-
-                    if top_p < 1.0:
-                        sorted_logits, sorted_indices = torch.sort(next_token_logits, descending=True)
-                        cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-                        sorted_indices_to_remove = cumulative_probs > top_p
-                        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-                        sorted_indices_to_remove[..., 0] = 0
-                        indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
-                        next_token_logits[indices_to_remove] = -float('inf')
-
+                    next_token_logits = shape_logits(next_token_logits, top_k, top_p, temperature)
                     probs = torch.softmax(next_token_logits, dim=-1)
                     sampled_tokens = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
@@ -1332,30 +1119,42 @@ class FlashANSRModel(nn.Module):
         unique: bool = True,
         verbose: bool = False,
         return_raw: bool = False,
-        early_stop_every: int = 1,
+        check_every: int = 8,
         *,
         prompt_prefix: PromptPrefix | None = None,
         initial_tokens: list[int] | None = None,
         input_num: list[float] | None = None,
         memory: torch.Tensor | None = None,
-        constrain_ieee754: bool = False,
     ) -> tuple[list[list[int]], list[float], list[bool]] | tuple[list[list[int]], list[float]]:
-        """Static-shape, position-indexed-KV variant of ``sample_top_kp`` (Stage 1b).
+        """Static-shape, position-indexed-KV variant of ``sample_top_kp``: a row-refill decode.
 
-        CHUNK-major (vs the dynamic path's step-major): each chunk of ``batch_size`` candidates runs the
-        full decode at FIXED width with a per-chunk ``StaticKVCache`` -- in-place K/V writes at
-        ``position`` (no ``torch.cat`` grow, no active-row gather). The per-step forward is
-        ``forward_static``; sampling is eager on the ACTIVE subset (finished rows kept full-width but
-        never sampled/overwritten -- avoids the finished-row-corruption footgun). Prefill stays dynamic,
-        then ``seed_from_dynamic``.
+        A fixed set of ``min(batch_size, draws)`` rows works through a queue of ``draws`` draws. Each row holds
+        one draw at a time, at its own position. When a draw ends (``<eos>``, or ``max_len`` reached), its row
+        takes the next draw from the queue and starts again after the prompt prefix. So the decode takes about
+        (sum of the draw lengths) / rows steps, instead of running each chunk of rows until its longest draw
+        ends. Every step is one ``forward_static`` of a fixed number of rows: each row writes its new K/V in
+        place at its own position (no ``torch.cat`` grow, no active-row gather), and self-attention reads only
+        the slots up to the furthest row's position.
 
-        Quality bar = the ``gate_overlap`` pinned-seed FLOOR, NOT bit-identity: full-width + active-subset
-        sampling shifts the RNG trajectory vs serial's shrinking batch (greedy/top_k=1 IS bit-identical --
-        argmax of per-row-independent logits -- which is the cheapest loop-wiring falsifier). Deployed
-        Deployed configuration only: pre-norm, RoPE-self (XSA supported; cross-RoPE still asserted off).
+        The host looks at the rows once every ``check_every`` steps (one device sync): it collects the draws
+        that ended and refills their rows. In between, a row whose draw has ended writes nothing and adds
+        nothing to its score, so the output equals a loop that stopped the draw at its ``<eos>``. Once the
+        queue is empty, a check may move the rows still holding a draw to the front and step only those (at
+        least halving the rows each time; see ``_decode_refill``). On CUDA each step shape is recorded once as
+        a CUDA graph and replayed; the tokens are the same as without graphs.
 
-        ``early_stop_every``: check ``all-finished`` every K steps (K=1 mirrors the dynamic path's
-        per-step sync for an apples-to-apples Stage-1b measurement; Stage 2 bumps it for the graph).
+        Each token is drawn by the Gumbel-max race, argmax(shaped logits + Gumbel noise), from the logits
+        shaped by top-k, temperature and top-p exactly as the dynamic path shapes them. That is the same
+        categorical distribution ``torch.multinomial`` draws from, without a host sync. The score is the RAW
+        log-softmax of the sampled token, before any shaping, as in the dynamic path.
+
+        Draws are i.i.d.: the draw at output index i follows the same distribution as the dynamic path's, but
+        under the same seed it is a different draw, because the random stream and the order in which draws end
+        differ. Greedy decoding (``top_k=1``) gives the same tokens.
+
+        ``memory`` of batch 1 is shared by every draw (one prefill serves every row); a ``memory`` of batch
+        ``draws`` gives each draw its own (a prefill per refill). Deployed decoder configuration only: pre-norm,
+        RoPE on self-attention (``supports_static_decode``).
         """
         simplify = validate_simplify(simplify)
         global STATIC_DECODE_CALL_COUNT
@@ -1374,16 +1173,6 @@ class FlashANSRModel(nn.Module):
                 f"max_len {max_len} exceeds the decoder's max_seq_len {rope_limit}; the static "
                 f"decode indexes the RoPE table by absolute position and cannot extrapolate.")
 
-        # v24 constrained decoding (T6/T7): the mask is stateless (recomputed per step from the
-        # token prefix), so the static position-indexed cache needs no extra bookkeeping.
-        grammar = None
-        if constrain_ieee754:
-            from flash_ansr.decoding.constrained import IEEE754GrammarConstraint
-            grammar = IEEE754GrammarConstraint(self.tokenizer)
-
-        block0 = self.decoder.layers[0]
-
-        # --- 1. init (mirrors sample_top_kp) ---
         base_tokens, base_input_num = self._resolve_generation_prefix(
             prompt_prefix=prompt_prefix, initial_tokens=initial_tokens, input_num=input_num)
         prefix_length = len(base_tokens)
@@ -1392,14 +1181,12 @@ class FlashANSRModel(nn.Module):
         if prefix_length == 0:
             raise ValueError("static decode requires a non-empty prefix (dynamic prefill seeds the cache).")
 
-        sequences = torch.full((draws, max_len), self.tokenizer['<pad>'], device=device, dtype=torch.long)
-        sequences[:, :prefix_length] = torch.tensor(base_tokens, device=device, dtype=torch.long)
-        scores = torch.zeros(draws, device=device, dtype=torch.float)
-        is_finished = torch.zeros(draws, device=device, dtype=torch.bool)
+        # The output lives on the host: the check that finds a draw ended copies it out.
+        sequences = torch.full((draws, max_len), self.tokenizer['<pad>'], dtype=torch.long)
+        sequences[:, :prefix_length] = torch.tensor(base_tokens, dtype=torch.long)
+        scores = torch.zeros(draws, dtype=torch.float)
 
         eos_token = self.tokenizer['<eos>']
-        if base_tokens[-1] == eos_token:
-            is_finished[:] = True
 
         if memory is None:
             memory = self._create_memory(data)
@@ -1411,164 +1198,16 @@ class FlashANSRModel(nn.Module):
             numeric_template = torch.full((max_len,), float('nan'), device=device, dtype=NUMERIC_DTYPE)
             numeric_template[:len(base_input_num)] = torch.tensor(base_input_num, device=device, dtype=NUMERIC_DTYPE)
 
-        n_heads = block0.self_attention.n_heads
-        head_dim = block0.self_attention.head_dim
-        n_layers = len(self.decoder.layers)
+        # Nothing to sample when the prefix already ends every draw (<eos>) or fills max_len.
+        if draws > 0 and base_tokens[-1] != eos_token and prefix_length < max_len:
+            with torch.no_grad():
+                self._decode_refill(
+                    sequences, scores, memory, numeric_template, prefix_length, max_len=max_len,
+                    rows=min(int(batch_size), draws), top_k=top_k, top_p=top_p, temperature=temperature,
+                    check_every=check_every, verbose=verbose)
 
-        # Runtime VRAM spill-guard (WSL2/unified memory has NO clean OOM: an over-budget batch spills to
-        # system RAM and runs ~28x slower -- measured). The auto chunk size is picked conservatively, so
-        # this is a BACKSTOP for an explicit oversized batch_size: after the FIRST chunk, if this decode's
-        # live working set climbs past _VRAM_GUARD_FRACTION of physical VRAM, raise loudly rather than
-        # crawl. Use max_memory_ALLOCATED (live tensors), NOT reserved: the caching-allocator RESERVED pool
-        # is a process-global high-water that a PRIOR run (e.g. a wide dynamic decode) can leave inflated
-        # and never release, which would false-trip the guard on an innocent later static call. reset the
-        # allocated peak here so it reflects THIS decode (resident + the static transient).
-        _guard = None
-        if device.type == 'cuda':
-            try:
-                # Budget = what this process can still allocate without spilling = physical FREE + its own
-                # REUSABLE held pool (reserved - allocated). Using free alone would under-budget on a card
-                # whose allocator pool already grew; using total would over-budget on a SHARED card.
-                _free0 = torch.cuda.mem_get_info(device)[0]
-                _alloc0 = torch.cuda.memory_allocated(device)
-                _avail = _free0 + (torch.cuda.memory_reserved(device) - _alloc0)
-                # Pre-flight: reject a grossly oversized FIRST chunk BEFORE running it. Use the ACTUAL first
-                # chunk width min(batch_size, draws) (the single-shot arm passes batch_size>=draws but
-                # runs only `draws` rows). Pad per-row with _GUARD_OVERHEAD (LARGER than the cap's 1.6 ->
-                # an independent backstop). decoder_max_seq_len + fp32 (4 B): the deployed path is fp32; under
-                # half/autocast this over-projects (safe). The auto cap (0.7 of avail) stays well under this.
-                _chunk0 = min(int(batch_size), int(draws))
-                _per_row = 2 * n_layers * n_heads * head_dim * (self.decoder_max_seq_len + self.decoder.prefix_len) * 4 * _GUARD_OVERHEAD
-                if _chunk0 * _per_row > _VRAM_GUARD_FRACTION * _avail:
-                    raise RuntimeError(
-                        f"static decode batch={_chunk0} projected {_chunk0 * _per_row / 1024**3:.1f} GB > "
-                        f"{_VRAM_GUARD_FRACTION:.0%} of {_avail / 1024**3:.1f} GB available VRAM; reduce "
-                        f"batch_size or set static_decode=False (WSL2 would spill to system RAM, ~28x slower).")
-                torch.cuda.reset_peak_memory_stats(device)
-                _guard = (_avail, _alloc0)
-            except RuntimeError:
-                raise
-            except Exception:
-                _guard = None
-
-        # --- 2. chunk-major static generation loop ---
-        with torch.no_grad():
-            pbar = tqdm(total=draws, disable=not verbose, desc="Generating tokens (static)", smoothing=0.0)
-            # Every chunk shares the memory and the token prefix: prefill once per problem, seed each
-            # chunk's static cache from the broadcast (see _shared_prefill).
-            shared: tuple[torch.Tensor, list] | None = None
-            if memory.shape[0] == 1 and draws > 1:
-                shared = self._shared_prefill(
-                    sequences[:2, :prefix_length],
-                    None if numeric_template is None else numeric_template[:prefix_length].unsqueeze(0).expand(2, -1).unsqueeze(-1),
-                    memory)
-            for chunk_start in range(0, draws, batch_size):
-                chunk_stop = min(chunk_start + batch_size, draws)
-                rows = slice(chunk_start, chunk_stop)
-                bsz = chunk_stop - chunk_start
-                mem_chunk = memory if memory.shape[0] == 1 else memory[rows]
-
-                # dynamic prefill for this chunk seeds the static cache
-                if shared is not None:
-                    logits_pre, prefill_cache = self._expand_prefill(shared[0], shared[1], bsz)
-                else:
-                    prefix_ids = sequences[rows, :prefix_length]
-                    if numeric_template is not None:
-                        prefill_num = numeric_template[:prefix_length].unsqueeze(0).expand(bsz, -1).unsqueeze(-1)
-                    else:
-                        prefill_num = None
-                    logits_pre, prefill_cache = self.forward(
-                        prefix_ids, None, input_num=prefill_num, memory=mem_chunk, use_cache=True)
-
-                static_cache = StaticKVCache(
-                    n_layers=n_layers, batch=bsz, n_heads=n_heads, head_dim=head_dim,
-                    # the K/V's own dtype, not the logits': the head runs in fp32 (head_fp32) while the
-                    # layers write bf16 K/V under autocast, which an fp32 buffer would store at twice the memory
-                    max_len=max_len + self.decoder.prefix_len, device=device, dtype=prefill_cache[0][0][0].dtype)
-                static_cache.seed_from_dynamic(prefill_cache)
-                del prefill_cache
-
-                next_logits = logits_pre[:, -1, :]              # predicts slot `prefix_length`
-                chunk_finished = is_finished[rows].clone()      # local (bsz,) finished flags
-
-                for current_length in range(prefix_length, max_len):
-                    if (current_length - prefix_length) % early_stop_every == 0 and bool(chunk_finished.all()):
-                        break
-                    active = (~chunk_finished).nonzero(as_tuple=True)[0]
-                    if active.numel() == 0:
-                        break
-
-                    global_active = active + chunk_start
-
-                    # sample on the ACTIVE subset (eager); score from the RAW (pre-mask) distribution
-                    active_logits = next_logits.index_select(0, active)            # (n_active, vocab)
-                    original_scores = torch.log_softmax(active_logits, dim=-1)     # BEFORE top_k/p/temp
-
-                    work = active_logits
-                    if grammar is not None:
-                        # Hard grammar constraint BEFORE the top_k/temperature/top_p shaping
-                        # (mirrors the dynamic path; `original_scores` stays raw).
-                        forbidden = grammar.forbidden(
-                            sequences[global_active, :current_length],
-                            remaining=max_len - current_length)
-                        work = work.masked_fill(forbidden, -float('inf'))
-                    if top_k > 0:
-                        top_k_val = min(top_k, work.size(-1))
-                        ignore = work < torch.topk(work, top_k_val, dim=1)[0][..., -1, None]
-                        work = work.masked_fill(ignore, -float('inf'))
-                    if temperature != 1.0:
-                        work = work / temperature
-                    if top_p < 1.0:
-                        sorted_logits, sorted_indices = torch.sort(work, descending=True)
-                        cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
-                        sorted_to_remove = cumulative_probs > top_p
-                        sorted_to_remove[..., 1:] = sorted_to_remove[..., :-1].clone()
-                        sorted_to_remove[..., 0] = 0
-                        indices_to_remove = sorted_to_remove.scatter(1, sorted_indices, sorted_to_remove)
-                        work = work.masked_fill(indices_to_remove, -float('inf'))
-
-                    probs = torch.softmax(work, dim=-1)
-                    sampled = torch.multinomial(probs, num_samples=1).squeeze(-1)   # (n_active,)
-
-                    sequences[global_active, current_length] = sampled
-                    scores[global_active] += torch.gather(original_scores, 1, sampled.unsqueeze(-1)).squeeze(-1)
-                    chunk_finished[active] |= (sampled == eos_token)
-
-                    if current_length == max_len - 1:
-                        break  # last slot filled; no further forward needed
-
-                    # full-width static forward of the just-written token (finished rows feed <pad>, K/V
-                    # written but never read -- masked out of `active` next step)
-                    token_full = sequences[rows, current_length].unsqueeze(-1)   # (bsz, 1)
-                    if numeric_template is not None:
-                        num_step = numeric_template[current_length].expand(bsz).reshape(bsz, 1, 1)
-                    else:
-                        num_step = None
-
-                    logits_full = self.forward_static(token_full, num_step, mem_chunk, static_cache,
-                                                      position=current_length)
-                    next_logits = logits_full[:, -1, :]
-
-                is_finished[rows] = chunk_finished
-                del static_cache
-
-                # spill-guard backstop: after the FIRST chunk, fail loud if this decode's ADDED working set
-                # (peak allocated DELTA over the decode-start baseline -- the part that grew the pool) is over
-                # budget. Delta vs available, both ALLOCATED-based (not the process-global reserved pool, which
-                # a prior wide run can leave inflated -> false-fire).
-                if _guard is not None and chunk_start == 0:
-                    _added = torch.cuda.max_memory_allocated(device) - _guard[1]
-                    if _added > _VRAM_GUARD_FRACTION * _guard[0]:
-                        raise RuntimeError(
-                            f"static decode batch={bsz} added {_added / 1024**3:.1f} GB > "
-                            f"{_VRAM_GUARD_FRACTION:.0%} of {_guard[0] / 1024**3:.1f} GB available VRAM; on "
-                            f"WSL2/unified memory this spills to system RAM (~28x slower) instead of OOM. "
-                            f"Pass a smaller batch_size or static_decode=False.")
-                pbar.update(bsz)
-            pbar.close()
-
-        completed_sequences = sequences.cpu().tolist()
-        completed_scores = scores.cpu().tolist()
+        completed_sequences = sequences.tolist()
+        completed_scores = scores.tolist()
 
         if return_raw:
             return completed_sequences, completed_scores
@@ -1579,67 +1218,250 @@ class FlashANSRModel(nn.Module):
             eos_token=eos_token, verbose=verbose,
         )
 
-    def _map_ieee754_spans(self, encoded_expression: list[int]) -> tuple[list[int], list[float] | None]:
-        """Span-mapped view of an encoded expression for post-processing (contract T11).
+    def _decode_refill(
+        self,
+        sequences: torch.Tensor,
+        scores: torch.Tensor,
+        memory: torch.Tensor,
+        numeric_template: torch.Tensor | None,
+        prefix_length: int,
+        *,
+        max_len: int,
+        rows: int,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        check_every: int,
+        verbose: bool,
+    ) -> None:
+        """The row-refill loop of :meth:`_sample_top_kp_static`. Fills the host tensors ``sequences``
+        ``(draws, max_len)`` (the prompt prefix already written) and ``scores`` ``(draws,)`` in place.
 
-        Expanded ``<ieee754>`` spans collapse to ``'<constant>'`` ids so simplipy
-        validity/simplify/dedup judge the SKELETON the spans spell; the values are
-        non-None only for a sound constant carrier (see
-        :func:`flash_ansr.data.serialization.replace_ieee754_spans_with_constants`).
-        A vocabulary without span tokens takes the identity path.
-        """
-        span_ids = self._span_ids()
-        if span_ids is None or span_ids[0] not in encoded_expression:
-            return list(encoded_expression), None
-        from flash_ansr.data.serialization import replace_ieee754_spans_with_constants
-        start_id, end_id, byte_ids, constant_id = span_ids
-        return replace_ieee754_spans_with_constants(
-            list(encoded_expression), start_id=start_id, end_id=end_id,
-            byte_ids=list(byte_ids), constant_id=constant_id)
+        A step covers the leading ``width`` rows: all ``rows`` while the queue still holds draws. Once it is
+        empty, rows whose draw has ended have nothing left to do; when the rows still holding a draw fit in a
+        power of two of rows below the width (at least ``_TAIL_MIN_ROWS``), a host check moves them to the front
+        and the steps cover only those rows. Each such move at least halves the width, so there are at most
+        log2(rows / _TAIL_MIN_ROWS) + 1 of them, and together they copy at most the cache's own size.
 
-    def _span_ids(self) -> "tuple[int, int, tuple[int, ...], int] | None":
-        """``(<ieee754>, </ieee754>, the 256 byte ids in byte-value order, <constant>)`` for this
-        vocabulary, or ``None`` for a vocabulary without span tokens. Built once, read by both the
-        mapping and the realizing span readers."""
-        if not hasattr(self, '_ieee754_span_ids'):
-            from flash_ansr.utils.ieee754 import IEEE754_END_TOKEN, IEEE754_START_TOKEN, BYTE_TOKENS
-            if IEEE754_START_TOKEN in self.tokenizer:
-                self._ieee754_span_ids: tuple[int, int, tuple[int, ...], int] | None = (
-                    int(self.tokenizer[IEEE754_START_TOKEN]),
-                    int(self.tokenizer[IEEE754_END_TOKEN]),
-                    tuple(int(self.tokenizer[token]) for token in BYTE_TOKENS),
-                    int(self.tokenizer['<constant>']),
-                )
-            else:
-                self._ieee754_span_ids = None
-        return self._ieee754_span_ids
+        On CUDA the step is a graph: :class:`StepGraphs` captures each step shape (width, slots read) the second
+        time it comes up and replays it from then on. Elsewhere the step runs eagerly. Both run the same
+        ``decode_step``, which samples, records and feeds every row's token in place in the buffers below."""
+        device = memory.device
+        draws = sequences.shape[0]
+        eos_token = self.tokenizer['<eos>']
+        pad_token = self.tokenizer['<pad>']
+        per_draw = memory.shape[0] > 1      # one encoder memory per draw (batch == draws); else one for all
+        block0 = self.decoder.layers[0]
+        n_heads = block0.self_attention.n_heads
+        head_dim = block0.self_attention.head_dim
+        n_layers = len(self.decoder.layers)
 
-    def _realize_ieee754_spans(self, encoded_expression: list[int]) -> list[str] | None:
-        """The emitted expression as the model STATED it: a literal wherever it spelled a number,
-        a ``<constant>`` wherever it masked one. ``None`` for a malformed carrier.
+        prefix_ids = sequences[:1, :prefix_length].to(device)
+        prefix_num = None if numeric_template is None else numeric_template[:prefix_length].view(1, -1, 1)
 
-        This is the one representation post-processing and refinement should both read. simplipy
-        cannot parse raw byte tokens, which is why spans have to be rewritten at all -- but it reads
-        ``2.0`` perfectly well, so rewriting them to ``<constant>`` (and thereby deleting the model's
-        prediction) was never necessary. A vocabulary without span tokens takes the identity path.
-        """
-        from flash_ansr.data.serialization import map_ieee754_spans, realize_slot_values
+        def prefill(draw_ids: torch.Tensor) -> tuple[torch.Tensor, list]:
+            """The next-token logits after the prefix and the prefix's K/V: for the draws' own memories, or (batch
+            1) for the one memory every draw shares."""
+            mem = memory[draw_ids] if per_draw else memory
+            n = mem.shape[0]
+            logits, past = self.forward(
+                prefix_ids.expand(n, -1), None, memory=mem, use_cache=True,
+                input_num=None if prefix_num is None else prefix_num.expand(n, -1, -1))
+            return logits[:, -1, :], past
 
-        span_ids = self._span_ids()
-        if span_ids is None or span_ids[0] not in encoded_expression:
-            return self.tokenizer.decode_expression(list(encoded_expression))
-        start_id, end_id, byte_ids, constant_id = span_ids
-        mapping = map_ieee754_spans(list(encoded_expression), start_id=start_id, end_id=end_id,
-                                    byte_ids=list(byte_ids), constant_id=constant_id)
-        if mapping is None:
+        first_logits, first_past = prefill(torch.arange(rows, device=device))
+        kv_dtype = first_past[0][0][0].dtype   # the K/V's own dtype (bf16 under autocast), not the fp32 head's
+
+        # Runtime VRAM spill-guard (WSL2/unified memory has NO clean OOM: an over-budget batch spills to
+        # system RAM and runs ~28x slower -- measured). The auto row count is picked conservatively, so this is
+        # a BACKSTOP for an explicit oversized batch_size. Pre-flight here; after the first `check_every` steps
+        # (once the step's transients exist), if this decode's live working set climbs past
+        # _VRAM_GUARD_FRACTION of what was available, raise loudly rather than crawl. Use max_memory_ALLOCATED
+        # (live tensors), NOT reserved: the caching-allocator RESERVED pool is a process-global high-water that
+        # a PRIOR run (e.g. a wide dynamic decode) can leave inflated and never release, which would false-trip
+        # the guard on an innocent later static call. Reset the allocated peak so it reflects THIS decode.
+        guard: tuple[float, int] | None = None
+        if device.type == 'cuda':
+            try:
+                # Budget = what this process can still allocate without spilling = physical FREE + its own
+                # REUSABLE held pool (reserved - allocated). Using free alone would under-budget on a card
+                # whose allocator pool already grew; using total would over-budget on a SHARED card.
+                free0 = torch.cuda.mem_get_info(device)[0]
+                alloc0 = torch.cuda.memory_allocated(device)
+                avail = free0 + (torch.cuda.memory_reserved(device) - alloc0)
+                # Pre-flight: reject a grossly oversized row count BEFORE allocating the cache. Per row: the
+                # cache's own slots (max_len self-attention K/V, plus the cross-attention K/V of a per-draw
+                # memory) in the K/V's dtype, padded by _GUARD_OVERHEAD (LARGER than the cap's 1.6 -> an
+                # independent backstop) for the step's transients.
+                slots = max_len + (memory.shape[1] if per_draw else 0)
+                per_row = 2 * n_layers * n_heads * head_dim * slots * first_past[0][0][0].element_size() * _GUARD_OVERHEAD
+                if rows * per_row > _VRAM_GUARD_FRACTION * avail:
+                    raise RuntimeError(
+                        f"static decode batch={rows} projected {rows * per_row / 1024**3:.1f} GB > "
+                        f"{_VRAM_GUARD_FRACTION:.0%} of {avail / 1024**3:.1f} GB available VRAM; reduce "
+                        f"batch_size or set static_decode=False (WSL2 would spill to system RAM, ~28x slower).")
+                torch.cuda.reset_peak_memory_stats(device)
+                guard = (avail, alloc0)
+            except RuntimeError:
+                raise
+            except Exception:
+                guard = None
+
+        cache = StaticKVCache(
+            n_layers=n_layers, batch=rows, n_heads=n_heads, head_dim=head_dim, max_len=max_len, device=device,
+            dtype=kv_dtype, cross_per_row=per_draw)
+        # Every row takes its first draw now: draws [0, rows). A row only ever writes at slots >= prefix_length,
+        # so with one shared memory the prefix K/V seeded here serve every later draw of the row as well.
+        all_rows = torch.arange(rows, device=device)
+        cache.seed_rows(all_rows, first_past)
+        del first_past
+        shared_logits = None if per_draw else first_logits
+
+        # Device state, one entry per row, in buffers that stay put for the whole call (a step graph reads and
+        # writes them in place). Column max_len of `row_tokens` takes the writes of rows whose draw has ended, so
+        # they never touch a token.
+        next_logits = first_logits.expand(rows, -1).clone()
+        row_tokens = torch.full((rows, max_len + 1), pad_token, dtype=torch.long, device=device)
+        row_tokens[:, :prefix_length] = prefix_ids
+        position = torch.full((rows,), prefix_length, dtype=torch.long, device=device)  # slot of the next token
+        row_score = torch.zeros(rows, dtype=torch.float, device=device)
+        ended = torch.zeros(rows, dtype=torch.bool, device=device)     # the row's draw has ended
+
+        # The numeric channel past the prefix is NaN (no number) unless the caller's input_num runs past its tokens.
+        # A NaN position adds an exactly-zero numeric embedding (forward_static zeroes it), so then it is skipped.
+        step_numeric = numeric_template
+        if numeric_template is not None and bool(torch.isnan(numeric_template[prefix_length:]).all()):
+            step_numeric = None
+
+        def decode_step(width: int, live_slots: int) -> None:
+            """One step of the leading `width` rows: sample each row's next token from `next_logits`, record it and
+            its RAW (pre-shaping) log-probability, and feed it, which writes the next logits back into
+            `next_logits`. Self-attention reads the slots [0, live_slots). Device work only: no host sync."""
+            logits = next_logits[:width]
+            pos = position[:width]
+            done = ended[:width]
+            original_scores = torch.log_softmax(logits, dim=-1)
+            work = shape_logits(logits, top_k, top_p, temperature)
+            # Gumbel-max: argmax_j (work_j + G_j), G_j = -log(-log U_j), U_j ~ U[0, 1) i.i.d., is token j with
+            # probability softmax(work)_j. U = 0 gives G = -inf, which never wins, so a masked token (-inf) cannot.
+            sampled = (work - torch.rand_like(work).log_().neg_().log_()).argmax(dim=-1)
+
+            live = ~done
+            sampled = torch.where(live, sampled, pad_token)
+            row_tokens[:width].scatter_(1, torch.where(live, pos, max_len).unsqueeze(1), sampled.unsqueeze(1))
+            row_score[:width] += torch.where(live, original_scores.gather(1, sampled.unsqueeze(1)).squeeze(1), 0.0)
+            done |= (sampled == eos_token) | (pos == max_len - 1)
+
+            # Feed every row's token at its slot. A row whose draw has ended computes a step nobody reads; its slot
+            # stays below max_len.
+            step_position = pos.clamp(max=max_len - 1)
+            logits_full = self.forward_static(
+                sampled.unsqueeze(1), None if step_numeric is None else step_numeric[step_position].view(-1, 1, 1),
+                memory, cache, step_position, live_slots)
+            logits.copy_(logits_full[:, -1, :])
+            pos += live
+
+        run_step = StepGraphs(decode_step) if device.type == 'cuda' else decode_step
+
+        # Host state: the draw each row holds (-1: none) and the step at which it took it.
+        row_draw = np.arange(rows)
+        row_start = np.zeros(rows, dtype=np.int64)
+        next_draw = rows
+        width = rows
+
+        pbar = tqdm(total=draws, disable=not verbose, desc="Generating tokens (static)", smoothing=0.0)
+        step = 0
+        live_from = 0
+        while True:
+            if step % check_every == 0:
+                ended_host = ended[:width].cpu().numpy()   # the one device sync of a check
+                finished = np.flatnonzero(ended_host & (row_draw[:width] >= 0))
+                if finished.size:
+                    finished_rows = torch.from_numpy(finished).to(device)
+                    finished_draws = torch.from_numpy(row_draw[finished])
+                    sequences[finished_draws] = row_tokens[finished_rows, :max_len].cpu()
+                    scores[finished_draws] = row_score[finished_rows].cpu()
+                    row_draw[finished] = -1
+                    pbar.update(finished.size)
+                free = np.flatnonzero(ended_host)[:draws - next_draw]
+                if free.size:
+                    refill = torch.from_numpy(free).to(device)
+                    if per_draw:
+                        new_logits, new_past = prefill(torch.arange(next_draw, next_draw + free.size, device=device))
+                        cache.seed_rows(refill, new_past)
+                    else:
+                        new_logits = shared_logits
+                    next_logits[refill] = new_logits
+                    row_tokens[refill, prefix_length:] = pad_token
+                    position[refill] = prefix_length
+                    row_score[refill] = 0.0
+                    ended[refill] = False
+                    row_draw[free] = np.arange(next_draw, next_draw + free.size)
+                    row_start[free] = step
+                    next_draw += free.size
+                holding = np.flatnonzero(row_draw[:width] >= 0)
+                if not holding.size:
+                    break
+                # A row that took its draw at step s is at slot prefix_length + (step - s) at this step, or has
+                # ended: the earliest start bounds every live row's position until the next check.
+                live_from = int(row_start[holding].min())
+                narrow = max(_TAIL_MIN_ROWS, 1 << (holding.size - 1).bit_length())
+                if next_draw == draws and narrow < width:
+                    # The queue is empty, so no row takes a draw again: move the rows still holding one to the front
+                    # (their K/V up to the furthest slot written, their tokens, positions, scores and next logits)
+                    # and step only the leading `narrow` rows. The rows after them hold no draw; marking them ended
+                    # keeps `ended` true of every row without one (else a stale copy of a moved row decodes on).
+                    keep = torch.from_numpy(holding).to(device)
+                    cache.compact(keep, slots=min(max_len, prefix_length + step - live_from))
+                    for buf in (next_logits, row_tokens, position, row_score, ended):
+                        buf[:holding.size] = buf[keep]
+                    ended[holding.size:narrow] = True
+                    row_draw[:holding.size] = row_draw[holding]
+                    row_draw[holding.size:] = -1
+                    row_start[:holding.size] = row_start[holding]
+                    width = narrow
+                if guard is not None and step == check_every:
+                    # spill-guard backstop: fail loud if this decode's ADDED working set (peak allocated DELTA over
+                    # the decode-start baseline -- the part that grew the pool) is over budget. Delta vs available,
+                    # both ALLOCATED-based (not the process-global reserved pool, which a prior wide run can leave
+                    # inflated -> false-fire).
+                    added = torch.cuda.max_memory_allocated(device) - guard[1]
+                    if added > _VRAM_GUARD_FRACTION * guard[0]:
+                        raise RuntimeError(
+                            f"static decode batch={rows} added {added / 1024**3:.1f} GB > "
+                            f"{_VRAM_GUARD_FRACTION:.0%} of {guard[0] / 1024**3:.1f} GB available VRAM; on "
+                            f"WSL2/unified memory this spills to system RAM (~28x slower) instead of OOM. "
+                            f"Pass a smaller batch_size or static_decode=False.")
+
+            # Self-attention reads the slots up to the furthest row's position, rounded up to a multiple of
+            # _LIVE_SLOT_BUCKET slots -- of more at fewer than _LIVE_BUCKET_ROWS rows, where extra slots cost little
+            # and fewer step shapes mean fewer graphs to capture.
+            bucket = _LIVE_SLOT_BUCKET * max(1, _LIVE_BUCKET_ROWS // width)
+            live_slots = min(max_len, -(-(prefix_length + step - live_from + 1) // bucket) * bucket)
+            run_step(width, live_slots)
+            step += 1
+        pbar.close()
+
+    def _realize_emission(self, encoded_expression: list[int]) -> list[str] | None:
+        """The emitted expression as the model STATED it; ``None`` for a malformed number. Every ``<n>`` /
+        ``<frac> <p> <q>`` becomes the SimpliPy numeral it states (``2``, ``3/2``) and ``<constant>`` stays a
+        free parameter (:meth:`_realize_numerals`)."""
+        return self._realize_numerals(encoded_expression)
+
+    def _realize_numerals(self, encoded_expression: list[int]) -> list[str] | None:
+        """Integer-fraction format: spelled numbers become SimpliPy numerals, then the expression decode's own
+        filter applies (special tokens dropped unless they are expression content). ``None`` when a number is
+        malformed: an integer token, or ``<frac>`` without two integers in lowest terms (2 <= q <= 100), is
+        never what training wrote, so the beam is not a candidate."""
+        from flash_ansr.utils.numerals import realize_numbers
+
+        tokens = [self.tokenizer.idx2token[int(index)] for index in encoded_expression]
+        realized = realize_numbers(tokens)
+        if realized is None:
             return None
-        mapped, values = mapping
-        try:
-            return realize_slot_values(self.tokenizer.decode_expression(mapped), values)
-        except ValueError:
-            # decode dropped or added a token, so the slots no longer line up: refuse rather than
-            # attach one site's prediction to another.
-            return None
+        specials = set(self.tokenizer.special_tokens)
+        keep = set(self.tokenizer.EXPRESSION_SPECIAL_TOKENS)
+        return [token for token in realized if token not in specials or token in keep]
 
     def _postprocess_sampled(
         self,
@@ -1678,19 +1500,15 @@ class FlashANSRModel(nn.Module):
             except (ValueError, IndexError):
                 continue
 
-            # v24 emissions carry expanded <ieee754> spans that simplipy validity rejects
-            # as raw tokens: judge validity/simplify/dedup on the span-MAPPED skeleton,
-            # and emit the ORIGINAL sequence for sound carriers so the constants survive
-            # to the refiner's verbatim init (contract T11).
-            # THE KEY MAY BE LOSSY, THE PAYLOAD MAY NOT (owner ruling 2026-09-12). The canonical
-            # form below is a DEDUP KEY and nothing else; the sequence handed on is always the one
-            # the model emitted. Conflating the two is what silently rewrote a `<mask_fittable>`
-            # emission -- a bare `<constant>` beside a spelled span -- into an all-masked skeleton,
-            # deleting the predicted exponent on 72 % of valid candidates.
+            # Validity, simplification and dedup judge the REALIZED expression (numbers as the
+            # numerals they spell); the sequence handed on is always the one the model emitted.
+            # THE KEY MAY BE LOSSY, THE PAYLOAD MAY NOT: the canonical
+            # form below is a DEDUP KEY and nothing else, so a spelled exponent beside a bare
+            # `<constant>` reaches the refiner as spelled.
             raw_expression = list(encoded_expression)
-            realized = self._realize_ieee754_spans(encoded_expression)
+            realized = self._realize_emission(encoded_expression)
             if realized is None:
-                continue                       # malformed span carrier: not a candidate
+                continue                       # malformed number: not a candidate
             # Integer-factor sugar states a KNOWN number: `mult4` is `* 4`, never `* <constant>`.
             expression = cast(list[str], self.tokenizer.constantify_expression(realized, exact=True))
 
@@ -1755,7 +1573,7 @@ class FlashANSRModel(nn.Module):
                 enc, _before, _after = self.tokenizer.extract_expression_from_beam(seq)
             except (ValueError, IndexError):
                 continue
-            realized = self._realize_ieee754_spans(enc)
+            realized = self._realize_emission(enc)
             if realized is None:
                 continue
             expression = cast(list[str], self.tokenizer.constantify_expression(realized, exact=True))

@@ -3,8 +3,8 @@ ranking.
 
 The ceiling of the fitting stage. ``method: oracle`` replaces the decoder by the ground-truth expression
 the harness hands over with the problem (``OracleConfig(expression=...)``), serialized the way the prior
-sampler serializes a draw -- the model's emission format under the fittable flag: every fittable literal
-is a ``<constant>`` placeholder, a structural literal (pow exponent, rootn index) stays spelled. The
+sampler serializes a draw -- the model's output format: every fittable literal is a ``<constant>``
+placeholder, a structural literal (pow exponent, rootn index) stays spelled. The
 refiner then fits the placeholders exactly as it fits a decoded candidate's, and its restarts are the
 oracle's budget. What it measures: how often fitting alone recovers a law whose structure is known.
 

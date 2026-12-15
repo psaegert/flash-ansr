@@ -42,7 +42,7 @@ import math
 import pickle
 import time
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -52,14 +52,16 @@ from symbolic_data.token_ops import apply_variable_mapping, normalize_expression
 from flash_ansr.hybrid.bridge import data_fingerprint, evaluate_prefix, literal_value, prefix_to_julia
 from flash_ansr.hybrid.candidates import pick_prediction, pysr_candidates, refine_settings, score_key
 from flash_ansr.inference import RESULT_FORMAT_VERSION, Candidate, CandidateLedger, FitResult
+from flash_ansr.removed import refuse_removed
 from flash_ansr.scoring import RankingConfig
 from flash_ansr.hybrid.clock import ClockState
 from flash_ansr.hybrid.pysr_model import PySRSettings, run_pysr, warmup
+from flash_ansr.utils.generation import REMOVED_SAMPLING_KEYS
 
 __all__ = ["HybridConfig", "HybridRegressor"]
 
 
-#: The r* = 0.5 pairing (owner ruling 2026-09-23): each Flash-ANSR draw count with the PySR iteration count whose
+#: The r* = 0.5 pairing: each Flash-ANSR draw count with the PySR iteration count whose
 #: times on the reference machine are nearest in log space, so both stages take half of the hybrid's time. Measured
 #: for Flash-ANSR T8-20M; re-checked 2026-09-26 against the measured times, every pair is the nearest (512 draws sits
 #: between 16 and 32 iterations, equally near both).
@@ -90,7 +92,7 @@ class HybridConfig:
     and of the added candidates' pricing that PySR's share pays besides the search.
     ``first_chunk`` / ``min_chunk``: the generation chunk sizes; ``pysr_niterations_ceiling``: PySR's
     iteration cap (the clock stops it first); ``min_search_s``: below this search time PySR is not
-    run. ``emission``: the emission format Flash-ANSR generates in. ``pysr``: PySR's own knobs."""
+    run. ``pysr``: PySR's own knobs."""
 
     budget_s: float | None = None
     ratio: float | None = None
@@ -109,10 +111,12 @@ class HybridConfig:
     min_chunk: int = 16
     pysr_niterations_ceiling: int = 1_000_000
     min_search_s: float = 0.5
-    emission: str = "fittable"
     pysr: PySRSettings = field(default_factory=PySRSettings)
+    #: Removed (see :mod:`flash_ansr.removed`): refused by name when set, ignored when ``None``.
+    emission: InitVar[Any] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, emission: Any = None) -> None:
+        refuse_removed({"emission": emission}, {"emission": REMOVED_SAMPLING_KEYS["emission"]}, where="HybridConfig")
         if all(v is None for v in (self.draws, self.niterations, self.budget_s, self.ratio)):
             # the default: the method by its work at r* = 0.5, every rung of the ladder served
             self.draws = DEFAULT_DRAWS
@@ -214,10 +218,6 @@ class HybridRegressor:
         self._prepared = True
         if self.snapshot_dir is not None:
             self.snapshot_dir.mkdir(parents=True, exist_ok=True)
-        # The emission format is the decoder's sampling policy (flash-ansr 0.17): set once, here.
-        generation = getattr(self.model, "generation_config", None)
-        if generation is not None and hasattr(generation, "emission"):
-            generation.emission = self.config.emission
         cfg = self.config
         searches = int(cfg.niterations or 0) > 0 if cfg.mode == "knobs" else self.pysr_seconds(float(cfg.ratio or 0.0)) > 0
         if searches and cfg.pysr.warmup:

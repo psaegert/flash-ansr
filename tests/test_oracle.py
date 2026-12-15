@@ -9,7 +9,6 @@ from flash_ansr import FlashANSR, FlashANSRModel, OracleConfig, Tokenizer
 from flash_ansr.oracle import oracle_beams
 from flash_ansr.scoring import RankingError
 from flash_ansr.utils.generation import create_generation_config
-from flash_ansr.utils.ieee754 import IEEE754_END_TOKEN, IEEE754_START_TOKEN
 from flash_ansr.utils.paths import get_path
 
 # 2.5 * x1^2 + sin(x2): one fittable literal (2.5), one structural one (the exponent 2)
@@ -24,20 +23,6 @@ def engine() -> SimpliPyEngine:
 @pytest.fixture(scope="module")
 def tokenizer() -> Tokenizer:
     return Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
-
-
-def _spans(tokens):
-    """The float64 values of the ieee754 spans in a token list (8 byte tokens, big-endian)."""
-    import struct
-    values, i = [], 0
-    while i < len(tokens):
-        if tokens[i] == IEEE754_START_TOKEN:
-            j = tokens.index(IEEE754_END_TOKEN, i)
-            raw = bytes(int(token[2:4], 16) for token in tokens[i + 1:j])
-            values.append(struct.unpack(">d", raw)[0])
-            i = j
-        i += 1
-    return values
 
 
 class TestConfig:
@@ -56,8 +41,8 @@ class TestBeams:
         tokens = [tokenizer.idx2token[i] for i in beams[0]]
         # the fittable literal travels as the <constant> placeholder the refiner fits ...
         assert tokens.count("<constant>") == 1 and "2.5" not in tokens
-        # ... the structural exponent stays spelled: one ieee754 span holding exactly 2
-        assert _spans(tokens) == [2.0]
+        # ... the structural exponent stays spelled: the integer token <2>, and no other number
+        assert [token for token in tokens if token.startswith("<") and token[1:-1].isdigit()] == ["<2>"]
 
     def test_a_ground_truth_the_vocabulary_cannot_spell_is_no_candidate(self, engine, tokenizer):
         assert oracle_beams(["+", "x999", "1.5"], engine=engine, tokenizer=tokenizer) == ([], [], [], [])

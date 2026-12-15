@@ -193,14 +193,13 @@ def fit_sort_key(fit: tuple) -> tuple[bool, float]:
 
 RefineScope = Literal['placeholders', 'fittable', 'all']
 
-#: Which literals of a candidate the refiner is allowed to move (owner ruling 2026-09-02): the
+#: Which literals of a candidate the refiner is allowed to move: the
 #: model PREDICTS the typed literals (pow exponents, rootn indices -- the ones whose value fixes
 #: the DOMAIN, not the magnitude) and the refiner fits the rest. ``'fittable'`` is that doctrine:
 #: every ``<constant>`` slot plus every spelled literal simplipy's ``mask_fittable`` policy would
 #: abstract; typed literals stay verbatim. ``'placeholders'`` fits ONLY the slots (every spelled
-#: literal is verbatim, typed or not); ``'all'`` frees every literal including the typed ones --
-#: the old behaviour, made coherent (it used to free digit-only spellings: ``2`` but not ``-2``,
-#: ``2.5`` or ``3/2``).
+#: literal is verbatim, typed or not); ``'all'`` frees every literal including the typed ones,
+#: whatever their spelling (``2``, ``-2``, ``2.5`` and ``3/2`` alike).
 DEFAULT_REFINE_SCOPE: RefineScope = 'fittable'
 
 

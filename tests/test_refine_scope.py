@@ -1,4 +1,4 @@
-"""Predict-vs-refine doctrine (owner ruling 2026-09-02): which literals the refiner may move.
+"""Predict-vs-refine doctrine: which literals the refiner may move.
 
 The model PREDICTS the typed literals (pow exponents, rootn indices) and the refiner fits the
 rest. ``refinement_slots`` is the one slot definition the refiner and the p0 seeding share.
@@ -12,7 +12,7 @@ from flash_ansr.refine import Refiner, refinement_slots, literal_value, DEFAULT_
 
 @pytest.fixture(scope="module")
 def engine() -> SimpliPyEngine:
-    return SimpliPyEngine.load('acj-4-llm_0.15', install=True)
+    return SimpliPyEngine.load('acj-4-llm_0.16', install=True)
 
 
 def test_default_scope_is_fittable() -> None:

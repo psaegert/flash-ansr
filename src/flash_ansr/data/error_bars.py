@@ -1,4 +1,4 @@
-"""Error bars on x and y (owner 2026-12-05; design/T8.3_NOISE_AND_ERROR_BARS.md).
+"""Error bars on x and y (design/T8.3_NOISE_AND_ERROR_BARS.md).
 
 A bar is the exact 68.27 % central interval for a coordinate's TRUE value given its observation,
 ``[v_obs - lower, v_obs + upper]``, so a skewed noise gives asymmetric bars. symbolic-data's structure x shape noise

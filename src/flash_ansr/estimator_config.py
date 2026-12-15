@@ -1,7 +1,7 @@
 """The estimator's policy, in three config objects (plus the generation config in
 :mod:`flash_ansr.utils.generation` and the :class:`~flash_ansr.scoring.RankingConfig`).
 
-The rule (owner design 2026-09-14): the constructor describes the ESTIMATOR, a call to ``fit``
+The rule: the constructor describes the ESTIMATOR, a call to ``fit``
 describes the PROBLEM and the QUESTION. Anything that would stay the same across a thousand
 problems is policy and lives here; anything that changes with the data at hand is an argument of
 ``fit``. Each object validates at construction so a typo cannot lie dormant, and each accepts a
@@ -125,6 +125,13 @@ def native_bf16(device: str) -> bool:
     return major >= 8
 
 
+#: Compute options that no longer exist, each with what to do instead. A mapping that still names one is refused by
+#: name rather than as an unknown key.
+REMOVED_COMPUTE_KEYS: dict[str, str] = {
+    "fused_qk_norm": "no released model has QK-norm layers, so there is nothing to fuse. Drop the key.",
+}
+
+
 @dataclass(frozen=True)
 class ComputeConfig:
     """Where and how wide the estimator runs: the torch ``device`` of the transformer, the refiner's
@@ -136,7 +143,7 @@ class ComputeConfig:
     ``'auto'`` (default) = bf16 autocast on a CUDA device with native bf16 (compute capability >= 8.0),
     else fp32; ``'bf16'`` demands it (an error where it is not native); ``'fp32'`` keeps full
     precision, e.g. to reproduce results drawn before 0.20. The model is trained under bf16 autocast,
-    so bf16 is its training numerics (owner 2026-11-19: "Inference should run in bf16"). Pools drawn
+    so bf16 is its training numerics, and inference runs in bf16 by default. Pools drawn
     in different precisions are different protocols and must not be mixed in one comparison."""
 
     device: str = 'cpu'
@@ -174,6 +181,8 @@ class ComputeConfig:
         if isinstance(payload, ComputeConfig):
             return payload
         payload = dict(payload)
+        for key in sorted(set(payload) & set(REMOVED_COMPUTE_KEYS)):
+            raise ValueError(f"compute.{key} was removed: {REMOVED_COMPUTE_KEYS[key]}")
         unknown = sorted(set(payload) - {f.name for f in fields(cls)})
         if unknown:
             raise ValueError(f"unknown ComputeConfig keys: {unknown}; known: {[f.name for f in fields(cls)]}")

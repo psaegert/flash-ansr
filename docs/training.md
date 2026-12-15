@@ -39,19 +39,14 @@ padding: 'zero'
 
 ### Absent inputs and missing values
 
-Every input number reaches the encoder as its IEEE-754 bits. A model built with `encoder_absent_inputs: zero`
-(model.yaml) reads a number it is *not* given as all of its bits at 0 and a known number as all of its bits at +-1,
-so "not given" has one spelling: an unused column, an absent error bar and a missing value alike. The default,
-`nan_bits`, is the encoding of the models trained before this option (unused columns as 0.0, absent bars through
-NaN's bit pattern).
-
-The dataset writes absent inputs to match, and the trainer refuses a model and data that disagree:
+Every input number reaches the encoder as its IEEE-754 bits. The encoder reads a number it is *not* given as all of
+its bits at 0 and a known number as all of its bits at +-1, so "not given" has one spelling: an unused column, an
+absent error bar and a missing value alike. The dataset writes every such input as NaN. Missing values are an
+optional prior of the training data:
 
 ```yaml
 # dataset_train.yaml
-padding: 'zero'
-absent_inputs: 'zero'       # every input the encoder is not given is NaN (default: nan_bits)
-missing_values:             # optional; needs absent_inputs: zero. Every key is required.
+missing_values:             # optional. Every key is required.
   p_instance: 0.25          # probability that an instance has missing values
   rate_min: 0.01            # its rate r is log-uniform on [rate_min, rate_max]
   rate_max: 0.4             # each shown column loses each value with probability ~ U(0, 2 r)
@@ -133,7 +128,6 @@ optimizer:
     lr: 1                  # multiplied by lr_schedule
     weight_decay: 0.1      # AdaMuon: the hidden weight matrices
     adam_weight_decay: 0.01  # AdamW side: lookup tables, learned constants, the heads' final projections
-    input_projections: adamuon  # the role rule (below); required for a fresh run
     betas: [0.9, 0.95]     # the AdamW side
     momentum: 0.95         # AdaMuon's coefficient for both of its moments
     nesterov: true
@@ -158,11 +152,8 @@ The rule covers the layers that read the raw numeric input too: the encoder's pr
 support rows and the decoder's projection of numeric tokens. Both are dense maps over an
 always-active bit vector, not lookup tables. On AdamW, a run of coherent sign-like steps there
 shifts every instance's encoding alike and can erase what the encoding says about the data.
-Models trained before the rule kept them on AdamW; `input_projections: adamw` in the optimizer
-block reproduces that (it is the default, so old configs and checkpoints resume unchanged), and
-a fresh run must set `input_projections: adamuon` (the trainer refuses otherwise, as for the
-other `FRESH_RUN_TRAIN_SETTINGS`). `regroup_adamuon_state` carries a checkpoint's optimizer state
-from one grouping to the other: unmoved tensors keep their moments, moved ones start fresh.
+Models trained before the rule kept them on AdamW; flash-ansr 0.20.2 is the last release that
+builds that grouping, and the optimizer block's `input_projections` refuses any value but `adamuon`.
 
 `module_grad_norms: true` logs the gradient norm of every module before clipping, every step, as
 `grad_norm/<module>` (the module path cut to `module_grad_norm_depth` components, default 3, so
@@ -187,21 +178,49 @@ long before it costs loss.
 - The trainer infers the global step from `training_state.pt` or the folder name (`checkpoint_<step>`). If you renamed the folder or the metadata is missing, supply `--resume-step <step>` to realign the optimizer and LR schedule.
 - The run keeps training until the target `steps` from the config are reached, so keep that value consistent when resuming.
 
+### Several GPUs on one node
+`flash_ansr train` runs data-parallel when `torchrun` starts it, one process per GPU (NCCL; gloo on the CPU):
+```bash
+torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
+-c "./configs/my_model/train.yaml" \
+-o "./models/ansr-models/my_model" \
+-v \
+-ci 250000 \
+-vi 10000
+```
+`NPROC_PER_NODE=4 ./scripts/train.sh <config>` does the same.
+
+- `batch_size` stays the global batch. Each of the N ranks draws `batch_size / N` examples per step from its own data
+  stream; `-w/--num_workers` is the worker count of each rank's stream. No stream is seeded: every worker is its own
+  process and draws every problem from a generator it creates from fresh OS entropy, so the workers of a rank, and the
+  ranks, draw independent problems.
+- Every rank holds the whole model and optimizer state. DistributedDataParallel averages the gradients (in fp32), and
+  each loss is normalized by its count over all ranks (supervised tokens; valid points for the outlier loss), so N
+  ranks take the step one process takes at the whole batch, up to the order of summation. AdaMuon splits each
+  shape's Newton-Schulz stack over the ranks and gathers the results.
+- Rank r re-seeds torch with its initial seed + r once DDP has broadcast the weights, so each rank draws its own
+  dropout masks and pre-encoder noise.
+- The logged values describe the global batch. Rank 0 logs to W&B, prints and writes the checkpoints, which have the
+  single-process format: a checkpoint resumes at any number of ranks with the same `batch_size`, and a resume at
+  another global batch is refused (`training_state.pt` records it). A checkpoint holds no stream state, so a resumed
+  run draws new streams, as a single-process resume does.
+- At its own world size a checkpoint resumes bit for bit. At another, the run continues from the same state, and each
+  step then sums in the new world size's order. Under AdaMuon that can part the trajectories at the scale of the
+  learning rate: it orthogonalizes sign(momentum), and an entry at rounding level can change sign.
+- Validation splits `val_size` evenly over the ranks: each rank draws its share from its own stream, and the ranks
+  add their sums and counts.
+- Refused by name: a `batch_size` that does not split evenly over the ranks, `gradient_accumulation_steps` other than
+  1, a pre-compiled dataset, which would give every rank the same batches, and a finite catalog (a frozen or
+  declarative set), which every stream worker enumerates from its first entry.
+- With `compile_mode`, the wrapped training forward is compiled. CUDA graphs (`reduce-overhead`) and DDP's gradient
+  communication can conflict; if they do, use `max-autotune-no-cudagraphs`.
+
 ## Data loader/runtime tips
 - `FlashANSRDataset` wraps a `ProblemSource` and uses multiprocessing; call `dataset.shutdown()` if you exit to minimize chances of hanging processes.
 - Training uses [automatic mixed precision (AMP)](https://docs.pytorch.org/docs/stable/amp.html) and [torch.compile](https://huggingface.co/docs/transformers/en/perf_torch_compile)
 
 ## Adding a new config
-- Start from `configs/v24-template/` for the tokenizer, or copy a full run bundle (e.g. `configs/v25.0-T8.1-20M/`).
-- A fresh run (no `--resume-from`) refuses a model built without the fixes in
-  `flash_ansr.model.flash_ansr_model.FRESH_RUN_SETTINGS`: `encoder_mask_query_norms: true`,
-  `sanitize_input_num: true`, `head_fp32: true` and `pre_encoder_bits: 64` in `model.yaml`. Their code defaults
-  stay legacy so that older checkpoints load unchanged, which is why a copied config must state them. To
-  reproduce a legacy setting on purpose (a control arm), name the key in the trainer config with the reason:
-    ```yaml
-    legacy_model_settings:
-      encoder_mask_query_norms: "control arm: the v25.0-T8 encoder"
-    ```
+- Copy a full run bundle (e.g. `configs/v25.0-T8.3-120M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
 - Update paths and tokenizer/operator choices; ensure special prompt tokens exist before enabling prompt features.
 - Prefer cloning configs instead of mutating in-place to keep saved YAMLs portable.
 

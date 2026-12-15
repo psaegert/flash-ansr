@@ -1,60 +1,103 @@
-"""The constants-format check at tokenizer construction.
+"""The constants-format check at tokenizer construction and at load.
 
-Byte tokens are two hex digits, so a vocabulary built for a different constants format
-shares NO content token with this one. Without an explicit check that mismatch surfaces far
-downstream, one out-of-vocabulary token at a time. Two mechanisms, because a configuration
-may or may not declare its format: a declaration is compared directly, and a configuration
-that declares nothing is recognised by its alphabet.
+This build serves one constants format, ``uint_frac_masked``. A vocabulary of the removed IEEE-754 format is
+refused by name -- by its declared ``constants_format`` or, for a vocabulary that declares nothing (one stored
+beside a checkpoint), by its ``<ieee754>`` span opener -- and the message names the release that runs it.
 """
 import copy
-import re
 
 import pytest
 
 from flash_ansr import get_path
 from flash_ansr.model.tokenizer import Tokenizer
+from flash_ansr.utils import numerals
 from flash_ansr.utils.config_io import load_config
-from flash_ansr.utils.ieee754 import BYTE_TOKENS, CONSTANTS_FORMAT, IEEE754_START_TOKEN
 
-#: Configurations this build serves, and configurations declaring a different format.
-SERVED = ("test", "v24-template", "v25.0-T1")
-FOREIGN = ("v24.0-T13", "v24.0-T14", "v24.0-T14-base",
-           "v24.0-T15", "v24.0-T15-base", "v24.0-T16")
+#: The release a refusal names.
+PIN = "flash-ansr 0.19.1 with simplipy 0.14.8"
+
+#: Configurations this build serves.
+SERVED = ("test", "v25.0-T8.3-120M")
+
+
+def _ieee_vocabulary() -> dict:
+    """The test vocabulary with the IEEE-754 format's tokens in place of the integer-fraction ones."""
+    config = copy.deepcopy(load_config(get_path("configs", "test", "tokenizer.yaml")))
+    numeral_tokens = set(numerals.NUMERAL_SPECIAL_TOKENS)
+    config["special_tokens"] = [t for t in config["special_tokens"] if t not in numeral_tokens]
+    config["special_tokens"] += ["<ieee754>", "</ieee754>", *(f"<b{value:02x}>" for value in range(256))]
+    del config["constants_format"]
+    return config
+
+
+def _declared_ieee_vocabulary() -> dict:
+    """The IEEE-754 vocabulary as the format's tokenizer configs wrote it, with the format declared."""
+    return {**_ieee_vocabulary(), "constants_format": "ieee754_bytes_f64"}
 
 
 @pytest.mark.parametrize("name", SERVED)
-def test_served_configs_carry_this_codecs_alphabet(name: str) -> None:
+def test_served_configs_carry_the_format(name: str) -> None:
     config = load_config(get_path("configs", name, "tokenizer.yaml"))
-    assert config["constants_format"] == CONSTANTS_FORMAT
+    assert config["constants_format"] == numerals.CONSTANTS_FORMAT
     tokenizer = Tokenizer.from_config(config)
-    assert all(token in tokenizer for token in BYTE_TOKENS)
-    assert "<h0>" not in tokenizer and "<b0>" not in tokenizer
+    assert tokenizer.constants_format == numerals.CONSTANTS_FORMAT
+    assert all(token in tokenizer for token in numerals.NUMERAL_SPECIAL_TOKENS)
+    assert "<ieee754>" not in tokenizer and "<b00>" not in tokenizer
 
 
-@pytest.mark.parametrize("name", FOREIGN)
-def test_foreign_format_configs_are_refused_by_name(name: str) -> None:
-    """A configuration that declares a different constants format must be refused saying so,
-    not half-work."""
-    with pytest.raises(ValueError, match="constants_format"):
-        Tokenizer.from_config(get_path("configs", name, "tokenizer.yaml"))
+def test_an_ieee_format_config_is_refused_by_name() -> None:
+    with pytest.raises(ValueError, match="constants_format='ieee754_bytes_f64'") as error:
+        Tokenizer.from_config(_declared_ieee_vocabulary())
+    assert "<ieee754>" in str(error.value) and f"T8-era models run on {PIN}" in str(error.value)
 
 
-def test_an_undeclared_foreign_vocabulary_is_caught_by_its_alphabet() -> None:
-    """A vocabulary stored alongside a checkpoint may declare no format, so the alphabet has
-    to give it away. Matched on the token it is missing rather than on the wording: the
-    contract is that the message NAMES the gap, not that it phrases it a particular way."""
-    config = load_config(get_path("configs", "v24.0-T16", "tokenizer.yaml"))
-    del config["constants_format"]
-    assert IEEE754_START_TOKEN in config["special_tokens"]
-    with pytest.raises(ValueError, match=re.escape(BYTE_TOKENS[0])):
+def test_a_model_with_an_ieee_vocabulary_is_refused_when_it_is_built() -> None:
+    """``FlashANSR.load`` builds the model from its config first, so a checkpoint of the format stops there, before
+    any weights are read."""
+    from flash_ansr import FlashANSRModel
+
+    config = load_config(get_path("configs", "v25.0-T8.3-120M", "model.yaml"))
+    config["tokenizer"] = _declared_ieee_vocabulary()
+    with pytest.raises(ValueError, match="<ieee754>") as error:
+        FlashANSRModel.from_config(config)
+    assert f"T8-era models run on {PIN}" in str(error.value)
+
+
+def test_an_undeclared_ieee_vocabulary_is_refused_by_its_span_opener() -> None:
+    with pytest.raises(ValueError, match="<ieee754>") as error:
+        Tokenizer.from_config(_ieee_vocabulary())
+    assert f"T8-era models run on {PIN}" in str(error.value)
+
+
+def test_an_ieee_vocabulary_is_refused_beside_the_numeral_tokens() -> None:
+    config = _ieee_vocabulary()
+    config["special_tokens"] += list(numerals.NUMERAL_SPECIAL_TOKENS)
+    config["constants_format"] = numerals.CONSTANTS_FORMAT
+    with pytest.raises(ValueError, match="<ieee754>"):
         Tokenizer.from_config(config)
 
 
-def test_a_vocabulary_without_spans_at_all_is_left_alone() -> None:
-    """The check is about which alphabet serializes constants, not about requiring one. A
-    vocabulary that never opens a span has no lane to be wrong about."""
-    config = copy.deepcopy(load_config(get_path("configs", "v24-template", "tokenizer.yaml")))
-    del config["constants_format"]
-    config["special_tokens"] = [t for t in config["special_tokens"]
-                                if t != IEEE754_START_TOKEN and t not in BYTE_TOKENS]
-    Tokenizer.from_config(config)
+def test_a_checkpoint_with_an_ieee_vocabulary_is_refused_at_load() -> None:
+    """``FlashANSR`` re-checks the vocabulary it was handed, so a tokenizer built from a bare token list (which
+    bypasses ``Tokenizer.from_config``) is refused too, before any compute."""
+    from types import SimpleNamespace
+
+    from flash_ansr import FlashANSR
+
+    config = _ieee_vocabulary()
+    tokenizer = Tokenizer(vocab=config["operators"] + config["variables"], special_tokens=config["special_tokens"])
+    host = SimpleNamespace(tokenizer=tokenizer, generation_config=None, flash_ansr_model=None)
+    with pytest.raises(ValueError, match="This checkpoint's vocabulary carries <ieee754>") as error:
+        FlashANSR._validate_checkpoint(host)  # type: ignore[arg-type]
+    assert PIN in str(error.value)
+
+
+def test_a_vocabulary_without_the_format_is_refused_at_load() -> None:
+    from types import SimpleNamespace
+
+    from flash_ansr import FlashANSR
+
+    tokenizer = Tokenizer(vocab=["sin", "x1"], special_tokens=["<pad>", "<bos>", "<eos>", "<constant>"])
+    host = SimpleNamespace(tokenizer=tokenizer, generation_config=None, flash_ansr_model=None)
+    with pytest.raises(ValueError, match="<frac>"):
+        FlashANSR._validate_checkpoint(host)  # type: ignore[arg-type]

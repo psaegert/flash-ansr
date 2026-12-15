@@ -1,19 +1,7 @@
-simplipy_engine: 'acj-4-llm_0.15'
+simplipy_engine: 'acj-4-llm_0.16'
 tokenizer: './tokenizer.yaml'
 
 pre_encoder_noise_scale: 0.1
-
-# v25: the numeric format, pinned explicitly rather than left to the code default (which
-# stays 32 so the frozen v24 checkpoints keep loading their own width). Everything that
-# reaches the encoder or the numeric channel is binary64 -- see flash_ansr.utils.numeric.
-pre_encoder_bits: 64
-
-# The fixes a model trained from now on carries (FRESH_RUN_SETTINGS in flash_ansr_model.py); their legacy
-# defaults exist for old checkpoints only.
-encoder_mask_query_norms: true
-sanitize_input_num: true
-head_fp32: true
-encoder_absent_inputs: zero
 
 encoder_max_n_variables: 11
 encoder_dim: 128
@@ -24,9 +12,6 @@ encoder_n_inducing_points: 32
 encoder_n_seeds: 32
 encoder_ffn_hidden_dim: 128
 encoder_dropout: 0.1
-encoder_attn_norm: 'rms_set'
-encoder_ffn_norm: 'rms_set'
-encoder_output_norm: 'rms_set'
 
 decoder_input_dim: 128
 decoder_model_dim: 128
@@ -35,12 +20,5 @@ decoder_n_layers: 4
 decoder_max_seq_len: 128
 decoder_ffn_hidden_dim: 128
 decoder_dropout: 0.1
-decoder_block_self_attn_norm: 'rms'
-decoder_block_cross_attn_norm: 'rms'
-decoder_block_ffn_norm: 'rms'
-decoder_cross_attn_kv_norm: 'rms_set'
-decoder_output_norm: 'rms'
-decoder_use_rope_self_attn: true
-decoder_use_rope_cross_attn: false
 
 use_checkpointing: false

@@ -1,6 +1,8 @@
 """Generation configuration helpers with method-specific signatures."""
 from typing import Any, Iterator, Literal, Mapping, Sequence
 
+from flash_ansr.removed import T8_ERA_PIN, refuse_removed
+
 
 def validate_simplify(value: Any) -> bool:
     """Return ``value`` if it is a valid ``simplify`` selector, else raise ``ValueError``.
@@ -8,7 +10,7 @@ def validate_simplify(value: Any) -> bool:
     ``simplify`` is a two-state switch: ``True`` canonicalizes with SimpliPy (the product
     simplifier), ``False`` leaves the decoded expression alone. It used to accept the string
     ``'sympy'`` as a third state; that path was an ablation of the product simplifier and was
-    removed (owner ruling, 2026-08-18) under the rule that ablations do not live in production
+    removed (2026-08-18) under the rule that ablations do not live in production
     code.
 
     A removed selector is REFUSED, never quietly mapped onto another one: silently answering
@@ -26,7 +28,13 @@ def validate_simplify(value: Any) -> bool:
     )
 
 
-EMISSION_MODES = ('fittable', 'skeleton', 'constants')
+#: Sampling options that were removed, refused by name when set (see :mod:`flash_ansr.removed`).
+REMOVED_SAMPLING_KEYS: dict[str, str] = {
+    "emission": ("the emission option was removed: there is one output format (every free parameter a "
+                 "<constant>, structural numbers as integer tokens), so there is nothing to select. Drop the key; "
+                 + T8_ERA_PIN),
+    "constrain_ieee754": "the decode-time grammar over <ieee754> spans was removed; " + T8_ERA_PIN,
+}
 
 
 class GenerationConfigBase(Mapping[str, Any]):
@@ -66,11 +74,7 @@ class SoftmaxSamplingConfig(GenerationConfigBase):
     """The decoder's sampling policy.
 
     ``draws`` is the number of expressions drawn from the model's distribution for a problem -- the
-    search budget (``fit(draws=)`` overrides it per call); ``emission`` the format the model is
-    directed to use: ``'fittable'`` (the application mode: typed literals spelled, every fittable
-    constant left as a placeholder for the refiner), ``'skeleton'`` (placeholders only) or
-    ``'constants'`` (the unflagged training format, constants spelled as ieee754 spans);
-    ``temperature`` / ``top_k`` / ``top_p`` / ``max_len`` / ``unique`` / ``valid_only`` /
+    search budget (``fit(draws=)`` overrides it per call); ``temperature`` / ``top_k`` / ``top_p`` / ``max_len`` / ``unique`` / ``valid_only`` /
     ``simplify`` shape the draw (``max_len=None``, the default, decodes up to the model's own
     ``decoder_max_seq_len``; a smaller value truncates longer draws, which then fail validity); ``guidance_weight`` (optional-condition models) combines the
     conditioned and the unconditioned next-token logits, ``0.0`` being the pure unconditioned decode
@@ -81,7 +85,6 @@ class SoftmaxSamplingConfig(GenerationConfigBase):
 
     __slots__ = (
         'draws',
-        'emission',
         'top_k',
         'top_p',
         'max_len',
@@ -93,12 +96,10 @@ class SoftmaxSamplingConfig(GenerationConfigBase):
         'use_cache',
         'static_decode',
         'guidance_weight',
-        'constrain_ieee754',
     )
 
     method: Literal['softmax_sampling']
     draws: int
-    emission: str
     top_k: int
     top_p: float
     max_len: int | None
@@ -110,13 +111,11 @@ class SoftmaxSamplingConfig(GenerationConfigBase):
     use_cache: bool
     static_decode: bool | None
     guidance_weight: float | None
-    constrain_ieee754: bool
 
     def __init__(
         self,
         *,
         draws: int = 1024,
-        emission: str = 'fittable',
         top_k: int = 0,
         top_p: float = 1.0,
         max_len: int | None = None,   # None = the model's decoder_max_seq_len (no truncation below the model's limit)
@@ -128,15 +127,16 @@ class SoftmaxSamplingConfig(GenerationConfigBase):
         use_cache: bool = True,   # KV cache ON by default (quality-equivalent; the inference speed win)
         static_decode: bool | None = None,   # tri-state: None=deployed default for capable models, True/False explicit
         guidance_weight: float | None = None,   # classifier-free guidance (optcond models only); None=plain conditioned decode
-        constrain_ieee754: bool = False,   # v24 grammar mask over <ieee754> spans (T6/T7)
+        **removed: Any,
     ) -> None:
+        refuse_removed(removed, REMOVED_SAMPLING_KEYS, where="softmax_sampling config")
+        unknown = sorted(set(removed) - set(REMOVED_SAMPLING_KEYS))
+        if unknown:
+            raise TypeError(f"SoftmaxSamplingConfig got unexpected keyword arguments {unknown}")
         if int(draws) < 1:
             raise ValueError(f"softmax_sampling needs draws >= 1, got {draws!r}")
-        if emission not in EMISSION_MODES:
-            raise ValueError(f"emission must be one of {EMISSION_MODES}; got {emission!r}")
         self.method = 'softmax_sampling'
         self.draws = int(draws)
-        self.emission = str(emission)
         self.top_k = top_k
         self.top_p = top_p
         self.max_len = max_len
@@ -148,13 +148,11 @@ class SoftmaxSamplingConfig(GenerationConfigBase):
         self.use_cache = use_cache
         self.static_decode = static_decode
         self.guidance_weight = guidance_weight
-        self.constrain_ieee754 = constrain_ieee754
 
     def to_kwargs(self) -> dict[str, Any]:
-        """Return the softmax-sampling keyword arguments (``draws``, ``emission``, ``top_k``, ...)."""
+        """Return the softmax-sampling keyword arguments (``draws``, ``top_k``, ...)."""
         return {
             'draws': self.draws,
-            'emission': self.emission,
             'top_k': self.top_k,
             'top_p': self.top_p,
             'max_len': self.max_len,
@@ -166,7 +164,6 @@ class SoftmaxSamplingConfig(GenerationConfigBase):
             'use_cache': self.use_cache,
             'static_decode': self.static_decode,
             'guidance_weight': self.guidance_weight,
-            'constrain_ieee754': self.constrain_ieee754,
         }
 
 

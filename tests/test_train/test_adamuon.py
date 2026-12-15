@@ -18,10 +18,8 @@ from torch.overrides import TorchFunctionMode
 from flash_ansr import get_path
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.train.optimizers import (
-    INPUT_PROJECTIONS_LEGACY, INPUT_PROJECTIONS_RULE, ROLE_CONSTANT, ROLE_EMBEDDING, ROLE_HIDDEN_MATRIX,
-    ROLE_OUTPUT_PROJECTION, ROLE_VECTOR,
+    ROLE_CONSTANT, ROLE_EMBEDDING, ROLE_HIDDEN_MATRIX, ROLE_OUTPUT_PROJECTION, ROLE_VECTOR,
     AdaMuon, adamuon_param_groups, build_optimizer, newton_schulz_orthogonalize, parameter_roles,
-    regroup_adamuon_state,
 )
 from flash_ansr.utils.config_io import load_config
 
@@ -104,7 +102,7 @@ class TestMuonBranch:
         with torch.no_grad():
             y = teacher(x) * 3.0
         model = _toy()
-        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.0, adam_weight_decay=0.0, input_projections="adamuon"), lr=2e-2)
+        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.0, adam_weight_decay=0.0), lr=2e-2)
         first = _loss(model, x, y).item()
         for _ in range(300):
             opt.zero_grad()
@@ -118,7 +116,7 @@ class TestStateRoundTrip:
         torch.manual_seed(5)
         x, y = torch.randn(16, 6), torch.randn(16, 3)
         model = _toy()
-        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.05, adam_weight_decay=0.01, input_projections="adamuon"), lr=1e-2)
+        opt = AdaMuon(adamuon_param_groups(model, weight_decay=0.05, adam_weight_decay=0.01), lr=1e-2)
         for _ in range(3):
             opt.zero_grad()
             _loss(model, x, y).backward()
@@ -128,7 +126,7 @@ class TestStateRoundTrip:
 
         resumed = _toy()
         resumed.load_state_dict(saved_model)
-        opt2 = AdaMuon(adamuon_param_groups(resumed, weight_decay=0.05, adam_weight_decay=0.01, input_projections="adamuon"), lr=1e-2)
+        opt2 = AdaMuon(adamuon_param_groups(resumed, weight_decay=0.05, adam_weight_decay=0.01), lr=1e-2)
         opt2.load_state_dict(saved_opt)
         for _ in range(2):
             for m, o in ((model, opt), (resumed, opt2)):
@@ -150,7 +148,7 @@ class TestParameterRoles:
         return FlashANSRModel(simplipy_engine=SimpliPyEngine.load("base", install=True), tokenizer=tokenizer, **kwargs)
 
     def test_every_parameter_has_one_role(self, model) -> None:  # type: ignore[no-untyped-def]
-        roles = parameter_roles(model, input_projections="adamuon")
+        roles = parameter_roles(model)
         names = [n for n, p in model.named_parameters() if p.requires_grad]
         assert sorted(roles) == sorted(names)
         params = dict(model.named_parameters())
@@ -178,7 +176,7 @@ class TestParameterRoles:
         assert any(params[n].ndim >= 3 and r == ROLE_CONSTANT for n, r in roles.items()), "no learned constant found"
 
     def test_groups_partition_the_parameters(self, model) -> None:  # type: ignore[no-untyped-def]
-        groups = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01, input_projections="adamuon")
+        groups = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01)
         seen = [id(p) for g in groups for p in g["params"]]
         assert len(seen) == len(set(seen)) == sum(1 for p in model.parameters() if p.requires_grad)
         by_role = {g["role"]: g for g in groups}
@@ -201,19 +199,20 @@ class TestParameterRoles:
         assert all(math.isclose(g["lr"], 1e-5) for g in opt.param_groups)
 
     def test_generic_modules_get_their_roles_by_type(self) -> None:
-        roles = parameter_roles(nn.Sequential(nn.Embedding(5, 4), nn.Linear(4, 3), nn.LayerNorm(3)), input_projections="adamuon")
+        roles = parameter_roles(nn.Sequential(nn.Embedding(5, 4), nn.Linear(4, 3), nn.LayerNorm(3)))
         assert roles["0.weight"] == ROLE_EMBEDDING
         assert roles["1.weight"] == ROLE_HIDDEN_MATRIX
         assert roles["1.bias"] == ROLE_VECTOR and roles["2.weight"] == ROLE_VECTOR
 
 
 def _rule_test_model():  # type: ignore[no-untyped-def]
-    """The test config with every optional part on (null memory, outlier head), so each kind of parameter occurs."""
+    """The test config with the outlier head on (the null memory is always there), so each kind of parameter
+    occurs."""
     from simplipy import SimpliPyEngine
     from flash_ansr.model.flash_ansr_model import FlashANSRModel
     cfg = load_config(get_path("configs", "test", "model.yaml"))
     kwargs = {k: v for k, v in cfg.items() if k not in ("simplipy_engine", "tokenizer")}
-    kwargs.update(optional_condition=True, outlier_head=True)
+    kwargs.update(outlier_head=True)
     tokenizer = Tokenizer.from_config(get_path("configs", "test", "tokenizer.yaml"))
     torch.manual_seed(0)
     return FlashANSRModel(simplipy_engine=SimpliPyEngine.load("base", install=True), tokenizer=tokenizer, **kwargs)
@@ -290,130 +289,42 @@ class TestRoleRule:
         return _rule_test_model()
 
     def test_every_role_agrees_with_how_the_parameter_is_used(self, model) -> None:  # type: ignore[no-untyped-def]
-        assert _rule_violations(model, parameter_roles(model, input_projections="adamuon")) == {}
+        assert _rule_violations(model, parameter_roles(model)) == {}
 
-    def test_the_check_catches_the_legacy_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
+    def test_the_check_catches_the_pre_rule_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
         """The gate fails on the grouping models were trained with before the rule: its two dense input projections
         on AdamW, as if they were lookup tables."""
-        wrong = _rule_violations(model, parameter_roles(model, input_projections=INPUT_PROJECTIONS_LEGACY))
+        roles = parameter_roles(model)
+        roles.update({"encoder.embedding.weight": ROLE_EMBEDDING, "numeric_embedding.weight": ROLE_EMBEDDING})
+        wrong = _rule_violations(model, roles)
         assert wrong == {"encoder.embedding.weight": "a dense linear map on embedding",
                          "numeric_embedding.weight": "a dense linear map on embedding"}
 
     def test_a_new_dense_layer_gets_its_role_from_its_type(self, model) -> None:  # type: ignore[no-untyped-def]
-        """A layer nobody listed anywhere: it is an nn.Linear, so it is a hidden matrix, in either grouping."""
+        """A layer nobody listed anywhere: it is an nn.Linear, so it is a hidden matrix."""
         extended = copy.deepcopy(model)
         extended.extra_projection = nn.Linear(5, 7)
-        for mode in (INPUT_PROJECTIONS_RULE, INPUT_PROJECTIONS_LEGACY):
-            assert parameter_roles(extended, input_projections=mode)["extra_projection.weight"] == ROLE_HIDDEN_MATRIX
-
-    def test_the_library_functions_take_no_default_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
-        """Only build_optimizer holds the config default; a bare call elsewhere must say which grouping it means."""
-        with pytest.raises(TypeError):
-            parameter_roles(model)  # type: ignore[call-arg]
-        with pytest.raises(TypeError):
-            adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01)  # type: ignore[call-arg]
+        assert parameter_roles(extended)["extra_projection.weight"] == ROLE_HIDDEN_MATRIX
 
     def test_a_raw_matrix_parameter_is_refused(self) -> None:
         module = nn.Module()
         module.table = nn.Parameter(torch.zeros(4, 3))
         with pytest.raises(ValueError, match="2-D parameter outside nn.Linear"):
-            parameter_roles(module, input_projections="adamuon")
+            parameter_roles(module)
 
-    def test_the_legacy_grouping_is_the_pre_rule_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
-        """``input_projections: adamw`` builds the groups the pre-rule code built, parameter for parameter and in
-        the same order, so an old checkpoint's optimizer state lines up index for index."""
-        def pre_rule_roles(m):  # type: ignore[no-untyped-def]  # the pre-rule FlashANSRModel.parameter_roles, verbatim
-            embedding_ids = {id(x.weight) for x in [m.numeric_embedding, m.encoder.embedding, m.decoder.tok_embeddings]}
-            output_ids = {id(x.weight) for x in [m.next_token_head[-1]] + ([m.outlier_head[-1]] if m.outlier_head is not None else [])}
-            linear_ids = {id(x.weight) for x in m.modules() if isinstance(x, nn.Linear)}
-            roles = {}
-            for name, p in m.named_parameters():
-                if id(p) in output_ids:
-                    roles[name] = "output_projection"
-                elif id(p) in embedding_ids:
-                    roles[name] = "embedding"
-                elif p.ndim == 1 or p.numel() == p.shape[-1]:
-                    roles[name] = "vector"
-                elif p.ndim >= 3:
-                    roles[name] = "embedding"
-                elif id(p) in linear_ids:
-                    roles[name] = "hidden_matrix"
-            return roles
-        names = {id(p): n for n, p in model.named_parameters()}
-        legacy = adamuon_param_groups(model, weight_decay=0.1, adam_weight_decay=0.01, input_projections=INPUT_PROJECTIONS_LEGACY)
-        old = pre_rule_roles(model)
-        expected = [[n for n, r in old.items() if r == "hidden_matrix"],
-                    [n for n, r in old.items() if r in ("embedding", "output_projection")],
-                    [n for n, r in old.items() if r == "vector"]]
-        assert [[names[id(p)] for p in g["params"]] for g in legacy] == expected
-        assert [g["role"] for g in legacy] == ["hidden_matrix", "embedding_and_output", "vector"]
-
-    def test_build_optimizer_keeps_old_configs_and_records_the_grouping(self, model) -> None:  # type: ignore[no-untyped-def]
+    def test_build_optimizer_puts_the_input_projections_on_adamuon(self, model) -> None:  # type: ignore[no-untyped-def]
+        """``input_projections`` has one value: absent or written with it, the groups are the same; any other value
+        is refused by name."""
         spec = {"name": "AdaMuon", "kwargs": {"lr": 1, "weight_decay": 0.1, "adam_weight_decay": 0.01}}
-        old = build_optimizer(spec, model)
-        assert old.input_projections == INPUT_PROJECTIONS_LEGACY
+        absent = build_optimizer(spec, model)
         spec["kwargs"]["input_projections"] = "adamuon"
-        new = build_optimizer(spec, model)
-        assert new.input_projections == INPUT_PROJECTIONS_RULE
-        muon_old = {id(p) for g in old.param_groups if g["use_muon"] for p in g["params"]}
-        muon_new = {id(p) for g in new.param_groups if g["use_muon"] for p in g["params"]}
-        assert muon_new - muon_old == {id(m.weight) for m in model.input_projections()}
-        assert muon_old <= muon_new
-        with pytest.raises(ValueError, match="input_projections must be one of"):
-            build_optimizer({"name": "AdaMuon", "kwargs": {"lr": 1, "input_projections": "sgd"}}, model)
-
-    def test_regrouped_state_keeps_every_unmoved_moment_and_restarts_the_moved(self, model) -> None:  # type: ignore[no-untyped-def]
-        from flash_ansr.utils.numeric import NUMERIC_DTYPE
-        trained = copy.deepcopy(model)
-        opt = AdaMuon(adamuon_param_groups(trained, weight_decay=0.1, adam_weight_decay=0.01,
-                                           input_projections=INPUT_PROJECTIONS_LEGACY), lr=1e-3)
-        torch.manual_seed(2)
-        B, M, T = 2, 8, 5
-        data = torch.randn(B, M, trained.encoder_data_columns, dtype=NUMERIC_DTYPE)
-        tokens = torch.randint(0, len(trained.tokenizer), (B, T))
-        input_num = torch.full((B, T, 1), float("nan"), dtype=NUMERIC_DTYPE)
-        input_num[:, 1, 0] = 0.25
-        for _ in range(2):
-            trained(tokens, data, input_num=input_num).float().square().mean().backward()
-            opt.step()
-            opt.zero_grad()
-        saved = copy.deepcopy(opt.state_dict())
-        regrouped = regroup_adamuon_state(saved, trained, saved_input_projections=INPUT_PROJECTIONS_LEGACY,
-                                          input_projections=INPUT_PROJECTIONS_RULE, weight_decay=0.1, adam_weight_decay=0.01)
-        new = AdaMuon(adamuon_param_groups(trained, weight_decay=0.1, adam_weight_decay=0.01,
-                                           input_projections=INPUT_PROJECTIONS_RULE), lr=1e-3)
-        new.load_state_dict(regrouped)
-        moved = {id(m.weight) for m in trained.input_projections()}
-        for group in new.param_groups:
-            assert group["lr"] == pytest.approx(1e-3)
-            for p in group["params"]:
-                if id(p) in moved:
-                    assert not new.state[p], "a parameter that changed update must start from fresh state"
-                elif p.grad is None and opt.state[p] == {}:
-                    continue
-                else:
-                    for key, value in opt.state[p].items():
-                        assert torch.equal(torch.as_tensor(new.state[p][key]), torch.as_tensor(value)), key
-        with pytest.raises(ValueError, match="does not match input_projections='adamuon'"):
-            regroup_adamuon_state(saved, trained, saved_input_projections=INPUT_PROJECTIONS_RULE,
-                                  input_projections=INPUT_PROJECTIONS_RULE, weight_decay=0.1, adam_weight_decay=0.01)
-
-    def test_a_fresh_adamuon_run_must_use_the_rule(self, tmp_path) -> None:  # type: ignore[no-untyped-def]
-        import shutil
-        import yaml
-        from flash_ansr.train import Trainer
-        cfg_dir = tmp_path / "cfg"
-        shutil.copytree(get_path("configs", "test"), cfg_dir)
-        train_yaml = cfg_dir / "train.yaml"
-        cfg = yaml.safe_load(train_yaml.read_text())
-        cfg["optimizer"] = {"name": "AdaMuon", "kwargs": {"lr": 1, "weight_decay": 0.1, "adam_weight_decay": 0.01}}
-        train_yaml.write_text(yaml.safe_dump(cfg))
-        trainer = Trainer.from_config(str(train_yaml))
-        with pytest.raises(ValueError, match="optimizer.kwargs.input_projections: 'adamuon'"):
-            trainer._check_fresh_run_settings()
-        cfg["legacy_train_settings"] = {"optimizer_input_projections": "reproduces a run trained before the rule"}
-        train_yaml.write_text(yaml.safe_dump(cfg))
-        Trainer.from_config(str(train_yaml))._check_fresh_run_settings()
+        written = build_optimizer(spec, model)
+        muon = [{id(p) for g in opt.param_groups if g["use_muon"] for p in g["params"]} for opt in (absent, written)]
+        assert muon[0] == muon[1]
+        assert {id(model.encoder.embedding.weight), id(model.numeric_embedding.weight)} <= muon[0]
+        for other in ("adamw", "sgd"):
+            with pytest.raises(ValueError, match=f"input_projections='{other}'.*AdamW grouping.*0.20.2"):
+                build_optimizer({"name": "AdaMuon", "kwargs": {"lr": 1, "input_projections": other}}, model)
 
 
 class TestTrainerIntegration:
@@ -431,10 +342,12 @@ class TestTrainerIntegration:
         train_yaml = cfg_dir / "train.yaml"
         cfg = yaml.safe_load(train_yaml.read_text())
         cfg["optimizer"] = {"name": "AdaMuon", "kwargs": {"lr": 1, "weight_decay": 0.1, "adam_weight_decay": 0.01,
-                                                          "betas": [0.9, 0.95], "momentum": 0.95, "nesterov": True, "ns_steps": 5,
-                                                          "input_projections": "adamuon"}}
+                                                          "betas": [0.9, 0.95], "momentum": 0.95, "nesterov": True, "ns_steps": 5}}
         cfg["z_loss_weight"] = 1.0e-4
         cfg["module_grad_norms"] = True
+        # One worker per pool: the worker path runs, without one torch import per core of the machine.
+        cfg["num_workers"] = 1
+        cfg["validate_num_workers"] = 1
         train_yaml.write_text(yaml.safe_dump(cfg))
 
         logged: list[dict] = []
@@ -443,7 +356,7 @@ class TestTrainerIntegration:
             assert isinstance(trainer.optimizer, AdaMuon)
             assert trainer.z_loss_weight == pytest.approx(1e-4)
             trainer.run(project_name="neural-symbolic-regression-test", entity="psaegert", name="pytest-adamuon",
-                        verbose=False, steps=2, device="cpu", preprocess=False, checkpoint_interval=None,
+                        verbose=False, steps=2, device="cpu", checkpoint_interval=None,
                         checkpoint_directory=None, wandb_mode="disabled", validate_size=4, validate_interval=1)
         keys = {k for entry in logged if isinstance(entry, dict) for k in entry}
         for key in ("train_z_loss", "train_log_z", "train_logit_absmean", "head_row_norm_max"):

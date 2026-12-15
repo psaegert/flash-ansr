@@ -94,7 +94,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                     entity=args.entity,
                     name=args.name,
                     steps=config['steps'],
-                    preprocess=config.get('preprocess', False),
                     device=config['device'],
                     compile_mode=config.get('compile_mode'),
                     checkpoint_interval=args.checkpoint_interval,
@@ -114,17 +113,23 @@ def main(argv: Sequence[str] | None = None) -> None:
             except KeyboardInterrupt:
                 print("Training interrupted. Saving model...")
 
-            trainer.model.save(directory=args.output_dir, errors='ignore')
+            # A data-parallel run (torchrun) holds the same model on every rank: rank 0 writes it.
+            if trainer.dist.is_main:
+                trainer.model.save(directory=args.output_dir, errors='ignore')
 
-            save_config(
-                load_config(args.config, resolve_paths=True),
-                directory=substitute_root_path(args.output_dir),
-                filename='train.yaml',
-                reference='relative',
-                recursive=True,
-                resolve_paths=True)
+                save_config(
+                    load_config(args.config, resolve_paths=True),
+                    directory=substitute_root_path(args.output_dir),
+                    filename='train.yaml',
+                    reference='relative',
+                    recursive=True,
+                    resolve_paths=True)
 
-            print(f"Saved model to {args.output_dir}")
+                print(f"Saved model to {args.output_dir}")
+            if trainer.dist.enabled:
+                import torch.distributed
+
+                torch.distributed.destroy_process_group()
 
         case 'wandb-stats':
             print(f'Fetching stats from wandb project {args.project} and entity {args.entity}')

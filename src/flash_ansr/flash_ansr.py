@@ -39,16 +39,14 @@ from symbolic_data.token_ops import normalize_skeleton
 from flash_ansr._refine_pool import RecoverableForkPool
 from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
-from flash_ansr.preprocessing import (
-    CapabilityUnavailable, PromptPrefix, apply_emission_flag, prepare_prompt_prefix)
+from flash_ansr.preprocessing import PromptPrefix, prepare_prompt_prefix
+from flash_ansr.removed import IEEE754_SPAN_TOKEN, ieee754_vocabulary_refusal
 from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_rows, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
                                TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY, ErrorWeights,
                                typed_literal_sites, thaw_typed_literals, typed_thaw_subsets,
                                uniform_sigma, weighted_variance, y_sigma)
-from flash_ansr.tasks import (
-    DEFAULT_SAMPLES, ComplexityDistribution, ValueDistribution, predict_complexity,
-    predict_constants, predict_y, score_outliers)
+from flash_ansr.tasks import score_outliers
 from flash_ansr.spelling import ConstantLadderConfig, ladder_floor, respell_fitted_candidate
 from flash_ansr.scoring import (
     PARETO_RANK_NOT_COMPUTED,
@@ -66,9 +64,9 @@ from flash_ansr.scoring import (
 from flash_ansr.model.flash_ansr_model import _VRAM_GUARD_FRACTION
 from flash_ansr.utils.generation import GenerationConfig, SoftmaxSamplingConfig, suggest_batch_size, suggest_batch_size_dims, _FULL_CAP_MIN_VRAM_GB, _spill_over_budget
 from flash_ansr.utils.paths import substitute_root_path
-from flash_ansr.utils.skeleton import NonFiniteExpressionError, record_non_finite_drop, simplify_and_mask, simplify_realized
+from flash_ansr.utils.skeleton import NonFiniteExpressionError, numeral_value, record_non_finite_drop, simplify_and_mask, simplify_realized
 from flash_ansr.data.serialization import TAGGED_DIALECT_TOKENS
-from flash_ansr.utils.ieee754 import IEEE754_START_TOKEN
+from flash_ansr.utils.numerals import CONSTANTS_FORMAT as NUMERALS_FORMAT, FRACTION_TOKEN as NUMERAL_FRACTION_TOKEN
 from flash_ansr.utils.tensor_ops import pad_input_set
 from flash_ansr.inference import Candidate, FitResult, build_candidate_ledger, _best_constants
 from flash_ansr.estimator_config import RefineConfig, ComputeConfig, ranking_from
@@ -92,7 +90,7 @@ class Result(TypedDict):
     pruned_variant: bool
     #: simplipy mu of the REALIZED expression in milli-bits, or None when the candidate could not be
     #: priced. Distinct from `Candidate.mu`, which is the masked-SKELETON unit `fit(complexity=)`
-    #: consumes -- see RANKING_SPEC.md section 3.
+    #: consumes -- both are described under "The result" in docs/getting_started.md.
     mdl: float | None
     #: The model's own decoded constants, before refinement. Carried since the v24 constants lane but
     #: never declared here.
@@ -242,8 +240,8 @@ def _optional_float(value: Any) -> float | None:
 
 def price_realized(simplipy_engine: Any, refiner: Refiner, expression_tokens: Sequence[str]) -> float | None:
     """The MDL price (milli-bits) of the REALIZED expression: the fitted constants substituted into
-    the skeleton, priced certified / f64 / canon default -- the ranking currency (see
-    RANKING_SPEC.md section 2: mode= and canon= written out, never inherited). ``None`` for an
+    the skeleton, priced certified / f64 / canon default -- the ranking currency
+    (mode= and canon= written out, never inherited). ``None`` for an
     unpriceable candidate: it keeps its fvu and its place in the scalar ranking, the scorer decides
     what a missing price means. A partially substituted expression (a leftover ``<constant>``,
     which `transform` leaves in place when there are fewer fitted values than sites) is refused
@@ -254,7 +252,7 @@ def price_realized(simplipy_engine: Any, refiner: Refiner, expression_tokens: Se
         if any(tok == '<constant>' for tok in realized_tokens):
             raise ValueError("realized expression still carries a <constant> placeholder")
         return float(simplipy_engine.complexity(
-            realized_tokens, certified=True, mode=Mode.f64))
+            realized_tokens, certified=True, mode=Mode.strict))
     except Exception:
         return None
 
@@ -298,17 +296,20 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     except Exception:  # noqa: BLE001 - an expression the engine cannot read or simplify stays as fitted
         return refiner, tokens, False, True
     # Only a STRICTLY SHORTER canonical form is taken: the canon also re-spells exact rationals
-    # (``* 1.5 sin x1`` -> ``/ * 3 sin x1 2``), which is not a collapse, changes the slot structure
-    # and is the ladder's business (its surprise test decides whether a fraction is worth it).
+    # (``* 1.5 sin x1`` -> ``* 3/2 sin x1``), which is not a collapse and is the ladder's business
+    # (its surprise test decides whether a fraction is worth it).
     if len(simplified) >= len(realized) or not simplipy_engine.is_valid(simplified):
         return refiner, tokens, False, True
     slots = refinement_slots(simplified, simplipy_engine, refine_scope)
     slot_set = set(slots)
     canonical = ['<constant>' if i in slot_set else tok for i, tok in enumerate(simplified)]
-    try:
-        values = np.asarray([float(simplified[i]) for i in slots], dtype=float)
-    except (TypeError, ValueError):   # a slot spelled by a symbol (np.pi): keep the fitted spelling
+    # A merged slot is read with the shared numeral reader: simplipy >= 0.16 folds a fitted
+    # ``c1 * x1 / c2`` into ONE literal that may be a fraction token (``* 4/9 x1``), which ``float()``
+    # refuses -- reading it that way skipped exactly the merge this step exists for.
+    slot_values = [numeral_value(simplified[i]) for i in slots]
+    if any(value is None for value in slot_values):   # a slot spelled by a symbol (np.pi): keep the fitted spelling
         return refiner, tokens, False, True
+    values = np.asarray(slot_values, dtype=float)
     best = refiner._all_constants_values[0]
     old_values = np.asarray(best[0], dtype=float).ravel()
     loss = float(best[2])
@@ -651,7 +652,7 @@ def _candidate_rows(payload: dict[str, Any], X: np.ndarray,
                     y: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """The rows a candidate is fitted on, and what its ranking needs to code the rest.
 
-    With missing input values (NaN in X, a model that reads absent inputs as zeros), a candidate is fitted and
+    With missing input values (NaN in X, a model trained with missing values), a candidate is fitted and
     priced on the rows where its own variables and y are present, and its ``fvu`` uses the variance of y on those
     same rows. The payload gains ``n_rows`` (those rows), ``coverage`` (``n_rows`` over the rows with a finite y)
     and ``variance_ratio`` (var(y) on its rows over var(y) on all of them), from which :func:`_coded_fit` gives
@@ -890,7 +891,7 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
             raise ConvergenceError("The optimization did not converge")
         return None, warning
 
-    # The fitted candidate in canonical form (owner 2026-09-11): the constants the refiner chose can make
+    # The fitted candidate in canonical form: the constants the refiner chose can make
     # a spelling collapsible that the skeleton was not, and the certified price already prices that
     # collapsed form -- so it is the collapsed form that gets emitted (and that the ladder starts from).
     # A collapse that merges constants is fitted again as itself (canonicalize_fitted with `y`): the carried
@@ -915,8 +916,8 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
         constant_count = sum(1 for tok in expression_tokens if FlashANSR._is_constant_token(tok))
         payload['constant_count'] = constant_count
 
-    # `mdl` is priced on the REALIZED expression -- the fitted constants substituted in -- per the
-    # owner's ruling of 2026-09-04 (RANKING_SPEC.md section 2). The emitted spelling carries only
+    # `mdl` is priced on the REALIZED expression -- the fitted constants substituted in
+    # (README, "Candidate ranking"). The emitted spelling carries only
     # <constant> placeholders at a flat 67,000 mB each, which makes mu a re-parameterisation of
     # (n_nodes, n_constants) to 99% of within-problem pairs; the realized spelling additionally
     # prices constant PRECISION, which no count can express and which a future coarse-graining of
@@ -1114,7 +1115,7 @@ class FlashANSR(BaseEstimator):
     numpy_errors : {'ignore', 'warn', 'raise', 'call', 'print', 'log'} or None, optional
         Desired NumPy error handling strategy applied during constant refinement.
     ranking_mode : {'mdl', 'weighted', 'pareto'}, optional
-        How refined candidates are ordered (RANKING_SPEC.md). ``'mdl'`` (default): the two-part
+        How refined candidates are ordered (README, "Candidate ranking"). ``'mdl'`` (default): the two-part
         code ``(n/2) * log2(fvu) + bits`` -- the data coded under the candidate's residual variance
         plus the description length, in bits, of the REALIZED expression, ``n`` the finite support
         points of the fit; an explicit ``mdl_strength`` replaces its n-scaled weight by a fixed one.
@@ -1234,23 +1235,8 @@ class FlashANSR(BaseEstimator):
         for i, seq in enumerate(full_sequences):
             input_tokens[i, :len(seq)] = torch.tensor(seq, device=device, dtype=torch.long)
 
-        # The numeric channel must be PRESENT, not None. A mixed-representation checkpoint was
-        # trained with input_num at full sequence length on every instance -- NaN at every
-        # non-payload position -- so the model added a learned constant vector there throughout.
-        # Passing None takes the `numeric_embeddings = None` branch and skips that addition at
-        # EVERY position, which scores a rescored candidate under a different model than the one
-        # that generated it. The prefix's own numeric payload (_base_num) was also being discarded.
-        input_num = None
-        if self.flash_ansr_model._has_numeric_channel():
-            input_num = torch.full((batch_size, max_len), float('nan'),
-                                   device=device, dtype=NUMERIC_DTYPE)
-            if _base_num is not None:
-                prefix_numeric = torch.tensor(
-                    [float(value) for value in _base_num], device=device, dtype=NUMERIC_DTYPE)
-                input_num[:, :prefix_numeric.shape[0]] = prefix_numeric
-
         with torch.no_grad(), self._inference_autocast():   # the numerics the candidates were drawn in
-            logits = self.flash_ansr_model.forward(input_tokens=input_tokens, data=None, input_num=input_num, memory=memory)
+            logits = self.flash_ansr_model.forward(input_tokens=input_tokens, data=None, input_num=None, memory=memory)
             log_probs = torch.log_softmax(logits, dim=-1)
 
         # Sum from the first generated position (mirrors generation, which never scores the prompt prefix).
@@ -1472,7 +1458,7 @@ class FlashANSR(BaseEstimator):
             ranking: RankingConfig | Mapping[str, Any] | str | None = None,
             compute: ComputeConfig | Mapping[str, Any] | None = None,
             model_directory: str | None = None):
-        """The estimator's POLICY, in four config objects (owner design 2026-09-14): the sampler
+        """The estimator's POLICY, in four config objects: the sampler
         (``generation_config``), the refiner (``refine``), the candidate ranking (``ranking``) and
         where it runs (``compute``). A call to :meth:`fit` describes the problem and the question;
         nothing here changes per problem except the search budget, which ``fit(draws=)`` overrides.
@@ -1516,8 +1502,8 @@ class FlashANSR(BaseEstimator):
         # decoding option this vocabulary cannot serve is refused HERE, not after an encoder pass.
         self._validate_checkpoint()
 
-        # Set True by ``OverlappedEvaluationEngine`` for the duration of an overlapped run (inference-
-        # speed Step 4). While True a GPU-owner thread runs generation concurrently with refinement, so
+        # Set True by ``OverlappedEvaluationEngine`` for the duration of an overlapped run. While True the
+        # thread that holds the GPU runs generation concurrently with refinement, so
         # ``_fit_refine`` MUST keep all per-candidate work in forked pool workers (whose global-RNG
         # reseed is process-isolated) and MUST NOT fork a fresh pool on the calling thread (that would
         # be a fork-after-CUDA-while-another-thread-is-live hazard). See ``_run_refinement_jobs``.
@@ -1539,7 +1525,7 @@ class FlashANSR(BaseEstimator):
         directory : str
             Directory that contains ``model.yaml``, ``tokenizer.yaml`` and ``model.safetensors``.
         generation_config : SoftmaxSamplingConfig or PriorSamplingConfig, optional
-            The sampler's policy (the draw budget, the emission format, temperature, ...). Default:
+            The sampler's policy (the draw budget, temperature, top-k / top-p, ...). Default:
             ``SoftmaxSamplingConfig()``.
         refine : RefineConfig or mapping, optional
             The refiner's policy (optimizer, restarts, scope, typed spans, the constant ladder,
@@ -1715,16 +1701,10 @@ class FlashANSR(BaseEstimator):
         return self.flash_ansr_model.encoder_max_n_variables - 1
 
     @property
-    def absent_inputs(self) -> str:
-        """How the model reads an input it is not given: "zero" (it then takes NaN in X as a missing value) or
-        "nan_bits" (the encoding before that option; X must be finite)."""
-        return str(getattr(self.flash_ansr_model, "encoder_absent_inputs", "nan_bits"))
-
-    @property
     def accepts_missing_values(self) -> bool:
         """Whether fit() takes NaN in X as a missing value: only from a model whose encoder was trained on instances
         with missing values (``trained_with_missing_values`` in its model.yaml, written by the trainer)."""
-        return self.absent_inputs == "zero" and bool(getattr(self.flash_ansr_model, "trained_with_missing_values", False))
+        return bool(getattr(self.flash_ansr_model, "trained_with_missing_values", False))
 
     # Read-only views of the config objects (the names the pipeline reads).
     @property
@@ -1779,7 +1759,7 @@ class FlashANSR(BaseEstimator):
 
     def _inference_autocast(self) -> Any:
         """The context every inference forward runs in: bf16 autocast on the model's CUDA device when
-        :attr:`precision` is ``'bf16'``, else a no-op. The output head stays fp32 inside it (``head_fp32``)."""
+        :attr:`precision` is ``'bf16'``, else a no-op. The output head stays fp32 inside it."""
         if self.precision == 'bf16':
             return torch.autocast(device_type='cuda', dtype=torch.bfloat16)
         return contextlib.nullcontext()
@@ -1800,27 +1780,19 @@ class FlashANSR(BaseEstimator):
         return self.result_
 
     def _validate_checkpoint(self) -> None:
-        """Refuse a checkpoint this harness does not serve, at LOAD time.
+        """Refuse a checkpoint this harness does not serve, at LOAD time, before any compute is spent.
 
-        `SoftmaxSamplingConfig` already validates the compact/constrain/use_cache pairings at config
-        time, but nothing checked the vocabulary -- so `constrain_ieee754=True` on a checkpoint
-        without the span tokens constructed happily, loaded happily, and failed inside `fit()` only
-        after shape coercion, the R1 scan, the prompt build and a full encoder forward. Load is the
-        first moment both the config and the tokenizer are in hand, so it is where this belongs
-        (design principle 4).
+        This harness serves one constants format, read from the vocabulary: integer tokens and ``<frac>``
+        (:mod:`flash_ansr.utils.numerals`). A vocabulary in the IEEE-754 constants format is refused with the
+        release that runs it.
         """
-        # This harness serves mixed-representation (v24+) checkpoints only: a vocabulary without
-        # <ieee754> is not a model this code can serve. Earlier generations need a 0.14.x release.
-        if IEEE754_START_TOKEN not in self.tokenizer:
+        if IEEE754_SPAN_TOKEN in self.tokenizer:
+            raise ValueError(ieee754_vocabulary_refusal("This checkpoint's vocabulary"))
+        if self.tokenizer.constants_format != NUMERALS_FORMAT:
             raise ValueError(
-                f"This checkpoint's vocabulary has no {IEEE754_START_TOKEN} token, so it is not a "
-                f"v24 (mixed-representation) model. flash-ansr serves v24+ only; use a 0.14.x "
-                f"release to run an earlier checkpoint.")
-        guidance_weight = getattr(self.generation_config, 'guidance_weight', None)
-        if guidance_weight is not None and not getattr(self.flash_ansr_model, 'optional_condition', False):
-            raise CapabilityUnavailable(
-                "guidance_weight needs a model trained with optional_condition=True (the learned "
-                "null_memory); this checkpoint has no unconditioned mode.")
+                f"This checkpoint's vocabulary has no {NUMERAL_FRACTION_TOKEN}, so it is not a {NUMERALS_FORMAT!r} "
+                f"model, the one constants format this version serves. A checkpoint from before the IEEE-754 "
+                f"constants format runs on a 0.14.x release.")
 
     def _truncate_input(self, X: np.ndarray | torch.Tensor | pd.DataFrame) -> np.ndarray | torch.Tensor | pd.DataFrame:
         """Limit input features to the number of variables seen during training.
@@ -1974,7 +1946,6 @@ class FlashANSR(BaseEstimator):
             generation_kwargs['max_len'] = int(self.flash_ansr_model.decoder_max_seq_len)
         if draws is not None:
             generation_kwargs['draws'] = int(draws)
-        generation_kwargs.pop('emission', None)   # a prompt-prefix matter, resolved by `generate`
 
         effective_prompt = prompt_prefix
         if effective_prompt is None and complexity is not None:
@@ -2107,6 +2078,10 @@ class FlashANSR(BaseEstimator):
                 # dedupe -> <= N unique), so candidate quality is statistically equivalent with
                 # bounded peak memory. A sample-until-N-unique variant is intentionally deferred
                 # (it would need a max-attempts cap to bound compute on low-entropy inputs).
+                # The static decode is the exception: its `batch_size` rows refill from one queue of draws (a row
+                # takes the next draw when its draw ends), so it takes every draw in one call. Chunks of
+                # `batch_size` draws would each run until their longest draw ends.
+                draws_per_call = choices_target if _static else batch_size
                 unique = bool(generation_kwargs.get('unique', True))
                 if memory is None:
                     memory = self.flash_ansr_model._create_memory(data)
@@ -2167,10 +2142,10 @@ class FlashANSR(BaseEstimator):
                     chunks_raw: list[tuple[list[list[int]], list[float]]] = []
                     drawn = 0
                     while drawn < choices_target:
-                        this_chunk = min(batch_size, choices_target - drawn)
+                        this_chunk = min(draws_per_call, choices_target - drawn)
                         ck = dict(generation_kwargs)
                         ck['draws'] = this_chunk
-                        ck['batch_size'] = this_chunk
+                        ck['batch_size'] = min(batch_size, this_chunk)
                         ck.pop('return_raw', None)
                         raw_seqs, raw_scores = self.flash_ansr_model.sample_top_kp(
                             data=data, verbose=verbose, prompt_prefix=effective_prompt,
@@ -2217,10 +2192,10 @@ class FlashANSR(BaseEstimator):
                 acc_completed: list[bool] = []
                 drawn = 0
                 while drawn < choices_target:
-                    this_chunk = min(batch_size, choices_target - drawn)
+                    this_chunk = min(draws_per_call, choices_target - drawn)
                     chunk_kwargs = dict(generation_kwargs)
                     chunk_kwargs['draws'] = this_chunk
-                    chunk_kwargs['batch_size'] = this_chunk
+                    chunk_kwargs['batch_size'] = min(batch_size, this_chunk)
                     beams_c, log_probs_c, completed_c, _ = run_softmax_sampling(
                         self.flash_ansr_model,
                         data=data,
@@ -2257,26 +2232,10 @@ class FlashANSR(BaseEstimator):
             case _:
                 raise ValueError(f"Invalid generation method: {self.generation_config.method}")
 
-    def _prepare_prompt_prefix(
-            self,
-            *,
-            complexity: int | float | tuple[float, float] | None,
-            emission: str = 'fittable') -> PromptPrefix | None:
+    def _prepare_prompt_prefix(self, *, complexity: int | float | tuple[float, float] | None) -> PromptPrefix | None:
+        """The prompt prefix for one call: ``<bos>``, the stated complexity if any, ``<expression>``."""
         preprocessor = getattr(self.flash_ansr_model, 'preprocessor', None)
         prompt_prefix = prepare_prompt_prefix(preprocessor, complexity=complexity)
-
-        if emission != 'constants':
-            if prompt_prefix is None:
-                # No preprocessor -> no prefix was built, but an emission flag still has to reach
-                # the model. Materialize the bare generation prefix and flag that, which is what
-                # the capability probes did by hand.
-                tokens, numeric = self.flash_ansr_model._resolve_generation_prefix(prompt_prefix=None)
-                numeric_values = list(numeric) if numeric is not None else [float('nan')] * len(tokens)
-                prompt_prefix = PromptPrefix(
-                    tokens=list(tokens), numeric=numeric_values,
-                    mask=[True] * len(tokens), metadata={})
-            prompt_prefix = apply_emission_flag(prompt_prefix, emission, self.tokenizer)
-
         self._prompt_prefix = prompt_prefix
         return prompt_prefix
 
@@ -2407,8 +2366,8 @@ class FlashANSR(BaseEstimator):
         Parameters
         ----------
         X : ndarray or Tensor or DataFrame
-            Feature matrix where rows index observations and columns variables. A model built with
-            ``encoder_absent_inputs: zero`` takes NaN as a missing value: each candidate is fitted on the
+            Feature matrix where rows index observations and columns variables. A model trained with missing
+            values (``accepts_missing_values``) takes NaN as a missing value: each candidate is fitted on the
             rows where y and the variables it reads are present, and ranked by one two-part code over
             every row with a finite y, in which a row it cannot predict is coded at the variance of y
             (``Candidate.coverage``, :func:`flash_ansr.scoring.ranking_fvu`).
@@ -2722,14 +2681,12 @@ class FlashANSR(BaseEstimator):
                 padded[:, :n_input_columns] = bars[:, :n_input_columns]
                 padded[:, -1] = bars[:, -1]
                 err_tensor = torch.as_tensor(padded, dtype=X.dtype, device=X.device)
-            X_encoder, y_encoder, err_encoder = X, y, err_tensor
-            if self.absent_inputs == "zero":
-                # As in training: every input the model is not given is NaN (the unused columns past the problem's
-                # own, a missing value's bars), and a row without y is not shown at all. This holds for every model
-                # built with the zero encoding, whether or not it was trained with missing values.
-                X_encoder, err_encoder = mark_absent(X, err_tensor, n_input_columns)
-                X_encoder, y_encoder = X_encoder[y_finite_mask], y[y_finite_mask]
-                err_encoder = None if err_encoder is None else err_encoder[y_finite_mask]
+            # As in training: every input the model is not given is NaN (the unused columns past the problem's own,
+            # a missing value's bars), and a row without y is not shown at all. This holds for every model, whether
+            # or not it was trained with missing values.
+            X_encoder, err_encoder = mark_absent(X, err_tensor, n_input_columns)
+            X_encoder, y_encoder = X_encoder[y_finite_mask], y[y_finite_mask]
+            err_encoder = None if err_encoder is None else err_encoder[y_finite_mask]
             data_tensor = assemble_data(X_encoder, y_encoder, err_encoder,
                                         error_bars=bool(getattr(self.flash_ansr_model, "encoder_error_bars", False)))
 
@@ -2748,13 +2705,7 @@ class FlashANSR(BaseEstimator):
 
                 generation_method = getattr(self.generation_config, 'method', None)
                 is_prior = generation_method == 'prior_sampling'
-                # no decoder reads a prompt when the candidates come from elsewhere (the prior, the ground truth)
-                emission = ('constants' if generation_method in ('prior_sampling', 'oracle')
-                            else str(getattr(self.generation_config, 'emission', 'fittable')))
-                prompt_prefix = self._prepare_prompt_prefix(
-                    emission=emission,
-                    complexity=complexity,
-                )
+                prompt_prefix = self._prepare_prompt_prefix(complexity=complexity)
 
                 resolved_draws = int(draws) if draws is not None else int(getattr(self.generation_config, 'draws', 1))
                 _t_gen = time.time()
@@ -2940,12 +2891,12 @@ class FlashANSR(BaseEstimator):
 
         beams = [self.flash_ansr_model.tokenizer.extract_expression_from_beam(raw_beam)[0] for raw_beam in gs.raw_beams]
 
-        # The candidate as the model STATED it (owner ruling 2026-09-12): an <ieee754> span becomes
-        # the LITERAL it spells, a bare '<constant>' stays a placeholder. So the expression itself
+        # The candidate as the model STATED it: an integer or fraction token
+        # becomes the LITERAL it spells, a bare '<constant>' stays a placeholder. So the expression itself
         # says which sites are the model's prediction and which are the refiner's, and there is no
         # side-channel of values to keep aligned -- `refinement_slots` under refine_scope='fittable'
         # keeps a spelled exponent verbatim and frees a spelled coefficient, by construction.
-        realized_beams = [self.flash_ansr_model._realize_ieee754_spans(beam) for beam in beams]
+        realized_beams = [self.flash_ansr_model._realize_emission(beam) for beam in beams]
         raw_beams_decoded = [self.tokenizer.decode_expression(raw_beam) for raw_beam in gs.raw_beams]
         beams_decoded = [(self._ensure_explicit_dialect(realized) or []) if realized is not None else []
                          for realized in realized_beams]
@@ -2976,9 +2927,9 @@ class FlashANSR(BaseEstimator):
             # expression itself. A slot is either a literal the model spelled (seed = that value) or
             # a '<constant>' it masked (no seed -- the model declined to predict it). The two cannot
             # be mixed in one p0 vector, so a candidate carrying ANY masked slot takes the ordinary
-            # multi-restart search, which is exactly what such a slot asks for. Under
-            # `<mask_fittable>` this is the common case and the split is clean: the typed literals
-            # are spelled (and not slots), the fittable ones are masked (and are).
+            # multi-restart search, which is exactly what such a slot asks for. In the integer-fraction
+            # format this is the common case and the split is clean: the typed literals are spelled
+            # (and not slots), the fittable ones are masked (and are).
             slot_tokens = [beam_decoded[index] for index
                            in refinement_slots(beam_decoded, self.simplipy_engine, self.refiner_scope)]
             p0: list[float] | None = None
@@ -3039,7 +2990,7 @@ class FlashANSR(BaseEstimator):
                 # ``use_parallel`` is False because ``max_workers = min(workers, len(jobs)) == 1``) onto
                 # the persistent pool: the per-candidate global-RNG reseed in ``_refine_candidate_worker``
                 # then happens only in forked worker processes (isolated copies), never on the consumer
-                # thread where it would race the GPU-owner thread's ``torch.multinomial`` draws.
+                # thread where it would race the ``torch.multinomial`` draws of the thread that holds the GPU.
                 if self._refine_pool is not None and (use_parallel or self._overlap_mode):
                     # Persistent pre-CUDA pool: the engine is already in the worker globals (pool
                     # initializer); per-problem X/y travel in each job payload (no _RefinementContext
@@ -3059,7 +3010,7 @@ class FlashANSR(BaseEstimator):
                         )
                     except BrokenProcessPool:
                         if self._overlap_mode:
-                            # A GPU-owner thread is live; we must NOT fork a fresh pool here. Surface the
+                            # The thread that holds the GPU is live; we must NOT fork a fresh pool here. Surface the
                             # break so OverlappedEvaluationEngine quiesces the producer and degrades.
                             raise
                         warnings.warn("Persistent refine pool broke (worker death); disabling it and "
@@ -3255,130 +3206,6 @@ class FlashANSR(BaseEstimator):
         >>> suspicious = np.argsort(p)[-3:]        # doctest: +SKIP
         """
         return score_outliers(self, X, y)
-
-    def _predict_constants(self, X: Any, y: Any, expression: Sequence[str] | str, *,
-                           conditioned: bool = True, n_samples: int = DEFAULT_SAMPLES,
-                           temperature: float = 1.0,
-                           seed: int | None = None) -> list[ValueDistribution]:
-        """Fill the ``'<constant>'`` slots of ``expression`` with the model's own predictions.
-
-        The trained ``<predict_constants>`` block: the harness force-feeds the block openers and the
-        model emits the 8 IEEE-754 bytes of each float64, exactly as in training.
-
-        Parameters
-        ----------
-        X : array-like
-            Support-set features the constants should explain.
-        y : array-like
-            Support-set targets.
-        expression : sequence of str or str
-            Prefix tokens or an infix string, with ``'<constant>'`` at each slot to fill.
-            ``v1..vn`` variable names are mapped to ``x1..xN`` at the boundary.
-        conditioned : bool, optional
-            ``False`` selects the trained unconditioned mode: the constants the model finds typical
-            for this SHAPE, with the data ignored. ``X``/``y`` may then be ``None``.
-
-        Returns
-        -------
-        list[ValueDistribution]
-            One DISTRIBUTION per slot, in slot order -- not a float. Every byte is a softmax
-            sample, so a single decode is a single draw; quote ``.median`` with ``.q05``/``.q95``,
-            and read ``.agreement`` to see whether any single number represents the draws at all.
-
-        Raises
-        ------
-        CapabilityUnavailable
-            If this checkpoint lacks the ``<predict_constants>`` block or the ieee754 vocabulary.
-        ValueError
-            If the expression has no ``'<constant>'`` slots or names an unknown token.
-
-        Examples
-        --------
-        >>> pred = ansr.predict_constants(X, y, ['+', '*', '<constant>', 'x1', '<constant>'])
-        ... # doctest: +SKIP
-        >>> pred.values                                       # doctest: +SKIP
-        [2.5, 1.0]
-
-        See Also
-        --------
-        fit : refines constants numerically; this verb predicts them directly.
-        """
-        return predict_constants(self, X, y, expression, conditioned=conditioned,
-                                 n_samples=n_samples, temperature=temperature, seed=seed)
-
-    def _predict_y(self, X: Any, y: Any, x_query: Any, *,
-                   expression: Sequence[str] | str | None = None, conditioned: bool = True,
-                   n_samples: int = DEFAULT_SAMPLES, temperature: float = 1.0,
-                   seed: int | None = None) -> list[ValueDistribution]:
-        """Predict the target at held-out points using the trained ``<predict_y>`` block.
-
-        Training writes the block in two placements and both are reachable. Without ``expression``
-        the model interpolates the point set it was given; with one, the expression is in scope.
-        ``expression`` plus ``conditioned=False`` is FUNCTION EVALUATION -- the data is replaced by
-        the learned ``null_memory``, so the expression and the query point are all there is.
-        The query coordinates ride the numeric channel exactly as training wrote them.
-
-        Parameters
-        ----------
-        X : array-like or None
-            Support-set features the model conditions on; ``None`` only if ``conditioned=False``.
-        y : array-like or None
-            Support-set targets; ``None`` only if ``conditioned=False``.
-        x_query : array-like
-            Query coordinates, ``(n_queries, n_variables)`` or one ``(n_variables,)`` point.
-        expression : sequence of str or str, optional
-            Prefix tokens or an infix string. Places the block AFTER the expression.
-        conditioned : bool, optional
-            ``False`` selects the trained unconditioned mode, by default ``True``.
-
-        Returns
-        -------
-        list[ValueDistribution]
-            One distribution per query point. A decode is a draw, not the model's answer.
-
-        Raises
-        ------
-        CapabilityUnavailable
-            If this checkpoint lacks the ``<predict_y>`` block.
-        ValueError
-            If a query point's dimensionality does not match ``X``.
-
-        See Also
-        --------
-        predict : evaluates a FITTED expression; this verb never forms one.
-        """
-        return predict_y(self, X, y, x_query, expression=expression, conditioned=conditioned,
-                         n_samples=n_samples, temperature=temperature, seed=seed)
-
-    def _predict_complexity(self, X: Any, y: Any, *, conditioned: bool = True,
-                            n_samples: int = DEFAULT_SAMPLES, temperature: float = 1.0,
-                            seed: int | None = None) -> ComplexityDistribution:
-        """Ask the model how complex it thinks the generating expression is.
-
-        Uses the trained hypothesis circumstance: the harness utters ``<hypothesize>`` and
-        everything after it is the model's own.
-
-        Parameters
-        ----------
-        X : array-like
-            Support-set features.
-        y : array-like
-            Support-set targets.
-
-        Returns
-        -------
-        ComplexityDistribution
-            Draws in simplipy complexity units -- the unit ``fit(complexity=...)`` consumes, NOT a
-            token count. ``.self_initiated_fraction`` reports how often the model would have opened
-            the block unprompted.
-
-        Raises
-        ------
-        CapabilityUnavailable
-            If this checkpoint lacks the ``<hypothesize>`` or ``<complexity>`` tokens.
-        """
-        return predict_complexity(self, X, y, conditioned=conditioned, n_samples=n_samples,
-                                  temperature=temperature, seed=seed)
 
     def _skeleton_mu(self, skeleton: Sequence[str] | None) -> float | None:
         """simplipy complexity of a skeleton, or None when the engine cannot price it.

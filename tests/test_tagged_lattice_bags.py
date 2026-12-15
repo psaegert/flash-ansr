@@ -60,7 +60,7 @@ def test_explicit_sequences_pass_through_untouched() -> None:
 def test_a_real_engine_renders_the_converted_bag() -> None:
     simplipy = pytest.importorskip("simplipy")
     try:
-        engine = simplipy.SimpliPyEngine.load("acj-4-llm_0.15", install=False)
+        engine = simplipy.SimpliPyEngine.load("acj-4-llm_0.16", install=False)
     except Exception as exc:  # noqa: BLE001
         pytest.skip(f"no local engine that declares max: {type(exc).__name__}")
     if "max" not in engine.operator_arity:

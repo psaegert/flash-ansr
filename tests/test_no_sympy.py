@@ -1,4 +1,4 @@
-"""The SymPy simplification path is REMOVED from flash-ansr (owner ruling, 2026-08-18).
+"""The SymPy simplification path is REMOVED from flash-ansr (2026-08-18).
 
 SymPy simplification was an ablation of the product simplifier (SimpliPy), and the standing
 rule is that production code stays clean and minimal: experiments and ablations branch off it
@@ -14,7 +14,7 @@ removal. It pins three things:
    explicitly named one, which is a silent behaviour change, not a removal.
 3. **No shipped config still requests it.**
 
-symbolic-data keeps its own ``simplify='sympy'`` path; the ruling covers flash-ansr, so the
+symbolic-data keeps its own ``simplify='sympy'`` path; the removal covers flash-ansr, so the
 flash-ansr side is a refusal at the boundary, not an edit to symbolic-data.
 """
 import importlib
@@ -68,7 +68,7 @@ class TestSympyCodeIsGone(unittest.TestCase):
 
 class TestOwnSimplifySelectorRefusesSympy(unittest.TestCase):
     """flash-ansr's OWN `simplify` selector: the generation config and the model's
-    post-processing. These were flash-ansr code, and they are the sites the ruling removes."""
+    post-processing. These were flash-ansr code, and they are the sites the removal covers."""
 
     def _assert_names_the_removal(self, message: str) -> None:
         lowered = message.lower()
@@ -125,7 +125,6 @@ class TestCatalogPassthroughRefusesSympy(unittest.TestCase):
             "source": {"catalog": catalog,
                        "sampling": {"n_support": "prior", "n_validation": 0, "noise": 0.0}},
             "tokenizer": get_path('configs', 'test', 'tokenizer.yaml'),
-            "padding": "zero",
         }
 
     def test_dataset_from_config_refuses_sympy_catalog(self) -> None:

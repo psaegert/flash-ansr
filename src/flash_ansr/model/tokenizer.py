@@ -5,8 +5,15 @@ from typing import Iterator, Any, Literal
 
 import torch
 
+from flash_ansr.removed import (IEEE754_FORMAT_NAME, IEEE754_FORMAT_REMOVED, IEEE754_SPAN_TOKEN,
+                                ieee754_vocabulary_refusal, refuse_removed)
 from flash_ansr.utils.config_io import load_config
-from flash_ansr.utils.ieee754 import BYTE_TOKENS, CONSTANTS_FORMAT, IEEE754_START_TOKEN
+from flash_ansr.utils import numerals
+
+#: The constants formats this build serves, by the name tokenizer.yaml declares, with the tokens each needs.
+CONSTANTS_FORMATS: dict[str, tuple[str, ...]] = {
+    numerals.CONSTANTS_FORMAT: numerals.NUMERAL_SPECIAL_TOKENS,
+}
 
 
 class Tokenizer:
@@ -55,31 +62,45 @@ class Tokenizer:
         if "tokenizer" in config_.keys():
             config_ = config_["tokenizer"]
 
-        # A vocabulary built for a different constants format shares no content token with
-        # this one, so the mismatch is named here rather than surfacing much later as an
-        # out-of-vocabulary error for a single token. A config that declares nothing is
-        # checked by its alphabet instead, below.
+        # A vocabulary built for a constants format this build does not serve shares no content
+        # token with the ones it does, so the mismatch is named here rather than surfacing much
+        # later as an out-of-vocabulary error for a single token. A config that declares nothing
+        # is checked by its alphabet instead, below.
         declared = config_.get("constants_format")
-        if declared is not None and declared != CONSTANTS_FORMAT:
+        if declared == IEEE754_FORMAT_NAME:
+            refuse_removed(config_, {"constants_format": IEEE754_FORMAT_REMOVED}, where="tokenizer config")
+        if declared is not None and declared not in CONSTANTS_FORMATS:
             raise ValueError(
                 f"This tokenizer declares constants_format {declared!r}, but this build serves "
-                f"{CONSTANTS_FORMAT!r}, which spells constants over a different alphabet. "
+                f"{sorted(CONSTANTS_FORMATS)}, which spell constants over other alphabets. "
                 f"Regenerate the configuration, or use a release that serves {declared!r}.")
 
         tokenizer = cls(vocab=config_["operators"] + config_["variables"],
                         special_tokens=config_["special_tokens"])
+        # A vocabulary of the removed IEEE-754 format, declared or not (one stored beside a checkpoint may declare
+        # nothing): refused by its span opener.
+        if IEEE754_SPAN_TOKEN in tokenizer:
+            raise ValueError(ieee754_vocabulary_refusal("This vocabulary"))
 
-        # The same check for a vocabulary that declares no format, such as one stored
-        # alongside a checkpoint. A vocabulary that serializes constants at all must carry
-        # this codec's alphabet; without it every content token would come back
-        # out-of-vocabulary one layer at a time.
-        if declared is None and IEEE754_START_TOKEN in tokenizer and BYTE_TOKENS[0] not in tokenizer:
-            raise ValueError(
-                f"This tokenizer opens {IEEE754_START_TOKEN} spans but has no {BYTE_TOKENS[0]!r}, "
-                f"so it does not serve {CONSTANTS_FORMAT!r}. Regenerate the configuration, or "
-                f"use a release that serves the format this vocabulary was built for.")
+        if declared is not None:
+            # The declared format's alphabet must be there in full.
+            missing = [token for token in CONSTANTS_FORMATS[declared] if token not in tokenizer]
+            if missing:
+                raise ValueError(
+                    f"This tokenizer declares constants_format {declared!r} but lacks {missing[:5]}"
+                    f"{' ...' if len(missing) > 5 else ''} ({len(missing)} token(s)). Regenerate the configuration.")
 
         return tokenizer
+
+    @property
+    def constants_format(self) -> str | None:
+        """The constants format this vocabulary serves, read from its alphabet.
+
+        ``'uint_frac_masked'`` for a vocabulary with ``<frac>`` and the integer tokens
+        (:mod:`flash_ansr.utils.numerals`), ``None`` for one without. Read from the tokens, not from a stored name,
+        so a tokenizer built from a bare list answers too.
+        """
+        return numerals.CONSTANTS_FORMAT if numerals.FRACTION_TOKEN in self.token2idx else None
 
     def encode(self, tokens: list[str], return_tensors: bool = False, add_bos: bool = False, add_eos: bool = False, oov: Literal['raise', 'unk'] = 'raise') -> list[int] | torch.Tensor:
         '''

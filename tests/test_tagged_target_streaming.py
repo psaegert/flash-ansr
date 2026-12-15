@@ -1,8 +1,7 @@
-"""C5 consumer wiring: ``target_dialect='tagged'`` streams the engine's TAGGED CANONICAL
-output as the training target (contract A3) -- simplify run IN the tagged dialect per
-problem, every NUMERIC literal serialized onto the ieee754 constants format, np.pi/np.e
-kept symbolic, and no explicit-operator spelling in any target. 'explicit' (default)
-keeps today's prefix targets byte-identical."""
+"""``target_dialect='tagged'`` streams the engine's TAGGED CANONICAL output as the training target
+(contract A3) -- simplify run IN the tagged dialect per problem, every NUMERIC literal written by role
+(a fittable one as ``<constant>``), np.pi/np.e kept symbolic, and no explicit-operator spelling in any
+target."""
 import math
 
 import pytest
@@ -10,14 +9,7 @@ import pytest
 from flash_ansr import FlashANSRDataset, get_path
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.utils.config_io import load_config
-from flash_ansr.utils.ieee754 import (
-    IEEE754_END_TOKEN,
-    IEEE754_N_BYTES,
-    IEEE754_SPAN_LENGTH,
-    IEEE754_START_TOKEN,
-    BYTE_TOKENS,
-    byte_tokens_to_float64,
-)
+from flash_ansr.utils.numerals import NUMERAL_SPECIAL_TOKENS
 from flash_ansr.utils.skeleton import mask_literals_positional
 
 COMPACT_TOKEN = "<float>"
@@ -34,7 +26,7 @@ def gen2_engine():  # type: ignore[no-untyped-def]
 
 @pytest.fixture(scope="module")
 def v24_tokenizer() -> Tokenizer:
-    return Tokenizer.from_config(load_config(get_path("configs", "v24-template", "tokenizer.yaml")))
+    return Tokenizer.from_config(load_config(get_path("configs", "test", "tokenizer.yaml")))
 
 
 def _placeholder_catalog():  # type: ignore[no-untyped-def]
@@ -88,21 +80,19 @@ def _placeholder_source():  # type: ignore[no-untyped-def]
 
 def test_unknown_target_dialect_rejected(v24_tokenizer: Tokenizer) -> None:
     with pytest.raises(ValueError, match="target_dialect"):
-        FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, padding="zero",
-                         target_dialect="prefix")
+        FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, target_dialect="prefix")
 
 
 def test_tagged_requires_the_delimiter_tokens() -> None:
-    # Mixed-capable vocabulary WITHOUT the tagged delimiters: the tagged gate must
+    # A vocabulary of the format WITHOUT the tagged delimiters: the tagged gate must
     # fail fast, not stream OOV targets.
     tokenizer = Tokenizer(
         vocab=["x1", "x2", "x3", "sin"],
         special_tokens=["<pad>", "<bos>", "<eos>", "<unk>", "<constant>", COMPACT_TOKEN,
-                        IEEE754_START_TOKEN, IEEE754_END_TOKEN, *BYTE_TOKENS],
+                        *NUMERAL_SPECIAL_TOKENS],
     )
     with pytest.raises(ValueError, match="<add>"):
-        FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer, padding="zero",
-                         target_dialect="tagged")
+        FlashANSRDataset(source=_placeholder_source(), tokenizer=tokenizer, target_dialect="tagged")
 
 
 # ---------------------------------------------------------------------------
@@ -131,61 +121,33 @@ def test_default_policy_still_masks_specials(gen2_engine) -> None:  # type: igno
 # Tagged streaming end-to-end
 # ---------------------------------------------------------------------------
 
-def _spans(ids: list[int], start_id: int, end_id: int) -> list[tuple[int, int]]:
-    spans = []
-    i = 0
-    while i < len(ids):
-        if ids[i] == start_id:
-            end = ids.index(end_id, i)
-            spans.append((i, end))
-            i = end + 1
-        else:
-            i += 1
-    return spans
-
-
 def test_tagged_streaming_end_to_end(v24_tokenizer: Tokenizer) -> None:
-    start_id, end_id = v24_tokenizer[IEEE754_START_TOKEN], v24_tokenizer[IEEE754_END_TOKEN]
-    id_to_byte = {int(v24_tokenizer[token]): token for token in BYTE_TOKENS}
-    byte_ids = set(id_to_byte)
     float_id = v24_tokenizer[COMPACT_TOKEN]
     constant_id = v24_tokenizer["<constant>"]
     unk_id = v24_tokenizer["<unk>"]
     explicit_ids = {int(v24_tokenizer[op]) for op in EXPLICIT_OPERATORS}
     delimiter_ids = {int(v24_tokenizer[token]) for token in TAGGED_DELIMITERS}
+    number_ids = {int(v24_tokenizer[token]) for token in NUMERAL_SPECIAL_TOKENS}
 
     saw_delimiter = False
-    n_expanded = n_compact = 0
-    with FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, padding="zero",
-                          target_dialect="tagged") as dataset:
+    n_placeholders = n_compact = 0
+    with FlashANSRDataset(source=_placeholder_source(), tokenizer=v24_tokenizer, target_dialect="tagged") as dataset:
         for batch in dataset.iterate(steps=3, batch_size=16):
             for row, numeric, skeleton, expression in zip(
                     batch["input_ids"], batch["input_num"], batch["skeleton"], batch["expression"]):
                 ids = [int(t) for t in row.tolist()]
 
-                # The target is the tagged canonical: no <constant> carrier survives
-                # serialization, no <unk>, and NO explicit-operator spelling anywhere --
-                # the delimiters carry +,-,*,/ (contract A3).
-                assert constant_id not in ids
+                # The target is the tagged canonical: no <unk> and NO explicit-operator spelling
+                # anywhere -- the delimiters carry +,-,*,/ (contract A3).
                 assert unk_id not in ids
                 assert not (set(ids) & explicit_ids)
                 if set(ids) & delimiter_ids:
                     saw_delimiter = True
 
-                # Spans are intact 10-token hex spellings of finite float32s.
-                spans = _spans(ids, start_id, end_id)
-                n_expanded += len(spans)
-                for start, end in spans:
-                    assert end - start == IEEE754_SPAN_LENGTH - 1
-                    inner = ids[start + 1:end]
-                    assert len(inner) == IEEE754_N_BYTES and set(inner) <= byte_ids
-                    assert math.isfinite(byte_tokens_to_float64([id_to_byte[t] for t in inner]))
-                in_span = set()
-                for start, end in spans:
-                    in_span.update(range(start, end + 1))
-                for position, token_id in enumerate(ids):
-                    if position not in in_span:
-                        assert token_id not in byte_ids and token_id != start_id and token_id != end_id
+                # Every literal of these skeletons is a coefficient, so a free parameter: <constant>,
+                # never a spelled number.
+                n_placeholders += ids.count(constant_id)
+                assert not (set(ids) & number_ids)
 
                 # Numeric channel: finite exactly at compact <float> positions.
                 compact_positions = [p for p, t in enumerate(ids) if t == float_id]
@@ -200,6 +162,5 @@ def test_tagged_streaming_end_to_end(v24_tokenizer: Tokenizer) -> None:
                 assert any(op in expression for op in EXPLICIT_OPERATORS)
 
     assert saw_delimiter, "no tagged delimiter ever appeared -- the stream is not tagged"
-    # Every constant is a span and NO expression carries a compact <float>, in the tagged
-    # dialect exactly as in the explicit one (owner ruling 2026-08-27).
-    assert n_expanded > 0 and n_compact == 0
+    # NO expression carries a compact <float>: it is reserved for numbers the caller supplies.
+    assert n_placeholders > 0 and n_compact == 0
