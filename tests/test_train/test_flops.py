@@ -17,7 +17,7 @@ def _trained(module: torch.nn.Module) -> int:
 
 def _model() -> FlashANSRModel:
     config = load_config(get_path("configs", "test", "model.yaml"))
-    config["tokenizer"] = get_path("configs", "v25.0-T8.3-120M", "tokenizer.yaml")
+    config["tokenizer"] = get_path("configs", "v25.0-T8.3-XS", "tokenizer.yaml")
     config["outlier_head"] = True
     return FlashANSRModel.from_config(config)
 
