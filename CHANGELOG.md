@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Sequences over the decoder's length can be redrawn** (`overlong: redraw` in a dataset config): the whole problem is
   dropped and counted in `n_overlong_redrawn`. The default, `raise`, stops the stream as before.
 - `FlashANSRDataset.token_bucket_length(batch)`: the target length `collate` pads a raw batch to.
+- **A stream audit** (`scripts/audit_stream.py`, `flash_ansr.data.stream_audit`): the stream counters, the batches
+  `length_split` would take in pieces and the target lengths over N problems of a training config, sha256 digests of
+  the seeded stream's first batches, and the environment (`PYTHONHASHSEED`, package versions, install sources and
+  imported module files), as one JSON record.
 
 ### Changed
 - **SimpliPy is pinned to a commit** that carries `SimpliPyEngine.number_form`, which no SimpliPy release has yet.

@@ -118,6 +118,7 @@ Produces checkpoints under `models/ansr-models/test/` with `model.yaml`, `tokeni
 
 ## Helper scripts
 - `./scripts/train.sh <config>`: convenience wrapper to launch `flash_ansr train` with the bundle (`configs/<config>/train.yaml`).
+- `./scripts/audit_stream.py`: counts, first-batch digests and environment of a training config's stream (see [Auditing a config's stream before a run](#auditing-a-configs-stream-before-a-run)).
 
 > Data generation moved out of flash-ansr: the model package consumes catalogs and no longer ships a data CLI or any data-generation helper scripts. The catalog/source/sampling API lives in [symbolic-data](https://github.com/psaegert/symbolic-data); use its tooling to build, save, and publish catalogs. The helper script and `configs/` bundles referenced here live in the repository, not the PyPI wheel; clone the repo to use them.
 
@@ -224,6 +225,30 @@ happens to it:
   `n_overlong_redrawn`, logged with the other stream counters (`data/n_overlong_redrawn`). Training data are then
   conditioned on fitting the length; the counter says how often that bit. A fixed set serves every entry and still
   raises; `overlong` is part of the recipe a fixed set records, since a build with `redraw` skips over-length problems.
+
+### Auditing a config's stream before a run
+
+`scripts/audit_stream.py` draws problems from a training config's stream as training would (the config's batch size,
+the model's `decoder_max_seq_len`) and writes a JSON record:
+
+```bash
+PYTHONHASHSEED=0 python scripts/audit_stream.py --config ./configs/my_model/train.yaml \
+    --output my_model.audit.json --n-problems 20000 --num-workers 8
+```
+
+- **Counts:** the stream counters over the problems drawn (`n_overlong_redrawn`, the value and placeholder counters,
+  the units counters, and so on), the batches a `length_split` block would take in pieces, and quantiles of the
+  target lengths. The counts draw fresh entropy, so two runs agree in distribution, not byte for byte.
+- **Hashes:** sha256 digests of the first batches of the seeded one-worker stream, over every collated tensor. They
+  repeat on the same machine with the same packages and the same `PYTHONHASHSEED`. Some sources' draws depend on the
+  process hash seed, so set it whenever digests are compared.
+- **Environment:** the Python and platform, `PYTHONHASHSEED` as set (`null` if unset: a random seed per process), and
+  for each package its version, the source pip installed it from where recorded (VCS commit, archive URL and hash,
+  local directory) and the file its module was imported from. A version string does not identify a pre-release
+  build, and code imported through `PYTHONPATH` differs from the installed metadata: compare the module file.
+
+A stream error ends the audit with that error, as it would end training. The same record is available in Python
+from `flash_ansr.data.stream_audit.audit_stream`.
 
 ### Resuming training
 - Checkpoints are written under `<output-dir>/checkpoint_<step>/` when `-ci/--checkpoint-interval` is set. Each checkpoint contains `model.safetensors` (model, with `model.yaml` and `tokenizer.yaml`), `optimizer.pt`, `lr_scheduler.pt`, `scaler.pt`, and `training_state.pt` with the recorded `step` (and `n_split_steps`).
