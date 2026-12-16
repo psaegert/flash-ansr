@@ -338,6 +338,42 @@ def thaw_typed_literals(expression: Sequence[str], simplipy_engine: SimpliPyEngi
     return thawed, dict(sites)
 
 
+#: What happens to a value the model WROTE at a fittable site (a coefficient, a shift, a factor it
+#: spelled as an integer, a fraction or the ``pi`` symbol instead of a placeholder).
+#:
+#: * ``'refine'``           -- the value is a fitted constant like any placeholder; a candidate that
+#:                            also has placeholders is fitted by the ordinary multi-restart search, so
+#:                            the written value is not used as a start. THE DEFAULT (unchanged
+#:                            behaviour for models that write few values).
+#: * ``'freeze_then_free'`` -- a cascade for models that write exact values where they mean them.
+#:                            Round one fits the placeholders only, every written value VERBATIM
+#:                            (``refine_scope='placeholders'``; a candidate without placeholders is
+#:                            then evaluated as written, without an optimizer). Round two is a
+#:                            DUPLICATE with the written values freed: one start, seeded at round one's
+#:                            optimum for the placeholders and at the written value for each value, and
+#:                            no restarts after it. Both stand in the pool and the ranking decides: a
+#:                            freed value replaces the written one only where the data pay for its
+#:                            extra digits. The typed thaw (``typed_spans``) then starts from whichever
+#:                            of the two rounds scores better. Needs ``refine_scope='fittable'``.
+ValueSpanPolicy = Literal['refine', 'freeze_then_free']
+VALUE_SPAN_POLICIES: tuple[str, ...] = ('refine', 'freeze_then_free')
+DEFAULT_VALUE_SPAN_POLICY: ValueSpanPolicy = 'refine'
+
+
+def written_value_sites(expression: Sequence[str], simplipy_engine: SimpliPyEngine) -> list[tuple[int, float]]:
+    """``(index, value)`` of every value written at a FITTABLE site of ``expression``.
+
+    These are the spelled literals ``refine_scope='fittable'`` fits and ``'placeholders'`` keeps:
+    the slots of the one scope that are not slots of the other, read from the same definition
+    (:func:`refinement_slots`). Typed literals (exponents, root indices, orders) are not among
+    them. Raises whatever the role walk raises on a malformed expression.
+    """
+    placeholders = set(refinement_slots(list(expression), simplipy_engine, 'placeholders'))
+    return [(index, literal_value(expression[index]))
+            for index in refinement_slots(list(expression), simplipy_engine, 'fittable')
+            if index not in placeholders]
+
+
 def typed_thaw_subsets(expression: Sequence[str], simplipy_engine: SimpliPyEngine,
                        policy: TypedSpanPolicy) -> list[tuple[int, ...]]:
     """The typed-site subsets a policy asks to refit, frozen round EXCLUDED (it is the parent).

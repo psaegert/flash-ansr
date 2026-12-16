@@ -15,7 +15,8 @@ from dataclasses import dataclass, field, fields
 from typing import Any, Literal, Mapping
 
 from flash_ansr.refine import (RefineScope, TypedSpanPolicy, DEFAULT_REFINE_SCOPE, DEFAULT_TYPED_SPAN_POLICY,
-                               TYPED_SPAN_POLICIES, ERROR_WEIGHTS, ErrorWeights)
+                               TYPED_SPAN_POLICIES, ValueSpanPolicy, DEFAULT_VALUE_SPAN_POLICY, VALUE_SPAN_POLICIES,
+                               ERROR_WEIGHTS, ErrorWeights)
 from flash_ansr.scoring import RankingConfig, resolve_ranking
 from flash_ansr.spelling import ConstantLadderConfig
 from flash_ansr.utils.cpus import available_cores
@@ -35,7 +36,9 @@ class RefineConfig:
     ``method`` / ``n_restarts`` / ``p0_noise`` / ``p0_noise_kwargs`` drive the optimizer;
     ``scope`` says which literals of a candidate the refiner may move (``'fittable'``: the model
     predicts the typed literals -- exponents, root indices -- and the refiner fits the rest);
-    ``typed_spans`` what happens to a PREDICTED literal in a typed position; ``constant_ladder``
+    ``typed_spans`` what happens to a PREDICTED literal in a typed position; ``value_spans`` what happens to a value
+    the model WROTE at a fittable site (``'freeze_then_free'``: placeholders first, then the values freed once from
+    where they were written; :data:`flash_ansr.refine.ValueSpanPolicy`); ``constant_ladder``
     the post-fit re-spelling (``True`` = defaults, ``False``/``None`` = off, a mapping overrides);
     ``prune_constant_budget`` how many top candidates (count, or a fraction in (0, 1]) get
     constant-pruning variants; ``numpy_errors`` the floating-point error policy in force during
@@ -51,6 +54,7 @@ class RefineConfig:
     p0_noise_kwargs: Mapping[str, Any] | None = field(default_factory=lambda: {'loc': 0.0, 'scale': 5.0})
     scope: RefineScope = DEFAULT_REFINE_SCOPE
     typed_spans: TypedSpanPolicy = DEFAULT_TYPED_SPAN_POLICY
+    value_spans: ValueSpanPolicy = DEFAULT_VALUE_SPAN_POLICY
     constant_ladder: Mapping[str, Any] | bool | None = True
     prune_constant_budget: float = 0.0
     numpy_errors: Literal['ignore', 'warn', 'raise', 'call', 'print', 'log'] | None = 'ignore'
@@ -67,6 +71,13 @@ class RefineConfig:
             raise ValueError(f"RefineConfig.scope must be 'placeholders', 'fittable' or 'all'; got {self.scope!r}")
         if self.typed_spans not in TYPED_SPAN_POLICIES:
             raise ValueError(f"RefineConfig.typed_spans must be one of {TYPED_SPAN_POLICIES}; got {self.typed_spans!r}")
+        if self.value_spans not in VALUE_SPAN_POLICIES:
+            raise ValueError(f"RefineConfig.value_spans must be one of {VALUE_SPAN_POLICIES}; got {self.value_spans!r}")
+        if self.value_spans == 'freeze_then_free' and self.scope != 'fittable':
+            # 'placeholders' never frees a written value and 'all' frees typed literals with them: the cascade's two
+            # rounds are defined against 'fittable' only
+            raise ValueError("RefineConfig.value_spans='freeze_then_free' needs scope='fittable'; "
+                             f"got scope={self.scope!r}")
         if self.numpy_errors is not None and self.numpy_errors not in NUMPY_ERROR_POLICIES:
             raise ValueError(f"RefineConfig.numpy_errors must be one of {NUMPY_ERROR_POLICIES} or None; got {self.numpy_errors!r}")
         if self.error_weights not in ERROR_WEIGHTS:

@@ -30,8 +30,11 @@ FIT_FAILED = 1    # a VALID expression whose constant refinement did not converg
 INVALID = 2       # not a valid expression (rejected before refinement)
 
 #: 4: n_points (the two-part code's support size); 5: per-candidate n_rows, coverage, fvu_all; 6: the weighted fit
-#: under error bars of y (per-candidate wfvu, wfvu_all, chi2, ndf, chi2_ndf)
-RESULT_FORMAT_VERSION = 6
+#: under error bars of y (per-candidate wfvu, wfvu_all, chi2, ndf, chi2_ndf); 7: per-candidate value_frozen, value_thaw
+RESULT_FORMAT_VERSION = 7
+#: The formats `FitResult.load` reads: format 7 only adds fields with defaults, so a format-6 payload loads with both
+#: value labels at their defaults.
+READABLE_RESULT_FORMATS = (6, RESULT_FORMAT_VERSION)
 
 
 @dataclass
@@ -59,6 +62,8 @@ class Candidate:
     spelling: str | None = None         # constant-ladder variant: which fitted constants were re-spelled how (``c0=/ 3 2;c2=0``); None for a fitted draw
     typed_frozen: int = 0               # PREDICTED literals kept verbatim in a typed position (pow exponent / rootn index); 0 on the shipped path
     typed_thaw: str | None = None       # a `freeze_then_free` duplicate: the typed token indices it re-fitted; None otherwise
+    value_frozen: int = 0               # values the model WROTE at fittable sites the fit kept verbatim (round one of `value_spans='freeze_then_free'`)
+    value_thaw: str | None = None       # token indices of the written values this row fits instead of keeping; None otherwise
     # Missing input values: a candidate is fitted on the rows where its own inputs (and y) are present. `fvu` is the
     # FVU on those rows; the ranking codes every row (scoring.ranking_fvu), so read `fvu` together with `coverage`.
     n_rows: int | None = None           # rows the candidate was fitted and scored on
@@ -294,6 +299,8 @@ class FitResult:
                 "spelling": c.spelling,
                 "typed_frozen": c.typed_frozen,
                 "typed_thaw": c.typed_thaw,
+                "value_frozen": c.value_frozen,
+                "value_thaw": c.value_thaw,
             }
             for c in self.candidates
         ]
@@ -322,9 +329,9 @@ class FitResult:
         with open(path, 'rb') as fh:
             payload = pickle.load(fh)
         version = int(payload.get('format_version', 0))
-        if version != RESULT_FORMAT_VERSION:
+        if version not in READABLE_RESULT_FORMATS:
             raise ValueError(
-                f"FitResult payload format {version} is not the supported format {RESULT_FORMAT_VERSION}: it was saved by "
+                f"FitResult payload format {version} is not a supported format {READABLE_RESULT_FORMATS}: it was saved by "
                 f"another version of flash-ansr (format 5 adds each candidate's coverage, format 6 its weighted fit "
                 f"under error bars; the ranking reads both). Re-run the fit with this version.")
         return cls(
@@ -377,20 +384,22 @@ def build_candidate_ledger(
     (present in ``results``, synthesized in refinement, absent from the gen pool) ride along FIT_OK.
     The token column is the raw beam ids (decode offline if needed).
     """
-    def _key(raw_beam: Sequence[Any], spelling: Any, typed_thaw: Any = None) -> tuple:
-        return (tuple(int(t) for t in raw_beam), str(spelling or ""), str(typed_thaw or ""))
+    def _key(raw_beam: Sequence[Any], spelling: Any, typed_thaw: Any = None, value_thaw: Any = None) -> tuple:
+        return (tuple(int(t) for t in raw_beam), str(spelling or ""), str(typed_thaw or ""), str(value_thaw or ""))
 
     # Keyed on the beam AND what was done to it: a re-spelled variant (constant ladder) and a
     # typed-span duplicate (`refiner_typed_spans='freeze_then_free'`, which refits the candidate with
     # its predicted exponent thawed) both share their parent's beam and are rows of their own. Keying
     # on the beam alone made a duplicate collide with its parent, so the ledger came back SHORTER
-    # than the candidate list it is supposed to cover.
+    # than the candidate list it is supposed to cover. The value cascade's duplicate (written values freed,
+    # `value_thaw`) is a row of its own for the same reason.
     fitted: dict[tuple, tuple[int, dict]] = {
-        _key(r["raw_beam"], r.get("spelling"), r.get("typed_thaw")): (i, r) for i, r in enumerate(results)}
+        _key(r["raw_beam"], r.get("spelling"), r.get("typed_thaw"), r.get("value_thaw")): (i, r)
+        for i, r in enumerate(results)}
     # a variant that REPLACED its parent (a tie in score) is the fitted result of that beam
     for i, r in enumerate(results):
         if r.get("spelling") and r.get("replaces_parent"):
-            fitted.setdefault(_key(r["raw_beam"], "", r.get("typed_thaw")), (i, r))
+            fitted.setdefault(_key(r["raw_beam"], "", r.get("typed_thaw"), r.get("value_thaw")), (i, r))
 
     token_lists: list[list[int]] = []
     fvu: list[float] = []
@@ -488,9 +497,9 @@ def build_candidate_ledger(
         _unfitted_row(v)
 
     for i, pruned in enumerate(results):
-        key = _key(pruned["raw_beam"], pruned.get("spelling"), pruned.get("typed_thaw"))
+        key = _key(pruned["raw_beam"], pruned.get("spelling"), pruned.get("typed_thaw"), pruned.get("value_thaw"))
         if key in seen or (pruned.get("spelling") and pruned.get("replaces_parent")
-                           and _key(pruned["raw_beam"], "", pruned.get("typed_thaw")) in seen):
+                           and _key(pruned["raw_beam"], "", pruned.get("typed_thaw"), pruned.get("value_thaw")) in seen):
             continue
         seen.add(key)
         token_lists.append(list(key[0]))

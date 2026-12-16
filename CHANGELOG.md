@@ -28,8 +28,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `length_split` would take in pieces and the target lengths over N problems of a training config, sha256 digests of
   the seeded stream's first batches, and the environment (`PYTHONHASHSEED`, package versions, install sources and
   imported module files), as one JSON record.
+- **Written values are fitted after the placeholders** (`RefineConfig.value_spans: "freeze_then_free"`, with
+  `scope: "fittable"`). Round one fits the placeholders only and keeps every value the model wrote at a fittable site
+  as written; a candidate without placeholders is evaluated as written. A duplicate of the expression the model wrote
+  then frees the written values from one start (round one's optimum for the placeholders, the written value for each
+  value), with no restart search after it. Both stand in the pool and the ranking decides, so a freed value replaces
+  the written one only where the data pay for its digits. The typed thaw (`typed_spans`) starts from whichever of the
+  two scores better. If round one has no valid fit, the candidate is fitted as without the cascade. In round one's
+  canonical form a literal that holds a fitted value (alone, or merged with a written one) is a slot. Rows carry
+  `value_frozen` and `value_thaw` (also in the candidate ledger, where the duplicate is a row of its own) and the scope
+  their fits belong to; result entries keep that scope and `deserialize_results_payload` rebuilds each refiner under it.
+  The default, `"refine"`, fits a written value like a placeholder, as before.
 
 ### Changed
+- **Saved fit results are format 7**: each candidate adds `value_frozen` and `value_thaw`. A format-6 result still
+  loads, with both at their defaults.
 - **SimpliPy is pinned to a commit** that carries `SimpliPyEngine.number_form`, which no SimpliPy release has yet.
   Installing flash-ansr builds SimpliPy from source (a Rust toolchain is needed). The pin is replaced with the release
   that carries `number_form` before the next flash-ansr release.

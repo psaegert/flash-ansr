@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping
 
 import numpy as np
 
-from flash_ansr.refine import Refiner
+from flash_ansr.refine import DEFAULT_REFINE_SCOPE, Refiner
 from flash_ansr.scoring import count_constants, is_constant_token
 from flash_ansr.utils.paths import substitute_root_path
 
@@ -102,6 +102,8 @@ def deserialize_results_payload(
                 expression=entry["expression"],
                 n_inputs=input_dim,
                 fits=fits,
+                # the fits belong to the scope the row was fitted under (round one of the value cascade: placeholders)
+                refine_scope=entry.get("refine_scope") or DEFAULT_REFINE_SCOPE,
             )
             entry["refiner"] = refiner
             entry["function"] = refiner.expression_lambda

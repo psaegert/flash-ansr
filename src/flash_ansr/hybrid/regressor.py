@@ -51,7 +51,7 @@ from symbolic_data.token_ops import apply_variable_mapping, normalize_expression
 
 from flash_ansr.hybrid.bridge import data_fingerprint, evaluate_prefix, literal_value, prefix_to_julia
 from flash_ansr.hybrid.candidates import pick_prediction, pysr_candidates, refine_settings, score_key
-from flash_ansr.inference import RESULT_FORMAT_VERSION, Candidate, CandidateLedger, FitResult
+from flash_ansr.inference import READABLE_RESULT_FORMATS, RESULT_FORMAT_VERSION, Candidate, CandidateLedger, FitResult
 from flash_ansr.removed import refuse_removed
 from flash_ansr.scoring import RankingConfig
 from flash_ansr.hybrid.clock import ClockState
@@ -778,7 +778,7 @@ class HybridFitResult(FitResult):
         """Read a saved hybrid result; ``engine`` (a simplipy engine) enables ``predict`` / rendering."""
         with open(path, 'rb') as fh:
             payload = pickle.load(fh)
-        if int(payload.get('format_version', 0)) != RESULT_FORMAT_VERSION or not payload.get('hybrid'):
+        if int(payload.get('format_version', 0)) not in READABLE_RESULT_FORMATS or not payload.get('hybrid'):
             raise ValueError("not a hybrid FitResult of the supported format")
         return cls(
             candidates=[HybridCandidate(**c) for c in payload['candidates']], ledger=CandidateLedger(**payload['ledger']),

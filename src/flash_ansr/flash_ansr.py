@@ -12,6 +12,7 @@ import math
 import time
 import hashlib
 import multiprocessing as mp
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 import contextlib
@@ -43,8 +44,8 @@ from flash_ansr.preprocessing import PromptPrefix, prepare_prompt_prefix
 from flash_ansr.removed import IEEE754_SPAN_TOKEN, ieee754_vocabulary_refusal
 from flash_ansr.refine import (Refiner, ConvergenceError, RefineScope, candidate_rows, candidate_view,
                                DEFAULT_REFINE_SCOPE, refinement_slots, literal_value,
-                               TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY, ErrorWeights,
-                               typed_literal_sites, thaw_typed_literals, typed_thaw_subsets,
+                               TypedSpanPolicy, DEFAULT_TYPED_SPAN_POLICY, ErrorWeights, ValueSpanPolicy,
+                               typed_literal_sites, thaw_typed_literals, typed_thaw_subsets, written_value_sites,
                                uniform_sigma, weighted_variance, y_sigma)
 from flash_ansr.tasks import score_outliers
 from flash_ansr.spelling import ConstantLadderConfig, ladder_floor, respell_fitted_candidate
@@ -106,6 +107,15 @@ class Result(TypedDict):
     #: The typed token indices this row re-fitted after the frozen round (the `freeze_then_free`
     #: duplicate), space separated; None for a row that is not such a duplicate.
     typed_thaw: str | None
+    #: How many values the model WROTE at fittable sites the fit of this row kept verbatim (round one of
+    #: `value_spans='freeze_then_free'`; its canonical form may since have merged or re-spelled some); 0 otherwise.
+    value_frozen: int
+    #: The token indices of the written values this row fits instead of keeping (the rows of the cascade after
+    #: round one), space separated, counted in the expression the row was fitted as; None for every other row.
+    value_thaw: str | None
+    #: The scope the row's fits belong to (`refinement_slots`): round one of the value cascade fits under
+    #: 'placeholders', every other row under the job's scope. A refiner rebuilt from the fits must use it.
+    refine_scope: str
     #: Rows the candidate was fitted and scored on: a finite y and every input it reads present.
     n_rows: int | None
     #: `n_rows` over the fit's rows with a finite y; below 1 only with missing input values.
@@ -264,7 +274,8 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
                         n_variables: int, refine_scope: RefineScope = DEFAULT_REFINE_SCOPE,
                         y: np.ndarray | None = None, method: str = 'curve_fit_lm', p0_noise: Any = 'normal',
                         p0_noise_kwargs: Any = None, n_restarts: int = 1, seed: int | None = None,
-                        y_bars: np.ndarray | None = None) -> tuple[Refiner, list[str], bool, bool]:
+                        y_bars: np.ndarray | None = None,
+                        written: Sequence[str] = ()) -> tuple[Refiner, list[str], bool, bool]:
     """The fitted candidate in simplipy's canonical form: the expression the certified price describes.
 
     Generation simplifies the SKELETON, where ``tanh(x)^c1 / tanh(x)^c2`` cannot cancel; the refiner then
@@ -281,7 +292,12 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     constants and the targets ``y`` are given, the canonical form is also fitted as itself, with ``method``,
     ``p0_noise``, ``p0_noise_kwargs``, ``n_restarts``, ``seed`` and ``y_bars`` (the weighted fit's error bars of y, see
     :meth:`Refiner.fit`) as the candidate's own refine used them, and the lowest loss is kept (:func:`_refit_merged`);
-    without ``y`` the carried values stand. Returns
+    without ``y`` the carried values stand.
+
+    ``written`` are the tokens of the values the fit kept verbatim (round one of the value cascade, fitted under
+    ``refine_scope='placeholders'``). A canonical literal spelled as one of them stays written; every other fittable
+    literal of the canonical form holds a fitted value (alone, or merged with a written one) and becomes a slot. Without
+    ``written`` the slots are the canonical form's literals under ``refine_scope``. Returns
     ``(refiner, expression, changed, same_slot_count)``: the input pair unchanged when the canonical form
     is not strictly shorter than the realized one (a re-spelling, not a collapse), when a slot value is
     not a plain number, when the carried refiner is not valid or when the prediction differs on a
@@ -300,7 +316,16 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     # (its surprise test decides whether a fraction is worth it).
     if len(simplified) >= len(realized) or not simplipy_engine.is_valid(simplified):
         return refiner, tokens, False, True
-    slots = refinement_slots(simplified, simplipy_engine, refine_scope)
+    if written:
+        remaining = Counter(written)
+        slots = []
+        for index in refinement_slots(simplified, simplipy_engine, 'fittable'):
+            if remaining[simplified[index]] > 0:
+                remaining[simplified[index]] -= 1
+            else:
+                slots.append(index)
+    else:
+        slots = refinement_slots(simplified, simplipy_engine, refine_scope)
     slot_set = set(slots)
     canonical = ['<constant>' if i in slot_set else tok for i, tok in enumerate(simplified)]
     # A merged slot is read with the shared numeral reader: simplipy >= 0.16 folds a fitted
@@ -534,7 +559,8 @@ _respell_result = respell_result   # the private spelling, kept for the refine w
 
 _RESPELL_PARENT_KEYS = ('log_prob', 'fvu', 'n_rows', 'coverage', 'fvu_all', 'score', 'expression', 'constant_count', 'mdl', 'complexity',
                         'requested_complexity', 'raw_beam', 'beam', 'raw_beam_decoded', 'constants_emitted',
-                        'pruned_variant', 'typed_frozen', 'typed_thaw', 'wfvu', 'wfvu_all', 'chi2', 'ndf', 'chi2_ndf')
+                        'pruned_variant', 'typed_frozen', 'typed_thaw', 'value_frozen', 'value_thaw', 'wfvu', 'wfvu_all',
+                        'chi2', 'ndf', 'chi2_ndf')
 
 
 def _respell_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -594,9 +620,12 @@ def _thawed_variants(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarra
         return []
     expression = list(parent['expression'])
     scope: RefineScope = payload.get('refine_scope', DEFAULT_REFINE_SCOPE)
+    # The parent's fits belong to the scope IT was fitted under: round one of the value cascade fits the placeholders
+    # only (its written values verbatim), while the duplicate is fitted under the job's scope.
+    parent_scope: RefineScope = parent.get('refine_scope') or scope
     parent_values = np.asarray(fits[0][0], dtype=float).ravel()
     try:
-        parent_slots = refinement_slots(expression, simplipy_engine, scope)
+        parent_slots = refinement_slots(expression, simplipy_engine, parent_scope)
     except Exception:  # noqa: BLE001
         return []
     if len(parent_slots) != parent_values.size:
@@ -610,6 +639,9 @@ def _thawed_variants(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarra
             continue
         try:
             slots = refinement_slots(thawed, simplipy_engine, scope)
+            # a parent that kept its written values verbatim has no fitted value for them: they start where the
+            # model wrote them, as the thawed exponent does
+            written_seeds = dict(written_value_sites(thawed, simplipy_engine)) if parent_scope != scope else {}
         except Exception:  # noqa: BLE001
             continue
         # p0 per slot IN SLOT ORDER: the predicted value for a thawed exponent, round one's fitted
@@ -621,6 +653,8 @@ def _thawed_variants(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarra
                 p0.append(float(thawed_values[index]))
             elif index in seed_by_index:
                 p0.append(seed_by_index[index])
+            elif index in written_seeds:
+                p0.append(float(written_seeds[index]))
             else:
                 break
         if not p0 or len(p0) != len(slots):
@@ -639,6 +673,9 @@ def _thawed_variants(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarra
             # a thawed duplicate carries the mark too. Set on the result after the fact, the child was
             # already cloned without it and read as a plain candidate's child (2026-09-12 attribution).
             'typed_thaw': ' '.join(str(index) for index in subset),
+            # under the value cascade the written values are free in this duplicate too
+            'value_frozen': 0,
+            'value_thaw': _value_thaw_mark(payload, thawed, simplipy_engine),
             'seed': _candidate_refine_seed(payload.get('seed'), ('thaw', *map(str, subset))),
         })
         child, _warning = _fit_one_candidate(child_payload, simplipy_engine, X, y)
@@ -767,6 +804,113 @@ def _fit_stats(payload: dict[str, Any], refiner: Refiner, X: np.ndarray, y: np.n
             'chi2': chi2, 'ndf': ndf, 'chi2_ndf': chi2 / ndf if ndf > 0 else float('nan')}
 
 
+def _value_thaw_mark(payload: dict[str, Any], expression: Sequence[str], simplipy_engine: Any) -> str | None:
+    """The ``value_thaw`` mark of a row fitted with its written values free: their token indices, space separated.
+    None outside the value cascade, and for an expression without written values."""
+    if payload.get('value_spans') != 'freeze_then_free':
+        return None
+    try:
+        sites = written_value_sites(expression, simplipy_engine)
+    except Exception:  # noqa: BLE001
+        return None
+    return ' '.join(str(index) for index, _ in sites) or None
+
+
+def _freed_values_variant(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarray, y: np.ndarray,
+                          parent: dict[str, Any]) -> dict[str, Any] | None:
+    """Round two of ``value_spans='freeze_then_free'``: the candidate with its written values freed.
+
+    ``parent`` is round one (placeholders fitted, written values verbatim). The duplicate fits every placeholder AND
+    every written value from ONE start: round one's optimum for the placeholders, the written value for each value.
+    No restart search follows it: a value the model wrote is either near the optimum or not worth its digits, and the
+    ranking weighs the duplicate against round one on its own price. (A canonical form that merges constants is
+    refitted as itself afterwards, as for every candidate.) It starts from the expression the model wrote, not from
+    round one's canonical form, which can merge a written value into a fitted constant or re-spell it (``* 1/2 x1``
+    as ``/ x1 2``); its ``value_thaw`` mark counts token indices in that expression. Returns None when round one's
+    optimum (``values_as_fitted``) does not line up with the placeholders or when the seeded fit fails; round one
+    stands either way.
+    """
+    values = parent.get('values_as_fitted')
+    if values is None:
+        return None
+    expression = list(payload['expression'])
+    scope: RefineScope = payload.get('refine_scope', DEFAULT_REFINE_SCOPE)
+    parent_values = np.asarray(values, dtype=float).ravel()
+    try:
+        parent_slots = refinement_slots(expression, simplipy_engine, 'placeholders')
+        slots = refinement_slots(expression, simplipy_engine, scope)
+        written = written_value_sites(expression, simplipy_engine)
+    except Exception:  # noqa: BLE001
+        return None
+    if not written or len(parent_slots) != parent_values.size:
+        return None
+    seeds = {index: float(value) for index, value in zip(parent_slots, parent_values)}
+    seeds.update({index: float(value) for index, value in written})
+    if any(index not in seeds for index in slots):
+        return None
+    child_payload = dict(payload)
+    child_payload.update({
+        'expression': expression,
+        'constant_count': sum(1 for tok in expression if FlashANSR._is_constant_token(tok)),
+        'p0': [seeds[index] for index in slots],
+        'seeded_only': True,
+        'value_frozen': 0,
+        'value_thaw': ' '.join(str(index) for index, _ in written),
+        'seed': _candidate_refine_seed(payload.get('seed'), ('values', *(str(index) for index, _ in written))),
+    })
+    child, _warning = _fit_one_candidate(child_payload, simplipy_engine, X, y)
+    return child
+
+
+def _refine_value_cascade(payload: dict[str, Any], simplipy_engine: Any, X: np.ndarray,
+                          y: np.ndarray) -> tuple[dict[str, Any] | None, str | None]:
+    """``value_spans='freeze_then_free'``: placeholders first, then the written values once, then the typed thaw.
+
+    1. Round one fits the placeholders only; every written value and every typed literal stays as written
+       (``refine_scope='placeholders'``). It is the returned row (``value_frozen`` = how many values the fit kept). Its
+       canonical form keeps a written value only while it spells it verbatim; a literal that holds a fitted value is
+       a slot (:func:`canonicalize_fitted` with ``written``).
+    2. Round two (:func:`_freed_values_variant`) frees the written values, seeded where they were written: a duplicate
+       in ``result['thawed']``, ranked against round one.
+    3. The typed thaw (``typed_spans``, :func:`_thawed_variants`) starts from whichever of rounds one and two scores
+       better (round one on a tie, and under a ranking without a scalar score).
+
+    A candidate without written values takes the path every other candidate takes, unchanged. If round one finds no
+    valid fit (a written value that makes the candidate undefined on the data), the candidate is fitted as without
+    the cascade, values free, and labelled as a plain fit. A written value is never searched over: round two starts
+    once from it, so a value far from the optimum (a wrong frequency) is replaced only if that one start, or the
+    typed thaw, reaches a better fit. Under ``converge_error='raise'`` a round without a valid fit raises, as any
+    fit does.
+    """
+    try:
+        written = written_value_sites(payload['expression'], simplipy_engine)
+    except Exception:  # noqa: BLE001
+        written = []
+    frozen: dict[str, Any] | None = None
+    warning: str | None = None
+    if written:
+        frozen_payload = dict(payload)
+        frozen_payload.update({'refine_scope': 'placeholders', 'p0': None, 'value_frozen': len(written)})
+        frozen, warning = _fit_one_candidate(frozen_payload, simplipy_engine, X, y)
+    if frozen is None:
+        result, warning = _fit_one_candidate(payload, simplipy_engine, X, y)
+        if result is not None and payload.get('typed_frozen'):
+            variants = _thawed_variants(payload, simplipy_engine, X, y, result)
+            if variants:
+                result['thawed'] = variants
+        return result, warning
+    duplicates: list[dict[str, Any]] = []
+    freed = _freed_values_variant(payload, simplipy_engine, X, y, frozen)
+    if freed is not None:
+        duplicates.append(freed)
+    if payload.get('typed_frozen'):
+        parent = min([frozen, *duplicates], key=_score_or_inf)   # min keeps the first on a tie: round one
+        duplicates.extend(_thawed_variants(payload, simplipy_engine, X, y, parent))
+    if duplicates:
+        frozen['thawed'] = duplicates
+    return frozen, warning
+
+
 def _refine_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
     simplipy_engine = payload.get('simplipy_engine') or _GLOBAL_SIMPLIPY_ENGINE
     if simplipy_engine is None:
@@ -774,6 +918,8 @@ def _refine_candidate_worker(payload: dict[str, Any]) -> tuple[dict[str, Any] | 
 
     X, y = _resolve_refinement_arrays(payload)
     X, y, payload = _candidate_rows(payload, X, y)
+    if payload.get('value_spans') == 'freeze_then_free':
+        return _refine_value_cascade(payload, simplipy_engine, X, y)
     result, warning = _fit_one_candidate(payload, simplipy_engine, X, y)
     if result is not None and payload.get('typed_frozen'):
         # Only a candidate that actually FROZE something has a thaw to run; the rest are already
@@ -845,7 +991,8 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
         # and a strictly worse `<constant> * x1` decoy scored +0.2224 and was ranked FIRST.
         # Skip the fallback only when the verbatim fit already explains the data to the bar the
         # benchmark itself calls a perfect recovery; nothing downstream can improve on that.
-        if p0_values is None or not (verbatim_fvu <= _T11_ACCEPT_FVU):
+        # `seeded_only` (round two of the value cascade): the seeded start is the whole fit, by design.
+        if not payload.get('seeded_only') and (p0_values is None or not (verbatim_fvu <= _T11_ACCEPT_FVU)):
             # Exploratory refinement -- and the T11 fallback on a bad init: the verbatim
             # attempt consumes no RNG, so this call sees the same stream an init-free
             # worker would and reproduces its fits exactly.
@@ -897,11 +1044,18 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
     # A collapse that merges constants is fitted again as itself (canonicalize_fitted with `y`): the carried
     # values are only where the fit of the longer form stopped, so the loss, FVU and score are taken after it.
     expression_as_fitted = list(payload['expression'])
+    # Round one of the value cascade kept the written values verbatim: its canonical form keeps the ones it still spells
+    # and fits the rest of its literals (a written value merged with a fitted constant is fitted from then on).
+    written_tokens = ([expression_as_fitted[index] for index, _ in written_value_sites(expression_as_fitted, simplipy_engine)]
+                      if payload.get('value_frozen') else [])
+    # ... and hands its optimum, in the expression the model wrote, to round two (:func:`_freed_values_variant`)
+    values_as_fitted = ([float(v) for v in np.asarray(refiner._all_constants_values[0][0], dtype=float).ravel()]
+                        if payload.get('value_frozen') else None)
     refiner, canonical_expression, canonicalized, same_slots = canonicalize_fitted(
         simplipy_engine, refiner, expression_as_fitted, X,
         n_variables=int(payload['n_variables']), refine_scope=payload.get('refine_scope', DEFAULT_REFINE_SCOPE),
         y=y, method=payload['method'], p0_noise=payload['p0_noise'], p0_noise_kwargs=payload['p0_noise_kwargs'],
-        n_restarts=payload['n_restarts'], seed=payload.get('seed'), y_bars=sigma)
+        n_restarts=payload['n_restarts'], seed=payload.get('seed'), y_bars=sigma, written=written_tokens)
     stats = _fit_stats(payload, refiner, X, y)
     fvu = stats['fvu']
     if canonicalized:
@@ -971,7 +1125,13 @@ def _fit_one_candidate(payload: dict[str, Any], simplipy_engine: Any,
         # row from its duplicate.
         'typed_frozen': int(payload.get('typed_frozen', 0) or 0),
         'typed_thaw': payload.get('typed_thaw'),
+        # the written values this row kept verbatim / fitted from where they were written (the value cascade)
+        'value_frozen': int(payload.get('value_frozen', 0) or 0),
+        'value_thaw': payload.get('value_thaw'),
+        # the scope these fits belong to: the result entry and the ladder rebuild the refiner under it
+        'refine_scope': payload.get('refine_scope', DEFAULT_REFINE_SCOPE),
         'thawed': None,
+        **({'values_as_fitted': values_as_fitted} if values_as_fitted is not None else {}),
         # the spelling the refiner fitted, when the canonical form emitted above differs from it
         'expression_as_fitted': expression_as_fitted if canonicalized else None,
     }
@@ -1732,6 +1892,10 @@ class FlashANSR(BaseEstimator):
         return self.refine.typed_spans
 
     @property
+    def refiner_value_spans(self) -> ValueSpanPolicy:
+        return self.refine.value_spans
+
+    @property
     def constant_ladder(self) -> ConstantLadderConfig | None:
         return self.refine.ladder
 
@@ -2297,6 +2461,9 @@ class FlashANSR(BaseEstimator):
             'replaces_parent': bool(payload.get('replaces_parent', False)),
             'typed_frozen': int(payload.get('typed_frozen', 0) or 0),
             'typed_thaw': payload.get('typed_thaw'),
+            'value_frozen': int(payload.get('value_frozen', 0) or 0),
+            'value_thaw': payload.get('value_thaw'),
+            'refine_scope': payload.get('refine_scope', self.refiner_scope),
         }
 
         return entry
@@ -2489,6 +2656,8 @@ class FlashANSR(BaseEstimator):
                 spelling=r.get('spelling'),
                 typed_frozen=int(r.get('typed_frozen', 0) or 0),
                 typed_thaw=r.get('typed_thaw'),
+                value_frozen=int(r.get('value_frozen', 0) or 0),
+                value_thaw=r.get('value_thaw'),
                 n_rows=None if r.get('n_rows') is None else int(r['n_rows']),
                 coverage=float(r.get('coverage', 1.0)),
                 fvu_all=float(r.get('fvu_all', r.get('fvu', float('nan')))),
@@ -2832,7 +3001,8 @@ class FlashANSR(BaseEstimator):
                 job.update({
                     'fits': [(np.asarray(c, dtype=float), (np.asarray(cov) if cov is not None and getattr(cov, 'size', None) else None), float(loss))
                              for c, cov, loss in entry['fits']],
-                    'refine_scope': self.refiner_scope,
+                    # the scope the entry's fits belong to (round one of the value cascade fits placeholders only)
+                    'refine_scope': getattr(entry.get('refiner'), 'refine_scope', None) or self.refiner_scope,
                     'n_variables': self.n_variables,
                     'n_restarts': self.n_restarts,
                     'method': self.refiner_method,
@@ -2947,6 +3117,7 @@ class FlashANSR(BaseEstimator):
                 'pruned_variant': False,
                 'typed_spans': self.refiner_typed_spans,
                 'typed_frozen': typed_frozen,
+                'value_spans': self.refiner_value_spans,
                 'n_variables': self.n_variables,
                 'n_restarts': self.n_restarts,
                 'method': self.refiner_method,
