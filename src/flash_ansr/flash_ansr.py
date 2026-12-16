@@ -72,6 +72,7 @@ from flash_ansr.utils.tensor_ops import pad_input_set
 from flash_ansr.inference import Candidate, FitResult, build_candidate_ledger, _best_constants
 from flash_ansr.estimator_config import RefineConfig, ComputeConfig, ranking_from
 from simplipy.engine import Mode
+from simplipy.utils import is_constant_placeholder
 
 
 class Result(TypedDict):
@@ -294,10 +295,11 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     :meth:`Refiner.fit`) as the candidate's own refine used them, and the lowest loss is kept (:func:`_refit_merged`);
     without ``y`` the carried values stand.
 
-    ``written`` are the tokens of the values the fit kept verbatim (round one of the value cascade, fitted under
-    ``refine_scope='placeholders'``). A canonical literal spelled as one of them stays written; every other fittable
-    literal of the canonical form holds a fitted value (alone, or merged with a written one) and becomes a slot. Without
-    ``written`` the slots are the canonical form's literals under ``refine_scope``. Returns
+    ``written`` are the tokens of the values the fit kept verbatim. A canonical literal spelled as one of them stays
+    written; every other fittable literal of the canonical form holds a fitted value (alone, or merged with a written
+    one) and becomes a slot. A fit under ``refine_scope='placeholders'`` kept every literal of ``expression`` at a
+    fittable site verbatim (a spelled ladder value, a value the model wrote), so without ``written`` those are the
+    written values; under the other scopes the slots are the canonical form's literals under ``refine_scope``. Returns
     ``(refiner, expression, changed, same_slot_count)``: the input pair unchanged when the canonical form
     is not strictly shorter than the realized one (a re-spelling, not a collapse), when a slot value is
     not a plain number, when the carried refiner is not valid or when the prediction differs on a
@@ -316,7 +318,10 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     # (its surprise test decides whether a fraction is worth it).
     if len(simplified) >= len(realized) or not simplipy_engine.is_valid(simplified):
         return refiner, tokens, False, True
-    if written:
+    if refine_scope == 'placeholders' and not written:
+        written = [tokens[i] for i in refinement_slots(tokens, simplipy_engine, 'fittable')
+                   if not is_constant_placeholder(tokens[i])]
+    if written or refine_scope == 'placeholders':
         remaining = Counter(written)
         slots = []
         for index in refinement_slots(simplified, simplipy_engine, 'fittable'):
