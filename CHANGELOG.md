@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `length_split` would take in pieces and the target lengths over N problems of a training config, sha256 digests of
   the seeded stream's first batches, and the environment (`PYTHONHASHSEED`, package versions, install sources and
   imported module files), as one JSON record.
+  - It also counts the problems whose target holds `np.pi` or `np.e` (`n_problems_with_ground_constant`), and writes
+    fixed expressions holding them through the stream's own steps and through `prior.encode_candidate`
+    (`ground_constant_cases`: per case, whether the stream wrote it and whether the candidate has the same token ids).
 - **Written values are fitted after the placeholders** (`RefineConfig.value_spans: "freeze_then_free"`, with
   `scope: "fittable"`). Round one fits the placeholders only and keeps every value the model wrote at a fittable site
   as written; a candidate without placeholders is evaluated as written. A duplicate of the expression the model wrote

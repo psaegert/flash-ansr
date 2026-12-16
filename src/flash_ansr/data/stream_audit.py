@@ -6,6 +6,9 @@
   ``decoder_max_seq_len``): the stream counters (:attr:`FlashANSRDataset.stream_counters`, e.g. ``n_overlong_redrawn``
   and the exact format's value counters), the batches a ``length_split`` block would take in pieces, and quantiles of
   the target lengths;
+- **ground constants**: the problems drawn whose target holds ``np.pi`` or ``np.e`` (in the counts), and fixed
+  expressions holding them written through the stream's own steps and encoded as candidates
+  (:func:`ground_constant_cases`);
 - **hashes** of the first batches of the seeded one-worker stream (sha256 of every collated tensor), which repeat on
   the same machine with the same packages and the same ``PYTHONHASHSEED``;
 - **environment**: the Python and platform, ``PYTHONHASHSEED`` as set (``None`` means a random seed per process), and
@@ -41,6 +44,24 @@ AUDIT_PACKAGES = {"flash-ansr": "flash_ansr", "symbolic-data": "symbolic_data", 
                   "torch": "torch", "numpy": "numpy"}
 #: Quantiles of the target lengths in the report.
 LENGTH_QUANTILES = (0.5, 0.9, 0.99, 0.999, 1.0)
+#: The ground constants a target keeps as symbols (flash_ansr.data.streaming.write_target).
+GROUND_CONSTANTS = ("np.pi", "np.e")
+#: Concrete expressions (prefix) holding the ground constants, for :func:`ground_constant_cases`: each is written in
+#: the catalog's tagged canon, as the stream writes a target.
+GROUND_CONSTANT_CASES: dict[str, list[str]] = {
+    "pi*x1 + e*x2": ["+", "*", "np.pi", "x1", "*", "np.e", "x2"],
+    "2*pi*x1": ["*", "2", "*", "np.pi", "x1"],
+    "pi + 1.5*x1": ["+", "np.pi", "*", "1.5", "x1"],
+    "pi*x1^2": ["*", "np.pi", "pow", "x1", "2"],
+    "x1/(4*pi)": ["/", "x1", "*", "4", "np.pi"],
+    "pi^2*x1": ["*", "pow", "np.pi", "2", "x1"],
+    "x1/pi": ["/", "x1", "np.pi"],
+    "sqrt(pi)*x1": ["*", "pow", "np.pi", "0.5", "x1"],
+    "3/4*pi*x1": ["*", "0.75", "*", "np.pi", "x1"],
+    "x1/(2*pi*x2)": ["/", "x1", "*", "2", "*", "np.pi", "x2"],
+    "x1^2/(4*pi)": ["*", "0.25", "*", "pow", "np.pi", "-1", "pow", "x1", "2"],
+    "e*x1 + 1.5": ["+", "*", "np.e", "x1", "1.5"],
+}
 
 
 def package_provenance(name: str, module: str | None = None) -> dict[str, Any]:
@@ -138,6 +159,8 @@ def count_stream(dataset: FlashANSRDataset, *, n_problems: int, batch_size: int,
     lengths: list[int] = []
     n_batches = n_split = 0
     above = length_split[0] if length_split is not None else None
+    constant_ids = {token: dataset.tokenizer[token] for token in GROUND_CONSTANTS if token in dataset.tokenizer}
+    holding = dict.fromkeys([*constant_ids, "any"], 0)
     dataset.stream_counters.clear()
     for batch in dataset.iterate(steps=steps, batch_size=batch_size, num_workers=num_workers,
                                  max_seq_len=max_seq_len):
@@ -145,6 +168,11 @@ def count_stream(dataset: FlashANSRDataset, *, n_problems: int, batch_size: int,
         lengths.extend(_target_lengths(dataset, batch))
         if above is not None and dataset.token_bucket_length(batch) > above:
             n_split += 1
+        if constant_ids:
+            rows = [(batch["input_ids"] == index).any(dim=1) for index in constant_ids.values()]
+            for token, row in zip(constant_ids, rows):
+                holding[token] += int(row.sum())
+            holding["any"] += int(torch.stack(rows).any(dim=0).sum())
     array = np.asarray(lengths)
     return {
         "n_problems": len(lengths),
@@ -156,7 +184,55 @@ def count_stream(dataset: FlashANSRDataset, *, n_problems: int, batch_size: int,
             "n_above_split": int((array > above).sum()) if above is not None else None,
         },
         "stream_counters": dict(sorted(dataset.stream_counters.items())),
+        # problems whose target holds each ground constant the vocabulary has, and either of them
+        "n_problems_with_ground_constant": holding if constant_ids else None,
     }
+
+
+def ground_constant_cases(dataset: FlashANSRDataset) -> list[dict[str, Any]]:
+    """:data:`GROUND_CONSTANT_CASES` written as the stream writes a target and encoded as a candidate.
+
+    The stream's steps: ``write_target`` in the catalog's target canon, ``target_numerals`` in the vocabulary's
+    constants format, ``serialize_numeral_tokens``, the expression wrappers where the vocabulary has them, and the
+    tokenizer with ``oov='raise'``. The candidate: :func:`flash_ansr.prior.encode_candidate` on the tagged target.
+    Per case: ``target`` (the tagged canonical form), ``written`` (the stream wrote it), ``same_ids`` (the candidate's
+    token ids equal the stream's) and ``error`` (the first error raised, else ``None``). A vocabulary without
+    ``np.pi`` or ``np.e`` cannot write the cases holding it."""
+    from flash_ansr.data.serialization import serialize_numeral_tokens
+    from flash_ansr.data.streaming import _tagged_canonical_mode, target_numerals, write_target
+    from flash_ansr.prior import encode_candidate
+    from flash_ansr.utils import numerals
+
+    catalog = dataset.source.catalog
+    engine, tokenizer = catalog.simplipy_engine, dataset.tokenizer
+    mode = _tagged_canonical_mode(catalog)
+    constants_format = tokenizer.constants_format or numerals.CONSTANTS_FORMAT
+    wrap = "<expression>" in tokenizer and "</expression>" in tokenizer
+    cases = []
+    for name, expression in GROUND_CONSTANT_CASES.items():
+        case: dict[str, Any] = {"name": name, "target": None, "written": False, "same_ids": False, "error": None}
+        try:
+            problem = _ConcreteProblem(list(expression))
+            _, target, skeleton, literals, site_numerals = write_target(engine, problem, mode)
+            case["target"] = list(target)
+            spelled = target_numerals(engine, target, site_numerals, literals, constants_format, mode)
+            tokens, _numeric, _n_out = serialize_numeral_tokens(skeleton, spelled, constants_format)
+            stream_ids = tokenizer.encode(["<expression>", *tokens, "</expression>"] if wrap else tokens, oov="raise")
+            case["written"] = True
+            encoded = encode_candidate(list(target), engine=engine, tokenizer=tokenizer, wrap=wrap)
+            case["same_ids"] = encoded is not None and list(encoded[0]) == list(stream_ids)
+        except Exception as error:  # noqa: BLE001 -- recorded per case; a start check reads it
+            case["error"] = f"{type(error).__name__}: {error}"
+        cases.append(case)
+    return cases
+
+
+class _ConcreteProblem:
+    """A concrete expression as the stream receives a generative catalog's problem: literals in the tokens."""
+
+    def __init__(self, skeleton: list[str]) -> None:
+        self.skeleton = skeleton
+        self.constants: list[float] = []
 
 
 def audit_stream(train_config: str, *, n_problems: int, num_workers: int, seed: int = 0,
@@ -178,4 +254,5 @@ def audit_stream(train_config: str, *, n_problems: int, num_workers: int, seed: 
         record["counts"] = count_stream(dataset, n_problems=n_problems, batch_size=settings["batch_size"],
                                         max_seq_len=settings["max_seq_len"],
                                         length_split=settings["length_split"], num_workers=num_workers)
+        record["ground_constant_cases"] = ground_constant_cases(dataset)
     return record

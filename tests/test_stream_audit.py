@@ -160,6 +160,51 @@ def test_the_counts_add_rows_split_batches_lengths_and_counters() -> None:
     assert unsplit["n_split_batches"] is None and unsplit["target_length"]["n_above_split"] is None
 
 
+class _RowStream(_Stream):
+    """A stub dataset whose raw batches are given row by row (token ids), with np.pi and np.e in its vocabulary."""
+
+    def __init__(self, batches: list[list[list[int]]], vocabulary: dict[str, int]) -> None:
+        super().__init__([])
+        self.tokenizer = vocabulary
+        self._rows = batches
+
+    def iterate(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        for rows in self._rows[:kwargs["steps"]]:
+            ids = torch.zeros(len(rows), max(map(len, rows)), dtype=torch.long)
+            for index, row in enumerate(rows):
+                ids[index, :len(row)] = torch.tensor(row)
+            self._bucket[id(ids)] = 0
+            yield {"input_ids": ids}
+
+
+def test_the_counts_add_the_problems_holding_a_ground_constant() -> None:
+    vocabulary = {"<pad>": 0, "x1": 3, "np.pi": 7, "np.e": 8}
+    batches = [[[3, 7], [3, 3]], [[7, 8, 3], [8]], [[3], [7, 7, 3]]]
+    counts = A.count_stream(_RowStream(batches, vocabulary), n_problems=6, batch_size=2,  # type: ignore[arg-type]
+                            max_seq_len=64, length_split=None, num_workers=1)
+    # a row counts once per constant however often it holds it; "any" counts rows holding either
+    assert counts["n_problems_with_ground_constant"] == {"np.pi": 3, "np.e": 2, "any": 4}
+    only_pi = A.count_stream(_RowStream(batches, {"<pad>": 0, "x1": 3, "np.pi": 7}), n_problems=6,  # type: ignore[arg-type]
+                             batch_size=2, max_seq_len=64, length_split=None, num_workers=1)
+    assert only_pi["n_problems_with_ground_constant"] == {"np.pi": 3, "any": 3}
+    none = A.count_stream(_Stream([([3], 16, {})]), n_problems=1, batch_size=1,  # type: ignore[arg-type]
+                          max_seq_len=64, length_split=None, num_workers=1)
+    assert none["n_problems_with_ground_constant"] is None          # a vocabulary with neither: not counted
+
+
+def test_a_case_the_candidate_does_not_encode_as_the_stream_writes_is_recorded(tmp_path: Any, monkeypatch) -> None:
+    from flash_ansr import prior
+    from flash_ansr.data.data import FlashANSRDataset
+
+    settings = A.read_training_config(_config_dir(tmp_path))
+    dataset = FlashANSRDataset.from_config(settings["train_dataset"])
+    monkeypatch.setattr(prior, "encode_candidate", lambda *args, **kwargs: None)
+    cases = A.ground_constant_cases(dataset)
+    assert len(cases) == len(A.GROUND_CONSTANT_CASES)
+    assert all(case["written"] and not case["same_ids"] and case["error"] is None for case in cases)
+
+
 def test_an_audit_of_the_t83_stream(tmp_path: Any) -> None:
     """Hashes repeat within a process; counts cover the requested problems and agree with the lengths they report."""
     path = _config_dir(tmp_path, train={"batch_size": 8, "length_split": {"above_tokens": 32, "micro_batches": 2}})
@@ -176,4 +221,12 @@ def test_an_audit_of_the_t83_stream(tmp_path: Any) -> None:
     assert 0 <= counts["n_split_batches"] <= counts["n_batches"]
     assert first["settings"]["length_split"] == [32, 2]
     assert first["environment"]["PYTHONHASHSEED"] == os.environ.get("PYTHONHASHSEED")
+    # every fixed expression with np.pi or np.e is written by the stream and encodes as a candidate with its ids
+    cases = first["ground_constant_cases"]
+    assert [case["name"] for case in cases] == list(A.GROUND_CONSTANT_CASES)
+    assert all(case["written"] and case["same_ids"] and case["error"] is None for case in cases)
+    assert all(any(tok in ("np.pi", "np.e") for tok in case["target"]) for case in cases)
+    holding = counts["n_problems_with_ground_constant"]
+    assert set(holding) == {"np.pi", "np.e", "any"}
+    assert max(holding["np.pi"], holding["np.e"]) <= holding["any"] <= counts["n_problems"]
     json.dumps(first)
