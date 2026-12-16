@@ -309,6 +309,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **SimpliPy pinned to 8cf3804.** `number_form` gives every finite number a form, so a target literal whose numerator
+  or denominator is beyond 2^1022 (a subnormal, a value near the float64 maximum, a long mantissa below about
+  1e-292) is written by the exact constants format's rule instead of stopping the stream.
 - **Ground constants encode as candidates.** `prior.encode_candidate` masked `np.pi` and `np.e` as literal sites
   while `fittable_slots` skips them, so any expression holding one came back as no candidate: the oracle gave no
   prediction for such a law and `prior_sampling` discarded the draw. It now keeps them as symbols, like a training
