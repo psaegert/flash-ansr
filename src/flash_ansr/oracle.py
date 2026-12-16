@@ -9,7 +9,9 @@ refiner then fits the placeholders exactly as it fits a decoded candidate's, and
 oracle's budget. What it measures: how often fitting alone recovers a law whose structure is known.
 
 A ground truth the model's vocabulary cannot spell (a variable beyond the model's range, a token it lacks)
-yields no candidate, so the problem has no prediction.
+yields no candidate, so the problem has no prediction. The expression is encoded as given, with no change of
+dialect or canonical form: for a model trained on the tagged dialect, hand over the ground truth in that form
+(``symbolic_data.token_ops.tagged_canonical(engine, prefix, mode=...)``, in the catalog's simplify mode).
 """
 from __future__ import annotations
 

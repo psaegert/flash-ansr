@@ -56,19 +56,25 @@ def encode_candidate(expression: list[str], *, engine: Any, tokenizer: Any,
     per-site decision of :func:`flash_ansr.data.streaming.target_numerals` in the vocabulary's constants format,
     the tokenizer. A structural literal (pow exponent, rootn index) is spelled as its value; a fittable literal
     becomes the model's ``<constant>`` placeholder, or in the exact format its value where SimpliPy keeps it exact
-    (read in SimpliPy's default mode)."""
+    (read in SimpliPy's default mode). ``np.pi`` and ``np.e`` stay symbols, as in a training target.
+
+    The expression is encoded as given: no change of dialect or canonical form. For a model trained on the tagged
+    dialect, pass the target form it was trained on (``symbolic_data.token_ops.tagged_canonical(engine, prefix,
+    mode=...)`` in the catalog's simplify mode); binary-prefix operators are not in its vocabulary."""
     from flash_ansr.data.streaming import target_numerals
     from flash_ansr.utils.numerals import CONSTANTS_FORMAT
 
     constants_format = getattr(tokenizer, "constants_format", None) or CONSTANTS_FORMAT
     try:
-        masked, values = mask_literals_positional(engine, expression)
+        # np.pi / np.e are not literal sites of a target (write_target): fittable_slots skips them, so the
+        # values and numerals must skip them too, or a ground constant misaligns the slots
+        masked, values = mask_literals_positional(engine, expression, keep_specials=True)
         placeheld = fittable_slots(engine, expression)
     except NonFiniteExpressionError:
         return None
     if len(placeheld) != len(values) or any(not math.isfinite(v) for v in values):
         return None
-    site_numerals = literal_numerals(engine, expression)
+    site_numerals = literal_numerals(engine, expression, keep_specials=True)
     if len(site_numerals) != len(values):
         return None
     try:

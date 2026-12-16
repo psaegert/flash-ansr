@@ -309,6 +309,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **Ground constants encode as candidates.** `prior.encode_candidate` masked `np.pi` and `np.e` as literal sites
+  while `fittable_slots` skips them, so any expression holding one came back as no candidate: the oracle gave no
+  prediction for such a law and `prior_sampling` discarded the draw. It now keeps them as symbols, like a training
+  target (`write_target`), and writes the same tokens the stream writes. The oracle and `encode_candidate` encode the
+  expression as given; for a model trained on the tagged dialect, the caller passes its tagged canonical form.
 - **Gradient accumulation trains the whole batch's mean.** With `gradient_accumulation_steps` K > 1, a training
   step took each micro-batch's mean loss and divided by K. A token in micro-batch i then weighed (T / K) / T_i times
   its weight in the full batch, where T_i is the micro-batch's supervised tokens and T the batch's. So tokens in

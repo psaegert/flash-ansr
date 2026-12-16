@@ -197,7 +197,10 @@ The ceiling of the fitting stage: hand the refiner the true expression and see h
 recovers the law. `OracleConfig(expression=...)` takes the ground truth in prefix notation with its
 literals spelled, over the columns as `x1..xN`; it becomes one candidate in the model's own emission
 format (a fittable literal is a `<constant>` the refiner fits, a pow exponent or root index stays
-spelled), and refinement and ranking run on it unchanged. Its budget is the refiner's restarts.
+spelled, `np.pi` and `np.e` stay symbols), and refinement and ranking run on it unchanged. Its budget is the
+refiner's restarts. The expression is encoded as given: for a model trained on the tagged dialect, pass the ground
+truth in its tagged canonical form, `symbolic_data.token_ops.tagged_canonical(engine, prefix, mode=...)` in the
+catalog's simplify mode, since binary-prefix operators are not in that model's vocabulary.
 
 ```python
 from flash_ansr import FlashANSR, OracleConfig
