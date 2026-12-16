@@ -8,7 +8,7 @@ scikit-learn>=1.0
 scipy>=1.7
 # Pre-release pin: SimpliPyEngine.number_form is in no SimpliPy release yet. Replace with the release that carries it
 # before any flash-ansr release.
-simplipy @ git+https://github.com/psaegert/simplipy@8becff1137293b20ec5d627be75e7ec19cc369b3
+simplipy @ git+https://github.com/psaegert/simplipy@8cf3804b121d421465012990c7b982bc79587987
 # Pre-release pin: the noise levels, recording and exact-target options are in no symbolic-data release yet.
 # Replace with the release that carries them before any flash-ansr release.
 symbolic-data @ git+https://github.com/psaegert/symbolic-data@c6e0e5c9769e32110c3b4cee0304f6b9a6e8b445
