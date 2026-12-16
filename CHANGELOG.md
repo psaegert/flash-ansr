@@ -320,7 +320,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merged with a spelled one, then came out as a fixed numeral: the row carried no fitted values, `ndf` under error bars
   counted one degree of freedom too many per such value, and a merge of fitted values was not refit. The written values
   are now the literals the expression spelled at fittable sites, and every other fittable literal of the canonical form
-  is a slot. Score, constant count, complexity and the realized expression do not change.
+  is a slot. A written value the canon re-spells (`* 1/2 x1` -> `/ x1 2`, `+ x1 -3` -> `- x1 3`) stays written, here
+  and in round one of `value_spans`. A fitted value that comes out equal to a written value w up to sign or
+  reciprocal (w, -w, 1/w or -1/w, relative tolerance 1e-12) is read as written: it stays verbatim and `ndf` counts it
+  as written (for example c = 1 merged with a written 2). Score, constant count, complexity and the realized
+  expression do not change.
 - **Gradient accumulation trains the whole batch's mean.** With `gradient_accumulation_steps` K > 1, a training
   step took each micro-batch's mean loss and divided by K. A token in micro-batch i then weighed (T / K) / T_i times
   its weight in the full batch, where T_i is the micro-batch's supervised tokens and T the batch's. So tokens in

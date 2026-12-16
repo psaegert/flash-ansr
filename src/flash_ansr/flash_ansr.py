@@ -12,7 +12,6 @@ import math
 import time
 import hashlib
 import multiprocessing as mp
-from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 import contextlib
@@ -295,9 +294,10 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     :meth:`Refiner.fit`) as the candidate's own refine used them, and the lowest loss is kept (:func:`_refit_merged`);
     without ``y`` the carried values stand.
 
-    ``written`` are the tokens of the values the fit kept verbatim. A canonical literal spelled as one of them stays
-    written; every other fittable literal of the canonical form holds a fitted value (alone, or merged with a written
-    one) and becomes a slot. A fit under ``refine_scope='placeholders'`` kept every literal of ``expression`` at a
+    ``written`` are the tokens of the values the fit kept verbatim. A canonical literal that is one of them (spelled
+    the same way, or re-spelled by the canon as its negative or reciprocal, see :func:`_take_written`) stays written;
+    every other fittable literal of the canonical form holds a fitted value (alone, or merged with a written one) and
+    becomes a slot. A fit under ``refine_scope='placeholders'`` kept every literal of ``expression`` at a
     fittable site verbatim (a spelled ladder value, a value the model wrote), so without ``written`` those are the
     written values; under the other scopes the slots are the canonical form's literals under ``refine_scope``. Returns
     ``(refiner, expression, changed, same_slot_count)``: the input pair unchanged when the canonical form
@@ -322,13 +322,9 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
         written = [tokens[i] for i in refinement_slots(tokens, simplipy_engine, 'fittable')
                    if not is_constant_placeholder(tokens[i])]
     if written or refine_scope == 'placeholders':
-        remaining = Counter(written)
-        slots = []
-        for index in refinement_slots(simplified, simplipy_engine, 'fittable'):
-            if remaining[simplified[index]] > 0:
-                remaining[simplified[index]] -= 1
-            else:
-                slots.append(index)
+        remaining = list(written)
+        slots = [index for index in refinement_slots(simplified, simplipy_engine, 'fittable')
+                 if not _take_written(simplified[index], remaining)]
     else:
         slots = refinement_slots(simplified, simplipy_engine, refine_scope)
     slot_set = set(slots)
@@ -360,6 +356,34 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
                                 method=method, p0_noise=p0_noise, p0_noise_kwargs=p0_noise_kwargs,
                                 n_restarts=n_restarts, seed=seed, y_bars=y_bars)
     return carried, canonical, True, values.size == old_values.size
+
+
+def _take_written(token: str, remaining: list[str]) -> bool:
+    """Whether the canonical literal ``token`` is one of the ``remaining`` written values; if so, that value is
+    removed from ``remaining``. The canon re-spells a written value without changing it: ``* 1/2 x1`` becomes
+    ``/ x1 2`` and ``+ x1 -3`` becomes ``- x1 3``, so a literal matches a written value spelled the same way, or
+    one whose value is its negative, its reciprocal or the negative reciprocal.
+
+    The match cannot tell a fitted value from a written one when they come out equal: a literal holding a fitted value
+    (alone or merged) that equals ``w``, ``-w``, ``1/w`` or ``-1/w`` of a remaining written value ``w`` (relative
+    tolerance 1e-12) is read as that written value. It stays verbatim, the canonical form has no slot for it and
+    ``ndf`` counts it as written. For example ``* 2 * c x1`` fitted to c = 1 gives ``* 2 x1``, to c = -1 gives
+    ``* -2 x1`` and to c = 1/4 gives ``/ x1 2``: each literal is read as the written 2."""
+    if token in remaining:
+        remaining.remove(token)
+        return True
+    value = numeral_value(token)
+    if value is None or value == 0.0:
+        return False
+    for position, other in enumerate(remaining):
+        other_value = numeral_value(other)
+        if other_value is None or other_value == 0.0:
+            continue
+        if any(math.isclose(value, candidate, rel_tol=1e-12, abs_tol=0.0)
+               for candidate in (other_value, -other_value, 1.0 / other_value, -1.0 / other_value)):
+            del remaining[position]
+            return True
+    return False
 
 
 def _refit_merged(simplipy_engine: Any, carried: Refiner, canonical: Sequence[str], values: np.ndarray, loss: float,

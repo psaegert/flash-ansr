@@ -1,5 +1,6 @@
 """A canonical form keeps its fitted values adjustable. A literal of the canonical form that holds a fitted value
-(alone, or merged with a value the fit kept as written) is a slot, also after a fit under ``'placeholders'``."""
+(alone, or merged with a value the fit kept as written) is a slot, also after a fit under ``'placeholders'``; a
+written value stays written, also where the canon re-spells it (``* 1/2 x1`` -> ``/ x1 2``)."""
 import numpy as np
 import pytest
 from simplipy import SimpliPyEngine
@@ -41,6 +42,43 @@ class TestCanonicalizeUnderPlaceholders:
                                                                 refine_scope="placeholders")
         assert changed and same and canonical == ["*", "<constant>", "x1"]
         np.testing.assert_allclose(carried.all_constants_values[0][0], [1.3], rtol=1e-12)
+        np.testing.assert_allclose(carried.predict(X).reshape(-1), fitted.predict(X).reshape(-1), rtol=1e-12)
+
+    @pytest.mark.parametrize("expression, values, kept, fitted_value", [
+        # the canon writes `* 1/2 x1` as `/ x1 2`: the 2 is the written 1/2, the 0.8 the merged c1 c2
+        (["+", "sin", "*", "1/2", "x1", "*", "<constant>", "*", "<constant>", "x1"], [2.0, 0.4], "2", 0.8),
+        # and `+ x1 -3` as `- x1 3`: the 3 is the written -3, the 1.8 the merged x1 + c1 c2 x1
+        (["+", "+", "x1", "-3", "*", "<constant>", "*", "<constant>", "x1"], [2.0, 0.4], "3", 1.8),
+    ])
+    @pytest.mark.parametrize("pass_written", [False, True])
+    def test_a_written_value_the_canon_re_spells_stays_written(self, engine, expression, values, kept, fitted_value,
+                                                               pass_written):
+        X, _ = _data()
+        fitted = _carried(engine, expression, values)
+        written = [tok for tok in expression if tok not in ("<constant>", "x1", "+", "*", "sin")] if pass_written else ()
+        carried, canonical, changed, same = canonicalize_fitted(engine, fitted, expression, X, n_variables=1,
+                                                                refine_scope="placeholders", written=written)
+        assert changed and not same
+        assert canonical.count("<constant>") == 1 and kept in canonical
+        np.testing.assert_allclose(carried.all_constants_values[0][0], [fitted_value], rtol=1e-12)
+        np.testing.assert_allclose(carried.predict(X).reshape(-1), fitted.predict(X).reshape(-1), rtol=1e-12)
+
+    @pytest.mark.parametrize("c, canonical_form", [
+        (1.0, ["*", "2", "x1"]),           # 2 c = 2: the written 2 itself
+        (-1.0, ["*", "-2", "x1"]),         # 2 c = -2: its negative
+        (0.25, ["/", "x1", "2"]),          # 2 c = 1/2, spelled `/ x1 2`: its reciprocal
+    ])
+    def test_a_fitted_value_equal_to_a_written_one_up_to_sign_or_reciprocal_is_read_as_written(self, engine, c,
+                                                                                               canonical_form):
+        """The documented limit of the match: the merged value cannot be told from the written 2, so it stays
+        verbatim and the canonical form has no slot (ndf counts it as written)."""
+        X, _ = _data()
+        expression = ["*", "2", "*", "<constant>", "x1"]
+        fitted = _carried(engine, expression, [c])
+        carried, canonical, changed, same = canonicalize_fitted(engine, fitted, expression, X, n_variables=1,
+                                                                refine_scope="placeholders")
+        assert changed and not same and canonical == canonical_form
+        assert np.asarray(carried.all_constants_values[0][0]).size == 0
         np.testing.assert_allclose(carried.predict(X).reshape(-1), fitted.predict(X).reshape(-1), rtol=1e-12)
 
     def test_a_collapse_of_placeholders_keeps_a_slot(self, engine):
