@@ -1,0 +1,138 @@
+# v27.0-M-lc: the M shape trained on v25.0-T8.3-M's random-formula generator (Lample-Charton), with exact numbers in
+# the targets and data recorded the way a measurement records them. The changes to v25.0-T8.3-M:
+#   - numbers (tokenizer.yaml): constants_format 'uint_frac_exact'. A free parameter that SimpliPy keeps exact at a
+#     digit budget of 3 (SimpliPyEngine.number_form) is written as its value; every other free parameter is
+#     <constant>. Structural numbers are written at any size: integers above 100 continue with digit tokens _0.._9,
+#     integers from 10^6 on end in <e> k, and a negative value is neg before its magnitude;
+#   - 24 inputs, x1..x24 (encoder_max_n_variables 25);
+#   - noise levels: 20 % of problems exact; the rest draw y's level from a power law on [1e-16, 0.3] with exponent
+#     -0.913 (each decade carries about 22 % more weight than the one below; median 1.7e-4). Errors in x draw their
+#     level from the same law on [1e-16, 0.1]. Every noise draw is added with one rounding (addition: once_rounded);
+#   - recording: each input column and the target is written to finite resolution with probability 0.5 (significant
+#     digits or fixed decimals; a rounded input is a setting or a reading), and half of the constants are rounded to
+#     1..8 significant digits (the `recorded` literal prior);
+#   - the clean y is the double nearest the law's real value (exact_y), the support is drawn with one rounding
+#     (base uniform_real), and a problem's trials are drawn together (batch_trials);
+#   - decoder_max_seq_len 1024, with activation checkpointing; a batch whose targets pad past 512 tokens is taken in
+#     two micro-batches with the whole batch's loss (length_split), and a problem whose target is longer than 1024
+#     tokens is redrawn whole and counted (overlong: redraw);
+#   - 500k steps: warm-up to 1e-4 over 15k steps, constant to 400k, linear decay to 0 at 500k.
+# Everything else is v25.0-T8.3-M's. Its header follows.
+#
+# v25.0-T8.3-M: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
+# complexity in three forms, the 13 new operators) with:
+#   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
+#     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
+#     fraction <frac> <p> <q> (lowest terms, 2 <= q <= 100); any other structural number is a <constant> too.
+#     constants_format 'uint_frac_masked' (flash_ansr.utils.numerals), no IEEE-754 byte tokens, and only the tokens
+#     the stream can write;
+#   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
+#     complexity is stated only (as a control), never hypothesized;
+#   - erfc and harmonic at weight 0.01 each;
+#   - decoder_max_seq_len 512, an empirical value, not a bound (model.yaml); a longer training sequence stops
+#     the stream (no truncation);
+#   - T8's attention (no output gates, no QK-norm); every dense input projection under AdaMuon; absent inputs read as
+#     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
+#   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.
+#
+# Training stream: T8.1-120M's generative shape with the units augmentation (units_block below). Priors are pinned
+# explicitly, never defaulted.
+#
+# The complexity block is stated on 0.4 of instances and absent on the rest. A stated complexity is compact
+# (<float> tokens carrying their values on the numeric channel) and pure context: it is never a target.
+#
+# The noise mixture is applied post-acceptance, with one definition shared with evaluation.
+source:
+  catalog: './catalog_train.yaml'
+  sampling:
+    n_support: prior
+    n_validation: 0
+    noise:
+      # Structure x shape x level noise model with errors in x and error bars (symbolic-data's docs/noise.md; the
+      # flash-ansr side: design/T8.3_NOISE_AND_ERROR_BARS.md). The families live in symbolic_data.noise_registry. The
+      # bars are the noise's 16/84 % quantiles, quoted from the reading for value-dependent structures (proportional,
+      # power), so a bar never gives the clean value away. Levels are the standardized scale (1.4826 MAD = 1)
+      # relative to the robust spread of the clean values.
+      p_clean: 0.20
+      level: {name: power, lo: 1.0e-16, hi: 0.3, exponent: -0.913}   # median 1.7e-4
+      structure:
+        weights: {homoscedastic: 0.40, proportional: 0.30, power: 0.10, input: 0.10, random: 0.10}
+        power_exponent: [0.25, 0.75]       # sigma ~ |f|^q
+        input_slope: [-1.5, 1.5]           # sigma ~ exp(a z(rank x_j)), x_j one of the VISIBLE inputs
+        random_log_sd: [0.25, 1.0]         # per-point lognormal sigma, r ~ Uniform (stated in the block)
+        p_composed: 0.25                   # sigma^2 = floor^2 + structure^2 (non-homoscedastic only)
+      shape:
+        weights: {gaussian: 0.50, uniform: 0.05, laplace: 0.10, student_t: 0.10, cauchy: 0.05,
+                  skew_normal: 0.10, asymmetric_laplace: 0.05, lognormal: 0.05}
+        student_t_df: [1.5, 30.0]          # log-uniform
+        skew_normal_alpha: [2.0, 10.0]     # |alpha|, sign drawn
+        asymmetric_laplace_kappa: [0.3333, 3.0]   # log-uniform
+      x:                                   # errors in x: of the noised instances, on the visible inputs
+        p_instance: 0.20
+        columns: {mean: 0.5, concentration: 1.0}   # per-instance rate ~ Beta(0.5, 0.5): beta-binomial columns
+        level: {name: power, lo: 1.0e-16, hi: 0.1, exponent: -0.913}   # the instance level
+        level_log_sd: 0.5                  # per-column jitter (reflected: each level stays log-uniform)
+        p_shared_model: 0.5                # all noised inputs share one structure x shape model
+      error_bars:                          # exact 68.27 % intervals; ONE reporting style per dataset
+        styles: {none: 0.62, y_only: 0.13, all: 0.20, ragged: 0.05}   # y bars on 35.5 % of noised instances
+        p_ragged: 0.5                      # per noised coordinate, in the ragged style
+      # Outlier prior, derived against the literature (see the symbolic_data.noise
+      # docstring). kappa is measured against what the neighbouring points fail to predict,
+      # not against the spread of the signal.
+      outliers:
+        p_instance: 0.10                    # no literature analogue
+        rate: {name: beta, a: 1.0, b: 9.0}  # Kennedy et al. 2017; Oztuerk & Karabatsos 2017;
+                                            # matches ADBench's 47 real datasets (p50 6.3%)
+        magnitude: {name: lognormal, median: 5.0, sigma: 1.4}   # smooth, unbounded, fades
+                                            # both ends; log-scaling per Hogg, Bovy & Lang 2010
+        scale: neighbour                    # kappa vs what the nearest neighbour in x misses
+        sign: {mixed: 0.5, up: 0.25, down: 0.25}   # per problem; ours, unsourced
+        min_count: 1                        # Hoeting, Raftery & Madigan 1996
+      addition: once_rounded             # a noise draw is added with one rounding
+    recording:                           # columns written to finite resolution
+      p_rounded: 0.5
+      p_significant: 0.6
+      digits: [2, 8]
+      relative_step: [1.0e-6, 1.0e-1]
+      p_setting: 0.5
+    exact_y:                             # the clean y correctly rounded
+      noise_below: 1.0e-12
+      row_seconds: 5.0
+    batch_trials: true
+tokenizer: './tokenizer.yaml'
+target_dialect: 'tagged'
+condition_dropout: 0.1
+complexity_block:
+  p_present: 0.4
+  # The stated complexity comes in three forms, a third each: exact; a mean and a spread (sigma log-normal in
+  # simplipy complexity units, median 20,000, log-sd 1); and a [lower, upper] range that contains the true value
+  # uniformly, its half-width drawn like sigma (lower bound clipped at 0). The range form is
+  # <complexity> <range> <float> <float> </complexity>.
+  forms: {exact: 1, spread: 1, bounds: 1}
+  spread:
+    median: 20000
+    log_sd: 1.0
+  bounds:
+    median: 20000
+    log_sd: 1.0
+# Changes of units along each law's own dimensional symmetry (flash_ansr.data.units): half the instances keep their
+# units (p_identity 1/2), the rest move by integer powers of two up to 2^+-100.
+units_block:
+  p_identity: 0.5
+  log2_scale_max: 100
+  log2_literal_max: 100
+  max_redraws: 400
+
+# Distractors: unused input columns that keep their drawn values.
+# Measured on the T8.1 stream: an expression uses 6.75 of the 17 columns on average, so ~10 are zeroed; these settings
+# put a distractor on 20 % of instances, 1 / 2 / 3 / 4+ of them on 50 / 25 / 13 / 12 % of those.
+distractor_block:
+  p_instance: 0.2
+  p_continue: 0.5
+
+# Error bars: emit each point's lower/upper bars for the encoder (model: encoder_error_bars).
+error_bars: true
+
+# A problem whose target is longer than the decoder's max_seq_len is redrawn whole (formula and data) and
+# counted in n_overlong_redrawn; nothing is truncated.
+overlong: redraw

@@ -1,0 +1,148 @@
+# v27.0-M-lc: the M shape trained on v25.0-T8.3-M's random-formula generator (Lample-Charton), with exact numbers in
+# the targets and data recorded the way a measurement records them. The changes to v25.0-T8.3-M:
+#   - numbers (tokenizer.yaml): constants_format 'uint_frac_exact'. A free parameter that SimpliPy keeps exact at a
+#     digit budget of 3 (SimpliPyEngine.number_form) is written as its value; every other free parameter is
+#     <constant>. Structural numbers are written at any size: integers above 100 continue with digit tokens _0.._9,
+#     integers from 10^6 on end in <e> k, and a negative value is neg before its magnitude;
+#   - 24 inputs, x1..x24 (encoder_max_n_variables 25);
+#   - noise levels: 20 % of problems exact; the rest draw y's level from a power law on [1e-16, 0.3] with exponent
+#     -0.913 (each decade carries about 22 % more weight than the one below; median 1.7e-4). Errors in x draw their
+#     level from the same law on [1e-16, 0.1]. Every noise draw is added with one rounding (addition: once_rounded);
+#   - recording: each input column and the target is written to finite resolution with probability 0.5 (significant
+#     digits or fixed decimals; a rounded input is a setting or a reading), and half of the constants are rounded to
+#     1..8 significant digits (the `recorded` literal prior);
+#   - the clean y is the double nearest the law's real value (exact_y), the support is drawn with one rounding
+#     (base uniform_real), and a problem's trials are drawn together (batch_trials);
+#   - decoder_max_seq_len 1024, with activation checkpointing; a batch whose targets pad past 512 tokens is taken in
+#     two micro-batches with the whole batch's loss (length_split), and a problem whose target is longer than 1024
+#     tokens is redrawn whole and counted (overlong: redraw);
+#   - 500k steps: warm-up to 1e-4 over 15k steps, constant to 400k, linear decay to 0 at 500k.
+# Everything else is v25.0-T8.3-M's. Its header follows.
+#
+# v25.0-T8.3-M: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
+# complexity in three forms, the 13 new operators) with:
+#   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
+#     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
+#     fraction <frac> <p> <q> (lowest terms, 2 <= q <= 100); any other structural number is a <constant> too.
+#     constants_format 'uint_frac_masked' (flash_ansr.utils.numerals), no IEEE-754 byte tokens, and only the tokens
+#     the stream can write;
+#   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
+#     complexity is stated only (as a control), never hypothesized;
+#   - erfc and harmonic at weight 0.01 each;
+#   - decoder_max_seq_len 512, an empirical value, not a bound (model.yaml); a longer training sequence stops
+#     the stream (no truncation);
+#   - T8's attention (no output gates, no QK-norm); every dense input projection under AdaMuon; absent inputs read as
+#     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
+#   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.
+#
+# The size family v25.0-T8.3-XS / -S / -M / -L: one recipe, four shapes. The sizes differ in model.yaml's shape only;
+# every other line of every file is the same in all four. This is M, the v25.0-T8-120M shape (release 0.19.1): encoder
+# 640-d, 10 heads, 5 ISAB + 5 SAB, FFN 1920; decoder 640-d, 10 heads, 10 layers, FFN 1920. Trained parameters:
+# 124,805,931 of 124,836,011. A trained parameter receives gradient in training (no tensor is tied). The 30,080 not
+# counted are the 47 embedding rows that received none on 71,680 training examples: <pad>, <eos>, and 45 integer tokens
+# in 28..99 the stream did not write. The history further down names the 120M configs the recipe descends from.
+#
+# v25.0-T8.3-120M (release 0.20.0): v25.0-T8.1-120M's recipe with the cross-entropy in its margin form (cross_entropy: margin;
+# Barron, Gnanapragasam & Tschannen 2026, arXiv:2610.31642). The fused form gives the target logit an exactly zero
+# gradient once it leads every rival by more than ~16.6 (fp32): 15.8 % of T8-120M's supervised tokens, piled up at
+# log(1/eps) = 18.4 for Adam's eps. Same loss value, exact gradients, +2 ms per step. T8.1-120M's header follows.
+#
+# v25.0-T8.1-120M: v25.0-T8-120M's training recipe verbatim; the run differs from T8 in model.yaml's two
+# encoder options only (see its header).
+#
+# v25.0-T8-120M: the v25.0-T8-20M training recipe verbatim (AdaMuon, z-loss 1e-4, no pre-logits
+# LayerNorm, 1.5M steps with the T7 schedule, batch 128) on the 120M shape of
+# ./model.yaml, whose head runs in float32 under mixed precision. The 20M
+# config's own header is kept below for the reasoning behind the recipe.
+#
+# v25.0-T8-20M: the T7-20M recipe with three changes. In T7-20M the pre-logits LayerNorm's gain and
+# bias carried a loss-flat logit-offset drift that Adam's sign-persistence turned into a x50 logit
+# growth, which the bf16 head carried into the second half of the run. The changes:
+#   1. AdaMuon (Si, Zhang, Shen 2025, arXiv:2507.11005) instead of AdamW. The hidden matrices take
+#      the sign-stabilized, orthogonalized, variance-normalized, RMS-aligned update; embeddings, the
+#      heads' projections and every bias or norm gain stay on AdamW. The RMS alignment reuses T7's
+#      learning-rate schedule unchanged.
+#   2. z-loss 1e-4 (PaLM's log^2 Z, fp32): the restoring force on the logit-offset direction.
+#   3. No pre-logits LayerNorm: it moved the drift, it
+#      did not remove it.
+# Everything else is T7-20M's verbatim: the data pins (catalog_train.yaml with the depth and width
+# priors on the plain sampler, symbolic-data 0.18.0, simplipy 0.14.6), the 20M shape, 1.5M steps
+# on the 1/79/20 trapezoid (warmup 15k, constant 1e-4 to 1.2M, cooldown to 1.5M), checkpoints on
+# the 25k grid so matched-step comparisons line up against T7-3M and T7-20M. The recipe is the
+# default for every run after it.
+#
+# Numeric format: the encoder and the numeric channel are binary64. The decoder writes no constant values
+# (tokenizer.yaml: constants_format 'uint_frac_masked').
+#
+# Task set, all trained together:
+#   - expression emission (the primary cross-entropy), every free parameter as <constant>;
+#   - the <complexity> block, stated by the caller as a compact <float> (three forms) or absent;
+#   - the per-point outlier head, against the noise mixture's contamination labels.
+#
+# acj-4-llm_0.16 pinned throughout.
+model: ./model.yaml
+
+optimizer:
+  name: AdaMuon
+  kwargs:
+    lr: 1  # Will be multiplied by scheduler; the RMS-aligned update makes T7's schedule the right one
+    weight_decay: 0.1  # the hidden matrices (AdaMuon groups): the paper's default
+    adam_weight_decay: 0.01  # embeddings and the heads' projections (AdamW groups): T7's value
+    betas: [0.9, 0.95]  # the AdamW groups
+    momentum: 0.95  # AdaMuon's coefficient for both its moments
+    nesterov: true
+    ns_steps: 5
+    eps: 1.0e-8
+    # The role rule (optimizers.ROLE_RULE): the dense input projections are AdaMuon matrices like every other dense
+    # map. AdamW's sign-like steps on them would shift every instance's encoding alike.
+
+# Constant learning rate after warmup, for at most 5M steps with the cooldown included. The cooldown is a separate
+# run that resumes a checkpoint with a schedule of its own (linear from this run's value at that step to 0); the
+# scheduler keeps its step count across the resume.
+lr_schedule:
+  - [0, 0.0]
+  - [15_000, 1e-4]
+  - [400_000, 1e-4]
+  - [500_000, 0.0]
+
+batch_size: 128
+
+# A batch whose targets pad past 512 tokens is taken in 2 micro-batches of 64, with the whole batch's
+# token-weighted loss; n_split_steps counts these steps.
+length_split:
+  above_tokens: 512
+  micro_batches: 2
+
+train_dataset: ./dataset_train.yaml
+val_dataset: "./dataset_val.yaml"
+val_batch_size: 128
+# The validation pool is kept alive NEXT TO the training pool, so both coexist in memory:
+# at num_workers=32 a same-size val pool would put ~64 x ~1.1 GB workers on the 60 GB box
+# (T2 measured ~1.2 GB/worker at 18+18). 6 val workers cap the coexisting fleet at 38
+# and only stretch validation wall time.
+validate_num_workers: 6
+# Sized for the per-task validation curves: 2,048 instances leaves too much
+# variance on them to read a per-task trend.
+val_size: 8_192
+
+compile_mode: 'reduce-overhead'
+
+wandb_watch_log: null
+wandb_watch_log_freq: 1000
+
+steps: 500_000
+
+# Outlier-head auxiliary loss, kept small so the head does not distort the encoder.
+# pos_weight 1.0 yields calibrated suspicion scores rather than a tuned operating point.
+outlier_loss_weight: 0.05
+outlier_pos_weight: 1.0
+# Cadence for the outlier head's AUROC/AUPRC. The loss is logged every step; the rank
+# statistics need every micro-batch's scores on the host, so they run on an interval.
+outlier_metrics_interval: 50
+
+# z-loss (PaLM's log^2 Z, fp32): the restoring force on the loss-flat logit-offset direction that
+# ran away in T7-20M. The logit-scale alarms train_log_z, train_logit_absmean and
+# head_row_norm_max are logged every step; with the z-loss active train_log_z sits near 0.
+z_loss_weight: 1.0e-4
+
+device: cuda
