@@ -317,6 +317,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prediction for such a law and `prior_sampling` discarded the draw. It now keeps them as symbols, like a training
   target (`write_target`), and writes the same tokens the stream writes. The oracle and `encode_candidate` encode the
   expression as given; for a model trained on the tagged dialect, the caller passes its tagged canonical form.
+- **A canonical form keeps its fitted values adjustable.** After a fit under `refine_scope='placeholders'` (the
+  constant ladder's variants, and candidates fitted with that scope), `canonicalize_fitted` looked for slots in the
+  canonical form, whose literals are all numerals once the fit is realized, and found none. A fitted value, alone or
+  merged with a spelled one, then came out as a fixed numeral: the row carried no fitted values, `ndf` under error bars
+  counted one degree of freedom too many per such value, and a merge of fitted values was not refit. The written values
+  are now the literals the expression spelled at fittable sites, and every other fittable literal of the canonical form
+  is a slot. A written value the canon re-spells (`* 1/2 x1` -> `/ x1 2`, `+ x1 -3` -> `- x1 3`) stays written, here
+  and in round one of `value_spans`. A fitted value that comes out equal to a written value w up to sign or
+  reciprocal (w, -w, 1/w or -1/w, relative tolerance 1e-12) is read as written: it stays verbatim and `ndf` counts it
+  as written (for example c = 1 merged with a written 2). Score, constant count, complexity and the realized
+  expression do not change.
 - **Gradient accumulation trains the whole batch's mean.** With `gradient_accumulation_steps` K > 1, a training
   step took each micro-batch's mean loss and divided by K. A token in micro-batch i then weighed (T / K) / T_i times
   its weight in the full batch, where T_i is the micro-batch's supervised tokens and T the batch's. So tokens in
