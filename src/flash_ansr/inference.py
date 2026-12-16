@@ -333,7 +333,9 @@ class FitResult:
             raise ValueError(
                 f"FitResult payload format {version} is not a supported format {READABLE_RESULT_FORMATS}: it was saved by "
                 f"another version of flash-ansr (format 5 adds each candidate's coverage, format 6 its weighted fit "
-                f"under error bars; the ranking reads both). Re-run the fit with this version.")
+                f"under error bars, format 7 its value labels value_frozen and value_thaw; the ranking reads coverage "
+                f"and the weighted fit, and a format-6 payload loads with the value labels at their defaults). Re-run "
+                f"the fit with this version.")
         return cls(
             candidates=[Candidate(**c) for c in payload['candidates']],
             ledger=CandidateLedger(**payload['ledger']),
