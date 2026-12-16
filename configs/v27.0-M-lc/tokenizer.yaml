@@ -1,0 +1,250 @@
+# v27.0-M-lc: the M shape trained on v25.0-T8.3-M's random-formula generator (Lample-Charton), with exact numbers in
+# the targets and data recorded the way a measurement records them. The changes to v25.0-T8.3-M:
+#   - numbers (tokenizer.yaml): constants_format 'uint_frac_exact'. A free parameter that SimpliPy keeps exact at a
+#     digit budget of 3 (SimpliPyEngine.number_form) is written as its value; every other free parameter is
+#     <constant>. Structural numbers are written at any size: integers above 100 continue with digit tokens _0.._9,
+#     integers from 10^6 on end in <e> k, and a negative value is neg before its magnitude;
+#   - 24 inputs, x1..x24 (encoder_max_n_variables 25);
+#   - noise levels: 20 % of problems exact; the rest draw y's level from a power law on [1e-16, 0.3] with exponent
+#     -0.913 (each decade carries about 22 % more weight than the one below; median 1.7e-4). Errors in x draw their
+#     level from the same law on [1e-16, 0.1]. Every noise draw is added with one rounding (addition: once_rounded);
+#   - recording: each input column and the target is written to finite resolution with probability 0.5 (significant
+#     digits or fixed decimals; a rounded input is a setting or a reading), and half of the constants are rounded to
+#     1..8 significant digits (the `recorded` literal prior);
+#   - the clean y is the double nearest the law's real value (exact_y), the support is drawn with one rounding
+#     (base uniform_real), and a problem's trials are drawn together (batch_trials);
+#   - decoder_max_seq_len 1024, with activation checkpointing; a batch whose targets pad past 512 tokens is taken in
+#     two micro-batches with the whole batch's loss (length_split), and a problem whose target is longer than 1024
+#     tokens is redrawn whole and counted (overlong: redraw);
+#   - 500k steps: warm-up to 1e-4 over 15k steps, constant to 400k, linear decay to 0 at 500k.
+# Everything else is v25.0-T8.3-M's. Its header follows.
+#
+# v25.0-T8.3-M: the T8.3 vocabulary, exactly the tokens the training stream can write. Targets are the engine's
+# tagged canonical form (n-ary bags delimited by <add>/</add> and <mul>/</mul>, <sub>/<div> marking inverted members)
+# with every literal written by role:
+#   - a fittable literal (SimpliPy's masking.mask_fittable: coefficients, additive constants, bessely/besselk orders,
+#     mod divisors) is <constant>;
+#   - a structural integer n in [0, 100] (pow exponent, rootn index, besselj/besseli order) is the token <n>;
+#   - a structural rational p/q in lowest terms, 2 <= q <= 100 and 1 <= p <= 100, is <frac> <p> <q>;
+#   - any other structural number is <constant>.
+# A canonical form has no negative structural number (a negative power is the <div> bag of the positive one, a
+# negative Bessel order folds by symmetry), so there are no negative integer tokens. np.pi and np.e stay symbolic tokens. There are no IEEE-754
+# byte tokens.
+#
+# Not in this vocabulary because the stream never writes them: <unk>, <cls>, <mask>, the <prompt> and term wrappers
+# (the complexity block is written bare), and the operators + - * / inv max min (the tagged dialect writes them as
+# bags: a reciprocal is <mul> <div> x </mul>). <bos> is the decoder's first input and <pad> fills a batch; <eos> is the stop signal the decoder learns.
+#
+# The tagged delimiters live under `operators` rather than `special_tokens` deliberately: they are EXPRESSION tokens
+# and must survive `Tokenizer.decode(..., special_tokens=...)`, which filters special tokens out.
+
+# The lane this vocabulary belongs to. Checked at Tokenizer.from_config, so a config built for a different constants
+# format fails by NAME rather than as a confusing out-of-vocabulary error several layers down.
+constants_format: "uint_frac_exact"
+
+special_tokens:
+  - "<pad>"
+  - "<bos>"
+  - "<eos>"
+  # Every free parameter: the decoder writes no constant value, the refiner fits it.
+  - "<constant>"
+  - "<expression>"
+  - "</expression>"
+  # The stated complexity (a control, never hypothesized): <complexity> <float> </complexity>, the (mean, spread) pair,
+  # or <complexity> <range> <float> <float> </complexity>.
+  - "<complexity>"
+  - "</complexity>"
+  - "<range>"
+  # The compact form of a CALLER-SUPPLIED number: loss-masked, value on the numeric channel. Nothing the model
+  # predicts uses it.
+  - "<float>"
+  # Symbolic constants: NOT numeric literals in the tagged canonical dialect.
+  - 'np.pi'
+  - 'np.e'
+  # Numbers: the integers 0..100 in value order, then the fraction opener <frac> <p> <q> (generated, never
+  # hand-typed: see INTEGER_TOKENS and FRACTION_TOKEN in flash_ansr.utils.numerals).
+  - "<0>"
+  - "<1>"
+  - "<2>"
+  - "<3>"
+  - "<4>"
+  - "<5>"
+  - "<6>"
+  - "<7>"
+  - "<8>"
+  - "<9>"
+  - "<10>"
+  - "<11>"
+  - "<12>"
+  - "<13>"
+  - "<14>"
+  - "<15>"
+  - "<16>"
+  - "<17>"
+  - "<18>"
+  - "<19>"
+  - "<20>"
+  - "<21>"
+  - "<22>"
+  - "<23>"
+  - "<24>"
+  - "<25>"
+  - "<26>"
+  - "<27>"
+  - "<28>"
+  - "<29>"
+  - "<30>"
+  - "<31>"
+  - "<32>"
+  - "<33>"
+  - "<34>"
+  - "<35>"
+  - "<36>"
+  - "<37>"
+  - "<38>"
+  - "<39>"
+  - "<40>"
+  - "<41>"
+  - "<42>"
+  - "<43>"
+  - "<44>"
+  - "<45>"
+  - "<46>"
+  - "<47>"
+  - "<48>"
+  - "<49>"
+  - "<50>"
+  - "<51>"
+  - "<52>"
+  - "<53>"
+  - "<54>"
+  - "<55>"
+  - "<56>"
+  - "<57>"
+  - "<58>"
+  - "<59>"
+  - "<60>"
+  - "<61>"
+  - "<62>"
+  - "<63>"
+  - "<64>"
+  - "<65>"
+  - "<66>"
+  - "<67>"
+  - "<68>"
+  - "<69>"
+  - "<70>"
+  - "<71>"
+  - "<72>"
+  - "<73>"
+  - "<74>"
+  - "<75>"
+  - "<76>"
+  - "<77>"
+  - "<78>"
+  - "<79>"
+  - "<80>"
+  - "<81>"
+  - "<82>"
+  - "<83>"
+  - "<84>"
+  - "<85>"
+  - "<86>"
+  - "<87>"
+  - "<88>"
+  - "<89>"
+  - "<90>"
+  - "<91>"
+  - "<92>"
+  - "<93>"
+  - "<94>"
+  - "<95>"
+  - "<96>"
+  - "<97>"
+  - "<98>"
+  - "<99>"
+  - "<100>"
+  - "<frac>"
+  # Integers above 100 continue with digit tokens; from 10^6 on they end in <e> and the power of ten.
+  - "_0"
+  - "_1"
+  - "_2"
+  - "_3"
+  - "_4"
+  - "_5"
+  - "_6"
+  - "_7"
+  - "_8"
+  - "_9"
+  - "<e>"
+
+operators:
+  # --- the tagged canonical dialect's delimiters (verified live against the engine) ---
+  - "<add>"
+  - "</add>"
+  - "<sub>"
+  - "<mul>"
+  - "</mul>"
+  - "<div>"
+  # max and min are lattice bags in the tagged dialect (max(x1, x2) is <max> x1 x2 </max>; no inverse section).
+  - "<max>"
+  - "</max>"
+  - "<min>"
+  - "</min>"
+  # --- the engine's other operators, engine order ---
+  - "neg"
+  - abs
+  - pow
+  - rootn
+  - sin
+  - cos
+  - tan
+  - asin
+  - acos
+  - atan
+  - sinh
+  - cosh
+  - tanh
+  - asinh
+  - acosh
+  - atanh
+  - exp
+  - log
+  # SimpliPy 0.15's operators (T8.3).
+  - floor
+  - ceil
+  - erf
+  - erfc
+  - harmonic
+  - mod
+  - atan2
+  - besselj
+  - bessely
+  - besseli
+  - besselk
+
+variables:
+  - x1
+  - x2
+  - x3
+  - x4
+  - x5
+  - x6
+  - x7
+  - x8
+  - x9
+  - x10
+  - x11
+  - x12
+  - x13
+  - x14
+  - x15
+  - x16
+  - x17
+  - x18
+  - x19
+  - x20
+  - x21
+  - x22
+  - x23
+  - x24

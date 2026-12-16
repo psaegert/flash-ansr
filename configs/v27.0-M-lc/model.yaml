@@ -1,0 +1,100 @@
+# v27.0-M-lc: the M shape trained on v25.0-T8.3-M's random-formula generator (Lample-Charton), with exact numbers in
+# the targets and data recorded the way a measurement records them. The changes to v25.0-T8.3-M:
+#   - numbers (tokenizer.yaml): constants_format 'uint_frac_exact'. A free parameter that SimpliPy keeps exact at a
+#     digit budget of 3 (SimpliPyEngine.number_form) is written as its value; every other free parameter is
+#     <constant>. Structural numbers are written at any size: integers above 100 continue with digit tokens _0.._9,
+#     integers from 10^6 on end in <e> k, and a negative value is neg before its magnitude;
+#   - 24 inputs, x1..x24 (encoder_max_n_variables 25);
+#   - noise levels: 20 % of problems exact; the rest draw y's level from a power law on [1e-16, 0.3] with exponent
+#     -0.913 (each decade carries about 22 % more weight than the one below; median 1.7e-4). Errors in x draw their
+#     level from the same law on [1e-16, 0.1]. Every noise draw is added with one rounding (addition: once_rounded);
+#   - recording: each input column and the target is written to finite resolution with probability 0.5 (significant
+#     digits or fixed decimals; a rounded input is a setting or a reading), and half of the constants are rounded to
+#     1..8 significant digits (the `recorded` literal prior);
+#   - the clean y is the double nearest the law's real value (exact_y), the support is drawn with one rounding
+#     (base uniform_real), and a problem's trials are drawn together (batch_trials);
+#   - decoder_max_seq_len 1024, with activation checkpointing; a batch whose targets pad past 512 tokens is taken in
+#     two micro-batches with the whole batch's loss (length_split), and a problem whose target is longer than 1024
+#     tokens is redrawn whole and counted (overlong: redraw);
+#   - 500k steps: warm-up to 1e-4 over 15k steps, constant to 400k, linear decay to 0 at 500k.
+# Everything else is v25.0-T8.3-M's. Its header follows.
+#
+# v25.0-T8.3-M: the T8.3 recipe. The data recipe (a noise model with error bars, distractor columns, the stated
+# complexity in three forms, the 13 new operators) with:
+#   - numbers: the decoder writes no constant values. Every free parameter is <constant>, fitted after decoding;
+#     structural numbers (pow exponents, rootn indices, besselj/besseli orders) are integer tokens <0>..<100> or a
+#     fraction <frac> <p> <q> (lowest terms, 2 <= q <= 100); any other structural number is a <constant> too.
+#     constants_format 'uint_frac_masked' (flash_ansr.utils.numerals), no IEEE-754 byte tokens, and only the tokens
+#     the stream can write;
+#   - one output format: no mask flags, no constant infilling, no predict_y or residual block, no noise block; the
+#     complexity is stated only (as a control), never hypothesized;
+#   - erfc and harmonic at weight 0.01 each;
+#   - decoder_max_seq_len 512, an empirical value, not a bound (model.yaml); a longer training sequence stops
+#     the stream (no truncation);
+#   - T8's attention (no output gates, no QK-norm); every dense input projection under AdaMuon; absent inputs read as
+#     zeros; SimpliPy 0.16 (engine acj-4-llm_0.16, modes strict and permissive);
+#   - constant learning rate after warmup; the cooldown is a separate branch from a checkpoint.
+#
+# The size family v25.0-T8.3-XS / -S / -M / -L: one recipe, four shapes. The sizes differ in model.yaml's shape only;
+# every other line of every file is the same in all four. This is M, the v25.0-T8-120M shape (release 0.19.1): encoder
+# 640-d, 10 heads, 5 ISAB + 5 SAB, FFN 1920; decoder 640-d, 10 heads, 10 layers, FFN 1920. Trained parameters:
+# 124,805,931 of 124,836,011. A trained parameter receives gradient in training (no tensor is tied). The 30,080 not
+# counted are the 47 embedding rows that received none on 71,680 training examples: <pad>, <eos>, and 45 integer tokens
+# in 28..99 the stream did not write. The history further down names the 120M configs the recipe descends from.
+#
+# v25.0-T8.3-120M (release 0.20.0): v25.0-T8.1-120M with the T8.3 changes:
+#   - SimpliPy 0.15's engine with its 13 new operators (floor, ceil, erf, erfc, harmonic, max, min, mod, atan2,
+#     besselj, bessely, besseli, besselk);
+#   - the training data and loss changes live in dataset_train.yaml, catalog_train.yaml and train.yaml.
+# Everything else is T8.1-120M's; its header follows.
+#
+# v25.0-T8.1-120M: v25.0-T8-120M with two encoder options T8 was trained without (flash-ansr 900e20d, default off
+# so that old checkpoints load bit-identically, and never switched on in a run config): the ISAB
+# self-refinement set norms read the valid rows only, so the encoding no
+# longer depends on the zero rows a training batch pads a set with and inference never adds; and the
+# numeric embedding is zero where a position carries no number. Both are the only form now. Every other line is
+# T8's; its header follows.
+#
+# v25.0-T8-120M: the T8 recipe at the 120M point of the v23 size ladder (encoder 640-d, 10 heads,
+# 5 ISAB + 5 SAB, FFN 1920; decoder 640-d, 10 heads, 10 layers, FFN 1920), the head in float32
+# under mixed precision (the rule for every model from 2026-09-08 on), no pre-logits
+# LayerNorm, outlier head on, optional condition on. Everything else is v25.0-T8-20M verbatim.
+simplipy_engine: 'acj-4-llm_0.16'
+tokenizer: './tokenizer.yaml'
+
+pre_encoder_noise_scale: 0.1
+
+encoder_max_n_variables: 25
+encoder_dim: 640
+encoder_n_heads: 10
+encoder_n_isab: 5
+encoder_n_sab: 5
+encoder_n_inducing_points: 128
+encoder_n_seeds: 128
+encoder_ffn_hidden_dim: 1920
+encoder_dropout: 0.1
+
+decoder_input_dim: 640
+decoder_model_dim: 640
+decoder_n_heads: 10
+decoder_n_layers: 10
+# 512 tokens, an empirical value, not a bound. No bound on a training sequence's length can be written: SimpliPy 0.16
+# has no size invariant (it distributes powers over products), so the canonical form of a draw is not bounded by
+# the draw's operator count. Measured on the T8.3 training stream: the longest of 262,144 sequences had 94 tokens
+# (p99.9 63), and a search over legal trees of up to 17 operators for the longest tagged form found none above 86
+# tokens (95 with every wrapper and a full complexity block). A longer sequence stops the stream with a ValueError;
+# nothing is truncated. The value costs no parameters: only RoPE's non-persistent table depends on it.
+decoder_max_seq_len: 1024
+decoder_ffn_hidden_dim: 1920
+decoder_dropout: 0.1
+
+use_checkpointing: true
+
+# Per-point outlier head over the encoder's pre-pooling representations, trained against
+# the noise mixture's generative contamination labels (see train.yaml: outlier_loss_weight).
+# The decoder-side tasks need no head: they are ordinary next-token prediction.
+outlier_head: true
+
+# Error bars on x and y: each point is [x, y, lower bars, upper bars], NaN where none is given;
+# the pre-encoder reads 3 x 18 coordinates (flash_ansr.data.error_bars).
+encoder_error_bars: true
