@@ -4,7 +4,8 @@
         --n-problems 20000 --num-workers 8
 
 The record holds the stream counters over the problems drawn (for example ``n_overlong_redrawn``), the batches a
-``length_split`` block would take in pieces, quantiles of the target lengths, sha256 digests of the first batches of
+``length_split`` block would take in pieces, quantiles of the target lengths, the problems whose target holds
+``np.pi`` or ``np.e`` and fixed expressions holding them written by the stream, sha256 digests of the first batches of
 the seeded one-worker stream, and the environment (``PYTHONHASHSEED``, package versions and install sources). Set
 ``PYTHONHASHSEED`` to compare digests between runs. See flash_ansr.data.stream_audit.
 """
@@ -29,8 +30,11 @@ def main() -> None:
     with open(args.output, "w") as handle:
         json.dump(record, handle, indent=1)
     counts = record["counts"]
+    cases = record["ground_constant_cases"]
     print(json.dumps({"n_problems": counts["n_problems"], "n_split_batches": counts["n_split_batches"],
                       "target_length": counts["target_length"], "stream_counters": counts["stream_counters"],
+                      "n_problems_with_ground_constant": counts["n_problems_with_ground_constant"],
+                      "ground_constant_cases_same_ids": f"{sum(c['same_ids'] for c in cases)}/{len(cases)}",
                       "PYTHONHASHSEED": record["environment"]["PYTHONHASHSEED"]}, indent=1))
 
 
