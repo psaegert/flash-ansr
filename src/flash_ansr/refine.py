@@ -499,6 +499,12 @@ class Refiner:
             if expected_constants != len(constants_array):
                 continue
 
+            # A formula can only be written with finite numbers. A constant can end up infinite or NaN where the
+            # prediction does not show it (``x1 + exp(c)`` at c = -inf is x1), so its loss alone looks valid. Such a
+            # restart failed, like one with a NaN loss: it sorts last and is never a valid fit.
+            if not np.all(np.isfinite(constants_array)):
+                loss = np.nan
+
             cov_array = np.asarray(cov) if cov is not None else np.asarray([], dtype=float)
             filtered.append((constants_array, cov_array, float(loss)))
 

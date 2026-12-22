@@ -312,6 +312,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **A fit with an infinite or NaN constant is a failed fit.** A constant can become infinite or NaN where the prediction
+  does not show it (`x1 + exp(c)` at `c = -inf` is `x1`), so its loss is finite. Such a candidate counted as fitted, and
+  writing it as a formula raised `invalid token "-inf"` and ended the whole `fit()`. It is now sorted last like a restart
+  with a NaN loss: another restart with finite constants is used if there is one, otherwise the candidate is listed as
+  `FIT_FAILED` in the ledger. Fits with finite constants are unchanged.
 - **SimpliPy pinned to 8cf3804.** `number_form` gives every finite number a form, so a target literal whose numerator
   or denominator is beyond 2^1022 (a subnormal, a value near the float64 maximum, a long mantissa below about
   1e-292) is written by the exact constants format's rule instead of stopping the stream.
