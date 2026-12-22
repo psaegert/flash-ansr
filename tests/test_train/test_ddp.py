@@ -272,6 +272,28 @@ class TestStreams:
         assert set(map(tuple, runs["shared_seed"][0][split])) & set(map(tuple, runs["shared_seed"][1][split]))
 
 
+@pytest.mark.parametrize("world_size", [None, 2])
+def test_a_run_that_loses_a_data_worker_takes_all_its_steps(config_dir: str, tmp_path: Any,
+                                                            world_size: int | None) -> None:
+    """The last rank loses its only training worker in the middle of a batch. It starts another, the other rank waits
+    for it, and both take every step."""
+    steps, loses = 4, (world_size or 1) - 1
+    options = {"config_dir": config_dir, "out_dir": str(tmp_path), "steps": steps, "loses": loses, "deadline_s": 300}
+    results = launch("lost_worker", str(tmp_path), options, world_size)
+    assert [result["steps"] for result in results] == [list(range(steps))] * len(results)
+    assert_ranks_identical(results)
+    assert [result["deaths"] for result in results] == [int(rank == loses) for rank in range(len(results))]
+    # Rank 0 logs the sum over the ranks, at every step.
+    assert [entry["step"] for entry in results[0]["logged"]] == list(range(steps))
+    assert [entry["data/n_worker_deaths"] for entry in results[0]["logged"]][-1] == 1
+    for rank, result in enumerate(results):
+        with open(tmp_path / f"rank{rank}.log") as handle:
+            log = handle.read()
+        assert log.count("Deaths in this stream so far") == len(result["died"]) == int(rank == loses)
+        for pid in result["died"]:
+            assert f"Data worker 0 (pid {pid}) died: SIGKILL, killed from outside, possibly out of memory." in log
+
+
 def test_newton_schulz_sharded_over_two_and_three_ranks(config_dir: str, tmp_path: Any) -> None:
     initial = {name: parameter.detach().clone() for name, parameter in kit.small_model().named_parameters()}
     single = launch("newton_schulz", str(tmp_path / "single"), {"config_dir": config_dir}, None)[0]["params"]

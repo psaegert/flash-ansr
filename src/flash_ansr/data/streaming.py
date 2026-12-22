@@ -1,13 +1,22 @@
 """Shared-memory streaming of procedurally generated training samples."""
 
+import atexit
+import collections
+import logging
 import math
 import multiprocessing as mp
+import pickle
+import queue
 import signal
+import sys
+import threading
+import traceback
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from multiprocessing import shared_memory
+from multiprocessing.connection import Connection, wait
 from multiprocessing.process import BaseProcess
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Sequence
 
 import numpy as np
 
@@ -39,6 +48,9 @@ from flash_ansr.data.distractors import ObservedColumns, draw_distractors, scale
 from flash_ansr.data.units import UNITS_STATUSES, apply_units
 
 
+logger = logging.getLogger(__name__)
+
+
 def _tagged_canonical_mode(catalog: object) -> str | None:
     """The catalog's configured target canon (``simplify_mode``), or None for catalogs
     without the knob -- None keeps the engine-default tagged canonicalization."""
@@ -64,6 +76,18 @@ NUMBER_VALUE_COUNTER_KEYS = ("n_fittable_values", "n_fittable_placeholders", "n_
 #: default) stops the stream; ``redraw`` drops the whole problem, draws the next one and counts it in
 #: ``n_overlong_redrawn``. A sequence is never truncated.
 OVERLONG_MODES = ("raise", "redraw")
+
+#: A stream replaces a worker process that died, and stops once more than ``max_worker_deaths`` (this default) of them
+#: died while it delivered its last ``WORKER_DEATH_WINDOW`` batches. The window is counted in batches, not in time: a
+#: stream that delivers nothing always stops, and a long one that loses a worker now and then goes on.
+DEFAULT_MAX_WORKER_DEATHS = 10
+WORKER_DEATH_WINDOW = 1000
+
+#: Seconds a worker that was told to end, or whose result pipe has closed, gets to end by itself before it is killed.
+WORKER_EXIT_GRACE_S = 5.0
+
+#: The exit code of a worker that got SIGTERM, which it takes for the order to end.
+_TERMINATED = 128 + signal.SIGTERM
 
 
 def write_target(engine: Any, problem: Any, mode: Any) -> "tuple[list[str], list[str], list[str], list[float], list[Any]]":
@@ -197,6 +221,38 @@ class WorkerConfig:
     #: A fixed set's share (flash_ansr.data.fixed_set): the worker serves exactly these file entries, in the batches
     #: its jobs name, instead of drawing from the source.
     fixed_share: FixedShare | None = None
+    #: Batches to draw and drop before the first job. A seeded stream's replacement worker starts at the beginning of
+    #: its generator, so it drops the batches its predecessor delivered: the stream stays the one its seed names.
+    replay: int = 0
+
+
+@dataclass
+class _Worker:
+    """A worker process as the supervisor sees it. Both pipes are this worker's alone, and the main process keeps only
+    its own ends open, so the worker's death ends them whatever it was doing."""
+    index: int
+    process: BaseProcess
+    #: To the worker: the shared buffers' names and its configuration, then a job each time it asks for one.
+    jobs: Connection
+    #: From the worker: an empty message to ask for a job, once when it is up and then when it draws the last row of a
+    #: batch, and one pickled payload per filled slot.
+    results: Connection
+    #: The jobs it has, ``(slot, n_support or file entries)``: the one it is on, and at a batch's end the next.
+    assigned: collections.deque[tuple[int, Any]] = field(default_factory=collections.deque)
+    #: It has its configuration.
+    configured: bool = False
+    #: It asked for a job and has not got one.
+    asking: bool = False
+    #: Batches it has delivered.
+    delivered: int = 0
+
+
+@dataclass(frozen=True)
+class _Death:
+    """A worker that died: what is known of it, for the log and for the error that stops the stream."""
+    #: Batches the pool had delivered when it died.
+    after: int
+    description: str
 
 
 #: Workers are SPAWNed, not forked. A trainer has CUDA initialised in the parent by the
@@ -207,9 +263,25 @@ class WorkerConfig:
 #: attached by NAME, and the source config is rebuilt into its own ProblemSource.
 _MP = mp.get_context("spawn")
 
+#: Tells a pool's supervisor thread to end the workers and itself.
+_STOP = b"stop"
+
 
 class SharedMemoryWorkerPool:
-    """Manage worker processes that stream samples into shared memory."""
+    """Manage worker processes that stream samples into shared memory.
+
+    Two rules keep a worker's death (killed by the system, a crash in native code) from damaging anything but its own
+    batch, at whatever moment it comes:
+
+    - The processes share the buffers and nothing else, no lock and no queue. Each worker has a job pipe and a result
+      pipe of its own, and no two jobs name the same slot.
+    - The main process knows what each worker is on, because a worker gets a job only when it asks for one: when it is
+      up, and then as it draws the last row of a batch. A thread of the main process, the supervisor, waits on all
+      result pipes at once, and a pipe that ends is a death. The supervisor then logs it, puts the worker's jobs back
+      and starts a new worker with the same configuration, by ``spawn`` like every worker (``_MP``).
+
+    A worker that is alive but stuck keeps its pipe open, so the pool waits for it.
+    """
 
     def __init__(
         self,
@@ -222,6 +294,7 @@ class SharedMemoryWorkerPool:
         error_bars: bool = False,
         missing_values: dict[str, float] | None = None,
         overlong: str = "raise",
+        max_worker_deaths: int = DEFAULT_MAX_WORKER_DEATHS,
     ) -> None:
         self.source = source
         self.tokenizer = tokenizer
@@ -235,16 +308,25 @@ class SharedMemoryWorkerPool:
         # of the inputs only, when the buffer is written; every target is computed from the complete data.
         self.missing_values = missing_values
         self.overlong = overlong
+        self.max_worker_deaths = max_worker_deaths
 
         self._shms: dict[str, shared_memory.SharedMemory] = {}
         self.buffers: dict[str, np.ndarray] = {}
-        self._work_queue: mp.Queue | None = None
-        #: The queue each worker reads: the shared work queue, or the worker's own for a fixed set.
-        self._worker_queues: list[mp.Queue] = []
-        self._result_queue: mp.Queue | None = None
-        self._available_slots_queue: mp.Queue | None = None
-        self._workers: list[BaseProcess] = []
-        self._num_workers = 0
+        self._shm_configs: dict[str, dict[str, Any]] = {}
+        self._worker_configs: list[WorkerConfig] = []
+        self._free_slots: collections.deque[int] = collections.deque()
+        #: The jobs each worker takes its next one from: one deque for all of them, or its own for a fixed set.
+        self._pending: list[collections.deque[tuple[int, Any]]] = []
+        #: Filled slots with their payloads, and last the error that ended the supervisor, if one did.
+        self._completed: queue.SimpleQueue[tuple[int, dict[str, Any]] | BaseException] = queue.SimpleQueue()
+        self._supervisor: threading.Thread | None = None
+        #: The pipe that wakes the supervisor: an empty message for a new job, ``_STOP`` to end.
+        self._wake_reader: Connection | None = None
+        self._wake_writer: Connection | None = None
+        #: The supervisor's records: the batches the pool has delivered, and the workers it has lost.
+        self._delivered = 0
+        self._deaths: list[_Death] = []
+        self.num_workers = 0
         self.pool_size = 0
         self._is_initialized = False
         self._init_signature: dict[str, Any] | None = None
@@ -269,8 +351,8 @@ class SharedMemoryWorkerPool:
     ) -> None:
         """Allocate shared buffers and spin up producer workers (worker ``i`` seeded ``(seed, i)`` when given).
 
-        With ``fixed_shares`` (one per worker), worker ``i`` serves share ``i`` of a fixed set and reads jobs from its
-        own queue (:meth:`submit_share_job`)."""
+        With ``fixed_shares`` (one per worker), worker ``i`` serves share ``i`` of a fixed set, by the jobs
+        :meth:`submit_share_job` hands it."""
         # The shared buffers are sized from these; a live pool cannot serve a different
         # shape. Reuse is only valid for an identical request.
         signature = {
@@ -295,10 +377,10 @@ class SharedMemoryWorkerPool:
             return
         self._init_signature = signature
 
-        self._num_workers = available_cores() if num_workers is None else num_workers
-        if fixed_shares is not None and len(fixed_shares) != self._num_workers:
-            raise ValueError(f"{len(fixed_shares)} fixed-set shares for {self._num_workers} workers")
-        self.pool_size = self._num_workers * prefetch_factor
+        self.num_workers = available_cores() if num_workers is None else num_workers
+        if fixed_shares is not None and len(fixed_shares) != self.num_workers:
+            raise ValueError(f"{len(fixed_shares)} fixed-set shares for {self.num_workers} workers")
+        self.pool_size = self.num_workers * prefetch_factor
 
         if max_n_support is None:
             max_n_support = self.source.max_n_support
@@ -337,30 +419,7 @@ class SharedMemoryWorkerPool:
             },
         }
 
-        self._shms = {
-            name: shared_memory.SharedMemory(
-                create=True,
-                size=int(np.prod(cfg["shape"]) * np.dtype(cfg["dtype"]).itemsize),
-            )
-            for name, cfg in shm_configs.items()
-        }
-        for name, shm in self._shms.items():
-            shm_configs[name]["name"] = shm.name
-
-        self.buffers = {
-            name: np.ndarray(cfg["shape"], dtype=cfg["dtype"], buffer=self._shms[name].buf)
-            for name, cfg in shm_configs.items()
-        }
-
-        self._work_queue = _MP.Queue()
-        self._worker_queues = ([self._work_queue] * self._num_workers if fixed_shares is None
-                               else [_MP.Queue() for _ in range(self._num_workers)])
-        self._result_queue = _MP.Queue()
-        self._available_slots_queue = _MP.Queue()
-        for idx in range(self.pool_size):
-            self._available_slots_queue.put(idx)
-
-        # Each worker rebuilds its OWN ProblemSource from this config (with its own post-fork rng)
+        # Each worker rebuilds its OWN ProblemSource from this config (with its own rng)
         # for decorrelation; never pickle a live source. `problems_per_expression` carries the old
         # `n_per_equation` grouping so consecutive problems share a skeleton when n_per_equation > 1.
         # Shallow-copy the config + a fresh sampling sub-dict (do NOT deep-copy: a loaded validation
@@ -383,106 +442,267 @@ class SharedMemoryWorkerPool:
             missing_values=self.missing_values,
             overlong=self.overlong,
         )
+        self._worker_configs = [
+            replace(worker_config, index=index, seed=None if seed is None else (seed, index),
+                    fixed_share=None if fixed_shares is None else fixed_shares[index])
+            for index in range(self.num_workers)]
 
-        self._workers = []
-        for index in range(self._num_workers):
-            config = replace(worker_config, index=index) if seed is None else replace(
-                worker_config, index=index, seed=(seed, index))
-            if fixed_shares is not None:
-                config = replace(config, fixed_share=fixed_shares[index])
-            process = _MP.Process(
-                target=_producer_worker,
-                args=(self._worker_queues[index], self._result_queue, shm_configs, config),
-                daemon=True,
-            )
-            process.start()
-            self._workers.append(process)
+        try:
+            for name, cfg in shm_configs.items():
+                self._shms[name] = shared_memory.SharedMemory(
+                    create=True,
+                    size=int(np.prod(cfg["shape"]) * np.dtype(cfg["dtype"]).itemsize),
+                )
+                cfg["name"] = self._shms[name].name
+            self._shm_configs = shm_configs
+            self.buffers = {
+                name: np.ndarray(cfg["shape"], dtype=cfg["dtype"], buffer=self._shms[name].buf)
+                for name, cfg in shm_configs.items()
+            }
+            self._free_slots.extend(range(self.pool_size))
+            shared: collections.deque[tuple[int, Any]] = collections.deque()
+            self._pending = [shared if fixed_shares is None else collections.deque() for _ in range(self.num_workers)]
+            self._delivered = 0
+            self._deaths = []
+            self._wake_reader, self._wake_writer = _MP.Pipe(duplex=False)
+            self._supervisor = threading.Thread(target=self._supervise, args=(self._wake_reader,), daemon=True,
+                                                name="data-worker-supervisor")
+            # Before multiprocessing ends the workers at exit, which the supervisor would take for deaths.
+            atexit.register(self.shutdown)
+            self._supervisor.start()
+        except BaseException:
+            self.shutdown()
+            raise
 
         self._is_initialized = True
 
-    def shutdown(self) -> None:
-        """Tear down workers and release shared resources."""
-        if not self._is_initialized:
-            return
-
-        if self._work_queue is None or self._result_queue is None or self._available_slots_queue is None:
-            raise RuntimeError("Multiprocessing resources are not properly initialized.")
-
+    def _supervise(self, wake: Connection) -> None:
+        """The supervisor thread. It starts the workers, hands out the jobs, takes the results, replaces the dead and
+        ends the workers; nothing else touches them. An error in it (a worker's own, or too many deaths) is what
+        :meth:`get_completed_slot` raises."""
+        workers: list[_Worker] = []
+        n_deaths_reported = 0
         try:
-            for queue in self._worker_queues:   # one stop per worker, on the queue it reads
-                queue.put(None)
+            for index in range(self.num_workers):
+                workers.append(_start_worker(index))
+            while True:
+                ready = wait([wake, *(worker.results for worker in workers)])
+                if wake in ready and wake.recv_bytes() == _STOP:
+                    return
+                answers: list[tuple[tuple[int, Any] | None, bytes]] = []
+                for worker in [worker for worker in workers if worker.results in ready]:
+                    try:
+                        message = worker.results.recv_bytes()
+                    except (EOFError, OSError):  # the pipe ended, between two messages or inside one
+                        self._account_for_death(worker)
+                        workers[worker.index] = _start_worker(worker.index)
+                        continue
+                    if message:
+                        answers.append((worker.assigned.popleft() if worker.assigned else None, message))
+                        worker.delivered += 1
+                        self._delivered += 1
+                        continue
+                    worker.asking = True
+                    if not worker.configured:
+                        worker.configured = True
+                        _send(worker, (self._shm_configs, self._worker_configs[worker.index]))
+                for worker in workers:
+                    if worker.asking and self._pending[worker.index]:
+                        worker.asking = False
+                        worker.assigned.append(self._pending[worker.index].popleft())
+                        _send(worker, worker.assigned[-1])
+                for job, message in answers:  # unpickled once the workers are busy again
+                    payload = pickle.loads(message)
+                    if job is None or "worker_error" in payload:  # it can fail before its first job
+                        raise RuntimeError(
+                            f"A data worker failed: {payload['worker_error']}\n{payload['worker_traceback']}")
+                    # In every batch, zero included: data-parallel ranks add up their counters key by key.
+                    payload["n_worker_deaths"] = len(self._deaths) - n_deaths_reported
+                    n_deaths_reported = len(self._deaths)
+                    self._completed.put((job[0], payload))
+        except BaseException as error:  # noqa: BLE001 - raised in the consumer's thread
+            self._completed.put(error)
+        finally:
+            for worker in workers:  # a worker holds nothing another process needs, so it can end where it stands
+                worker.process.terminate()
+            for worker in workers:
+                _end_worker(worker)
 
-            for process in self._workers:
-                process.join(timeout=5)
-                if process.is_alive():
-                    process.terminate()
+    def _account_for_death(self, worker: _Worker) -> None:
+        """Reap a dead worker, log it and put its jobs back. Raises when the stream has lost too many workers."""
+        self._deaths.append(_Death(self._delivered, _describe_death(worker, killed_here=_end_worker(worker))))
+        recent = [death for death in self._deaths if self._delivered - death.after < WORKER_DEATH_WINDOW]
+        stops = len(recent) > self.max_worker_deaths
+        logger.warning("Data %s. Deaths in this stream so far: %d. %s", self._deaths[-1].description, len(self._deaths),
+                       "The stream stops." if stops else "A new worker takes over.")
+        if stops:
+            raise RuntimeError(
+                f"The data stream stops: {len(recent)} of its worker processes died within {WORKER_DEATH_WINDOW} "
+                f"batches, and max_worker_deaths is {self.max_worker_deaths}.\n"
+                + "\n".join(f"- {death.description}" for death in recent))
+        self._pending[worker.index].extendleft(reversed(worker.assigned))
+        config = self._worker_configs[worker.index]
+        if config.seed is not None:
+            config.replay += worker.delivered
 
+    def shutdown(self) -> None:
+        """End the workers and release the shared memory, whatever state either is in. Does nothing the second time."""
+        try:
+            if self._supervisor is not None and self._wake_writer is not None:
+                self._wake_writer.send_bytes(_STOP)
+                self._supervisor.join()  # it ends the workers, so none is left to attach to a buffer
+        finally:
             for shm in self._shms.values():
-                shm.close()
                 try:
                     shm.unlink()
                 except FileNotFoundError:
                     pass
-        finally:
+                shm.close()
+            atexit.unregister(self.shutdown)
             self._is_initialized = False
             self._init_signature = None
-            self._shms.clear()
+            self._shms = {}
+            self._shm_configs = {}
             self.buffers = {}
-            self._work_queue = None
-            self._worker_queues = []
-            self._result_queue = None
-            self._available_slots_queue = None
-            self._workers.clear()
-            self._num_workers = 0
+            self._worker_configs = []
+            self._free_slots.clear()
+            self._pending = []
+            self._completed = queue.SimpleQueue()
+            self._supervisor = None
+            for wake in (self._wake_reader, self._wake_writer):
+                if wake is not None:
+                    wake.close()
+            self._wake_reader = self._wake_writer = None
+            self.num_workers = 0
             self.pool_size = 0
 
     def acquire_slot(self) -> int:
         """Reserve a buffer slot for a forthcoming job."""
-        if self._available_slots_queue is None:
-            raise RuntimeError("Multiprocessing resources are not properly initialized.")
-        return self._available_slots_queue.get()
+        if not self._free_slots:
+            raise RuntimeError("Every buffer slot is in use: release one before acquiring another.")
+        return self._free_slots.popleft()
 
     def submit_job(self, slot_idx: int, n_support: int | None) -> None:
-        """Queue a work item for a specific slot."""
-        if self._work_queue is None:
-            raise RuntimeError("Multiprocessing resources are not properly initialized.")
-        self._work_queue.put((slot_idx, n_support))
+        """Queue a work item for a specific slot; the next worker without a job takes it."""
+        self._submit(0, (slot_idx, n_support))
 
     def submit_share_job(self, slot_idx: int, worker: int, indices: Sequence[int]) -> None:
         """Queue a fixed-set job: worker ``worker`` fills slot ``slot_idx`` with exactly the file entries ``indices``
         of its share, in that order."""
-        if not self._worker_queues:
-            raise RuntimeError("Multiprocessing resources are not properly initialized.")
-        self._worker_queues[worker].put((slot_idx, tuple(int(i) for i in indices)))
+        self._submit(worker, (slot_idx, tuple(int(i) for i in indices)))
 
-    def get_completed_slot(self) -> "tuple[int, dict[str, Any] | None]":
+    def _submit(self, worker: int, job: tuple[int, Any]) -> None:
+        if self._wake_writer is None:
+            raise RuntimeError("Multiprocessing resources are not properly initialized.")
+        self._pending[worker].append(job)
+        self._wake_writer.send_bytes(b"")
+
+    def get_completed_slot(self) -> "tuple[int, dict[str, Any]]":
         """Block until a filled slot is available; returns (slot_idx, metadata payload).
 
-        The payload rides the result queue itself (a direct pipe with a per-process
-        feeder thread) instead of a SyncManager list proxy: every proxy access was a
-        synchronous round-trip through the single-threaded manager process, pickling
-        the full 128-instance payload -- one global serialization point shared by all
-        workers AND the consumer, measured to cap the whole pool at ~2.4 batches/s
-        regardless of worker count (2026-08-31).
+        Raises the message of a worker that failed with an exception, and the error of a stream that lost too many
+        workers (``max_worker_deaths``).
+
+        The payload travels through the worker's result pipe itself instead of a SyncManager list proxy: every proxy
+        access was a synchronous round-trip through the single-threaded manager process, pickling the full
+        128-instance payload -- one global serialization point shared by all workers AND the consumer, measured to cap
+        the whole pool at ~2.4 batches/s regardless of worker count (2026-08-31).
         """
-        if self._result_queue is None:
+        if self._supervisor is None:
             raise RuntimeError("Multiprocessing resources are not properly initialized.")
-        return self._result_queue.get()
+        completed = self._completed.get()
+        if isinstance(completed, BaseException):
+            self._completed.put(completed)  # the supervisor has ended: every later call raises it too
+            raise completed
+        return completed
 
     def release_slot(self, slot_idx: int) -> None:
         """Return a slot to the available pool after consumption."""
-        if self._available_slots_queue is None:
-            raise RuntimeError("Multiprocessing resources are not properly initialized.")
-        self._available_slots_queue.put(slot_idx)
+        self._free_slots.append(slot_idx)
 
 
-def _producer_worker(
-    work_queue: mp.Queue,
-    result_queue: mp.Queue,
-    shm_configs: dict[str, dict[str, Any]],
-    worker_config: WorkerConfig,
-) -> None:
+def _start_worker(index: int) -> _Worker:
+    """Start a process for worker ``index``. It gets its configuration once it is up, so a large one never waits in the
+    pipe for a process that is still starting (or has died)."""
+    jobs_reader, jobs_writer = _MP.Pipe(duplex=False)
+    results_reader, results_writer = _MP.Pipe(duplex=False)
+    process = _MP.Process(target=_producer_worker, args=(jobs_reader, results_writer), daemon=True)
+    process.start()
+    # From here on only the worker holds its two ends, so they close when it dies.
+    jobs_reader.close()
+    results_writer.close()
+    return _Worker(index=index, process=process, jobs=jobs_writer, results=results_reader)
+
+
+def _send(worker: _Worker, message: Any) -> None:
+    try:
+        worker.jobs.send(message)
+    except BrokenPipeError:
+        pass  # The worker is dead. Its result pipe has ended too, and that is where the supervisor handles a death.
+
+
+def _end_worker(worker: _Worker) -> bool:
+    """Wait for a worker that is ending and close the pipes to it. One that does not end is killed; returns whether it
+    was."""
+    ended = bool(wait([worker.process.sentinel], timeout=WORKER_EXIT_GRACE_S))
+    if not ended:
+        worker.process.kill()
+    worker.process.join()
+    worker.jobs.close()
+    worker.results.close()
+    return not ended
+
+
+def _describe_death(worker: _Worker, killed_here: bool) -> str:
+    """Which worker died, of what, and what it was doing. ``Process.exitcode`` is negative for a signal."""
+    exitcode = worker.process.exitcode
+    if killed_here:
+        cause = f"its result pipe closed, and it was killed when it had not ended {WORKER_EXIT_GRACE_S:g} s later"
+    elif exitcode == _TERMINATED:
+        cause = "SIGTERM"
+    elif exitcode is None:  # another thread has just reaped the process and not yet noted its exit code
+        cause = "exit code unknown"
+    elif exitcode >= 0:
+        cause = f"exit code {exitcode}"
+    elif -exitcode == signal.SIGKILL:
+        cause = "SIGKILL, killed from outside, possibly out of memory"
+    else:
+        known = {int(member): member.name for member in signal.Signals}
+        cause = known.get(-exitcode, f"signal {-exitcode}")
+    if worker.assigned:
+        slot, entries = worker.assigned[0]
+        job = f"was filling slot {slot}" + (f" with the file entries {list(entries)}" if isinstance(entries, tuple) else "")
+    else:
+        job = "had no job"
+    batches = "1 batch" if worker.delivered == 1 else f"{worker.delivered} batches"
+    return f"worker {worker.index} (pid {worker.process.pid}) died: {cause}. It had delivered {batches} and {job}"
+
+
+def _worker_jobs(jobs: Connection, replay: int) -> Iterator[tuple[tuple[int, Any], bool]]:
+    """``(job, deliver)`` for each job the main process sends, until it closes the pipe. The first job comes ``replay``
+    extra times before it counts, with ``deliver`` False: the worker draws those batches and drops them."""
+    while True:
+        try:
+            job = jobs.recv()
+        except EOFError:
+            return
+        for _ in range(replay):
+            yield job, False
+        replay = 0
+        yield job, True
+
+
+def _terminate(*_: Any) -> None:
+    sys.exit(_TERMINATED)
+
+
+def _producer_worker(jobs: Connection, results: Connection) -> None:
+    """A worker process: reads its configuration and then its jobs from ``jobs``, one at a time, and answers each with
+    the filled slot's payload in ``results``. An exception anywhere in it is sent as well, and stops the stream with
+    its message."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # An orderly exit: the libraries a worker imports hold named semaphores, which a killed process leaves behind.
+    signal.signal(signal.SIGTERM, _terminate)
     # One torch thread per worker (the policy torch's own DataLoader workers use).
     # The default gives EVERY worker an intra-op pool sized to all cores: measured 66
     # threads per worker, ~2,100 threads across 32 workers, spin-waiting the machine
@@ -495,6 +715,21 @@ def _producer_worker(
     import torch
 
     torch.set_num_threads(1)
+    try:
+        results.send_bytes(b"")  # up: asks for the configuration and the first job
+        shm_configs, worker_config = jobs.recv()
+        _fill_slots(jobs, results, shm_configs, worker_config)
+    except Exception as exc:  # noqa: BLE001 - reported to the main process, then raised
+        results.send_bytes(pickle.dumps({
+            "worker_error": f"{type(exc).__name__}: {exc}",
+            "worker_traceback": traceback.format_exc(),
+        }))
+        raise
+
+
+def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, dict[str, Any]],
+                worker_config: WorkerConfig) -> None:
+    """The worker's loop: draws problems and writes one batch per job into the slot the job names."""
     # One per-worker Generator created in the CHILD: distinct streams per worker for
     # decorrelation (replaces the old getpid()-based global np.random/random seeding).
     # A seeded pool gives worker i the seed (seed, i).
@@ -511,22 +746,15 @@ def _producer_worker(
     source = ProblemSource(worker_config.source_config, rng=worker_rng)
     catalog = source.catalog
     # The worker's own catalog gets the same holdout-family check as the parent's (FlashANSRDataset.from_config).
-    # A mismatch is raised inside the job loop, once a slot is held, so it reaches the consumer as a worker_error
-    # instead of a producer that dies before its first slot.
     holdout_family_mismatch = holdout_family_error(worker_config.source_config.get("catalog"), catalog,
                                                    where="streaming worker")
+    if holdout_family_mismatch is not None:
+        raise holdout_family_mismatch
     simplipy_engine = catalog.simplipy_engine
     variables = catalog.variables
-    # A fixed set: this worker's share of the file, loaded here; an error is raised inside the job loop (like the
-    # holdout mismatch above), so it reaches the consumer as a worker_error.
+    # A fixed set: this worker's share of the file.
     fixed_share = worker_config.fixed_share
-    fixed_problems: dict[int, Any] = {}
-    fixed_error: Exception | None = None
-    if fixed_share is not None:
-        try:
-            fixed_problems = load_share(fixed_share)
-        except Exception as exc:  # noqa: BLE001 - reported with the first job
-            fixed_error = exc
+    fixed_problems: dict[int, Any] = {} if fixed_share is None else load_share(fixed_share)
 
     bos_token_id = tokenizer["<bos>"]
     eos_token_id = tokenizer["<eos>"]
@@ -597,18 +825,9 @@ def _producer_worker(
     problem_iter = iter(source)
 
     try:
-        while True:
-            job = work_queue.get()
-            if job is None:
-                break
-
-            # A stream job's n_support is IGNORED: the source config (`n_support: prior`) governs the per-sample
-            # support size. A fixed-set job names the file entries to serve instead.
-            slot_idx, job_entries = job
-            if holdout_family_mismatch is not None:
-                raise holdout_family_mismatch
-            if fixed_error is not None:
-                raise fixed_error
+        # A stream job's n_support is IGNORED: the source config (`n_support: prior`) governs the per-sample
+        # support size. A fixed-set job names the file entries to serve instead.
+        for (slot_idx, job_entries), deliver in _worker_jobs(jobs, worker_config.replay):
             entries: tuple[int, ...] = tuple(job_entries) if fixed_share is not None else ()
             n_rows = len(entries) if fixed_share is not None else batch_size
             cursor = 0
@@ -634,8 +853,13 @@ def _producer_worker(
             missing_counts = {"n_missing_instances": 0, "n_missing_values": 0}
             placeholder_counts = dict.fromkeys(placeholder_keys, 0)
 
+            asked = not deliver
             i = 0
             while i < n_rows:
+                if i == n_rows - 1 and not asked:
+                    # Ask for the next job now: it arrives while the last row is drawn, and the worker never waits.
+                    results.send_bytes(b"")
+                    asked = True
                 if fixed_share is not None:
                     # Every entry of a fixed set is served: one the stream would drop is an error, never a skip.
                     if cursor > i:
@@ -1012,22 +1236,8 @@ def _producer_worker(
             if fixed_share is not None:
                 payload["indices"] = list(entries)
             payload["worker"] = worker_config.index
-            result_queue.put((slot_idx, payload))
-    except Exception as exc:  # noqa: BLE001 - a dead worker must not become a silent hang
-        # Without this the loop was `try: while True: ... finally: shm.close()` with NO except.
-        # Any raise from serialization killed the worker, and the pool then blocked forever in
-        # FlashANSRDataset.get_completed_slot() with no error message anywhere -- indistinguishable
-        # from slow generation. Report the slot as failed so the consumer sees a cause, then let
-        # the worker die; the pool's own supervision decides what to do about a missing producer.
-        import traceback
-        try:
-            result_queue.put((slot_idx, {
-                "worker_error": f"{type(exc).__name__}: {exc}",
-                "worker_traceback": traceback.format_exc(),
-            }))
-        except Exception:  # noqa: BLE001 - the slot index may not exist yet; nothing left to do
-            pass
-        raise
+            if deliver:
+                results.send_bytes(pickle.dumps(payload))
     finally:
         for shm in shms.values():
             shm.close()

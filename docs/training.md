@@ -306,6 +306,29 @@ torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
 - `FlashANSRDataset` wraps a `ProblemSource` and uses multiprocessing; call `dataset.shutdown()` if you exit to minimize chances of hanging processes.
 - Training uses [automatic mixed precision (AMP)](https://docs.pytorch.org/docs/stable/amp.html) and [torch.compile](https://huggingface.co/docs/transformers/en/perf_torch_compile)
 
+### When a data worker dies
+
+A worker process of the stream can die: the system kills it when memory runs out, or native code crashes. The stream
+replaces it and goes on.
+
+- **The log.** Each death is one warning line with the worker's number, its process id, the exit code or signal, the
+  batches it had delivered, what it was doing, and the number of deaths so far. A SIGKILL that the stream did not send
+  reads "killed from outside, possibly out of memory"; the kernel log then says more.
+- **The batch.** A new worker starts with the same configuration, and the batch the dead one was on is drawn again.
+  A stream still yields every batch it was asked for, and a pass of a fixed set still serves every entry once.
+- **The limit.** The dataset option `max_worker_deaths` (default 10) is the number of workers a stream may lose within
+  1000 batches. One more stops it with an error that lists each death, its exit code or signal and the job it was on.
+  `0` stops at the first death. The option is no part of the recipe a fixed set records.
+- **The counter.** `data/n_worker_deaths` is logged with the other stream counters at every step, zero included. In a
+  data-parallel run it is the sum over the ranks. Each rank has a stream of its own and replaces its own workers, and
+  the other ranks wait for its next batch.
+- **Seeded streams.** The new worker draws and drops the batches the dead one had delivered, so the stream stays the
+  one its seed names. An unseeded stream draws new problems.
+- **How it starts.** Every worker, a replacement too, is a fresh process (`spawn`), never a fork of the main process,
+  which may be using CUDA.
+- An exception in a worker is not a death: it stops the stream with its message and traceback.
+- A worker that is alive but stuck is not noticed: the stream waits for it.
+
 ## Adding a new config
 - Copy a full run bundle (e.g. `configs/v25.0-T8.3-M/`); its `tokenizer.yaml` is the `uint_frac_masked` vocabulary.
   For targets that write exact numbers as values, declare `constants_format: "uint_frac_exact"` and add the

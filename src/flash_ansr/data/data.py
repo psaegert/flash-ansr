@@ -29,7 +29,8 @@ from flash_ansr.data.serialization import (
     tagged_target_tokens,
 )
 from flash_ansr.data.holdout_family import check_holdout_family
-from flash_ansr.data.streaming import NUMBER_VALUE_COUNTER_KEYS, OVERLONG_MODES, SharedMemoryWorkerPool
+from flash_ansr.data.streaming import (
+    DEFAULT_MAX_WORKER_DEATHS, NUMBER_VALUE_COUNTER_KEYS, OVERLONG_MODES, SharedMemoryWorkerPool)
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
 from flash_ansr.data.fixed_set import FIXED_SET_META_KEY, FixedSet
 from flash_ansr.data.missing_values import MISSING_COUNTER_KEYS, validate_missing_values
@@ -160,6 +161,10 @@ class FlashANSRDataset:
         + support points) from its underlying generative catalog.
     tokenizer : Tokenizer
         Tokenizer used for expression serialization and padding.
+    max_worker_deaths : int, default 10
+        Worker processes the stream may lose within 1000 batches. A worker process that dies (killed by the system, a
+        crash in native code) is logged and replaced, and its batch is drawn again; one more death than this stops
+        the stream with an error. 0 stops at the first.
 
     Notes
     -----
@@ -184,6 +189,7 @@ class FlashANSRDataset:
         missing_values: "dict[str, Any] | None" = None,
         fixed_set: FixedSet | None = None,
         overlong: str | None = None,
+        max_worker_deaths: int | None = None,
         **removed: Any,
     ) -> None:
         refuse_removed(removed, REMOVED_DATASET_KEYS, where="FlashANSRDataset")
@@ -312,6 +318,12 @@ class FlashANSRDataset:
         self.overlong = "raise" if overlong is None else str(overlong)
         if self.overlong not in OVERLONG_MODES:
             raise ValueError(f"overlong must be one of {list(OVERLONG_MODES)}, got {overlong!r}")
+        # How many of its worker processes the stream may lose (streaming.WORKER_DEATH_WINDOW).
+        if max_worker_deaths is None:
+            max_worker_deaths = DEFAULT_MAX_WORKER_DEATHS
+        if isinstance(max_worker_deaths, bool) or not isinstance(max_worker_deaths, int) or max_worker_deaths < 0:
+            raise ValueError(f"max_worker_deaths must be a non-negative integer, got {max_worker_deaths!r}")
+        self.max_worker_deaths = max_worker_deaths
         if self.complexity_block is not None:
             missing_wrappers = [t for t in ("<expression>", "</expression>") if t not in tokenizer]
             if missing_wrappers:
@@ -336,6 +348,7 @@ class FlashANSRDataset:
             error_bars=self.error_bars,
             missing_values=self.missing_values,
             overlong=self.overlong,
+            max_worker_deaths=self.max_worker_deaths,
         )
 
     def __del__(self) -> None:  # pragma: no cover - defensive cleanup
@@ -471,6 +484,7 @@ class FlashANSRDataset:
             missing_values=config_.get("missing_values"),
             fixed_set=fixed_set,
             overlong=config_.get("overlong"),
+            max_worker_deaths=config_.get("max_worker_deaths"),
         )
 
     def save(
@@ -868,15 +882,6 @@ class FlashANSRDataset:
 
             for step_id in range(steps):
                 completed_slot_idx, metadata_and_constants = self._stream.get_completed_slot()
-                if metadata_and_constants is None:
-                    raise RuntimeError("Worker returned empty payload.")
-                if "worker_error" in metadata_and_constants:
-                    # The worker's own exception, reported before it died: raise it here by its message instead
-                    # of failing on the payload's missing 'metadata' key.
-                    raise RuntimeError(
-                        f"A data worker failed: {metadata_and_constants['worker_error']}\n"
-                        f"{metadata_and_constants.get('worker_traceback', '')}")
-
                 batch_dict = self._assemble_batch(completed_slot_idx, metadata_and_constants, include_metrics,
                                                   persistent)
 
@@ -940,11 +945,6 @@ class FlashANSRDataset:
                         self._stream.submit_share_job(self._stream.acquire_slot(), worker, queue.popleft())
             for _ in range(total):
                 completed_slot_idx, payload = self._stream.get_completed_slot()
-                if payload is None:
-                    raise RuntimeError("Worker returned empty payload.")
-                if "worker_error" in payload:
-                    raise RuntimeError(f"A data worker failed: {payload['worker_error']}\n"
-                                       f"{payload.get('worker_traceback', '')}")
                 batch_dict = self._assemble_batch(completed_slot_idx, payload, include_metrics, persistent,
                                                   n_rows=len(payload["metadata"]))
                 batch_dict["index"] = torch.tensor(payload["indices"], dtype=torch.long)
@@ -981,7 +981,8 @@ class FlashANSRDataset:
         for counter_key in ("n_skipped_task_blocks",
                             "n_dropped_nonfinite", "n_numerals_out_of_set",
                             *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
-                            *MISSING_COUNTER_KEYS, *NUMBER_VALUE_COUNTER_KEYS, "n_overlong_redrawn"):
+                            *MISSING_COUNTER_KEYS, *NUMBER_VALUE_COUNTER_KEYS, "n_overlong_redrawn",
+                            "n_worker_deaths"):
             value = metadata_and_constants.get(counter_key)
             if value is not None:
                 self.stream_counters[counter_key] = (

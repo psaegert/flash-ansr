@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import signal
 import sys
 from typing import Any
 
@@ -342,9 +343,42 @@ def scenario_fixed_val(options: dict[str, Any], rank: int, world_size: int) -> d
     return {"records": records, "logged": logged, "batches": batches}
 
 
+def scenario_lost_worker(options: dict[str, Any], rank: int, world_size: int) -> dict[str, Any]:
+    """A run of the trainer over ``steps`` steps, with a validation pass halfway and at the end. In rank ``loses`` one
+    worker of the training stream is killed in the middle of a batch (``worker_deaths.py``). A run that waits for the
+    lost batch is ended by SIGALRM, ``deadline_s`` after its last step."""
+    trainer = make_trainer(options["config_dir"], optimizer="AdamW")
+    logged: list[dict[str, float]] = []
+    capture_logs(trainer, logged)
+    steps: list[int] = []
+    train_step = trainer._train_step
+
+    def counted(batch: dict[str, Any], step: int, **settings: Any) -> None:
+        train_step(batch, step, **settings)
+        steps.append(step)
+        signal.alarm(options["deadline_s"])
+
+    trainer._train_step = counted
+    died: list[int] = []
+    if rank == options["loses"]:
+        sys.path.append(os.path.dirname(HERE))  # the workers import the module by its name
+        import worker_deaths
+        directory = os.path.join(options["out_dir"], f"deaths{rank}")
+        os.makedirs(directory)
+        worker_deaths.arm(directory, "draw", nth=6)
+    signal.alarm(options["deadline_s"])
+    trainer.run(project_name="test", entity="test", name="test", steps=options["steps"],
+                validate_interval=options["steps"] // 2, validate_size=2 * world_size, validate_batch_size=2)
+    if rank == options["loses"]:
+        died = worker_deaths.died(directory)
+    signal.alarm(0)
+    return {"steps": steps, "params": parameters(trainer), "logged": logged, "died": died,
+            "deaths": trainer.train_dataset.stream_counters["n_worker_deaths"]}
+
+
 SCENARIOS = {"step": scenario_step, "newton_schulz": scenario_newton_schulz, "save": scenario_save,
              "resume": scenario_resume, "validate": scenario_validate, "draws": scenario_draws,
-             "streams": scenario_streams, "fixed_val": scenario_fixed_val}
+             "streams": scenario_streams, "fixed_val": scenario_fixed_val, "lost_worker": scenario_lost_worker}
 
 
 def main() -> None:

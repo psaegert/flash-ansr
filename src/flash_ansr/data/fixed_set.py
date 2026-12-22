@@ -75,9 +75,10 @@ def _parsed(reference: Any) -> Any:
 
 def dataset_recipe(config: Mapping[str, Any]) -> dict[str, Any]:
     """A dataset config as a fixed set records it: the catalog and the tokenizer as their parsed content, the files
-    the catalog names (a holdout list) by sha256, and the ``fixed_set`` block itself left out. Paths in ``config``
-    must already be resolved (as :meth:`FlashANSRDataset.from_config` resolves them)."""
-    recipe = {key: value for key, value in config.items() if key != FIXED_SET_META_KEY}
+    the catalog names (a holdout list) by sha256, and without the ``fixed_set`` block itself and ``max_worker_deaths``,
+    which decides how the stream runs and not what it draws. Paths in ``config`` must already be resolved (as
+    :meth:`FlashANSRDataset.from_config` resolves them)."""
+    recipe = {key: value for key, value in config.items() if key not in (FIXED_SET_META_KEY, "max_worker_deaths")}
     source = dict(recipe.get("source") or {})
     if "catalog" in source:
         source["catalog"] = _parsed(source["catalog"])

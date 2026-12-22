@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gradient_accumulation_steps: 1`.
 - **Sequences over the decoder's length can be redrawn** (`overlong: redraw` in a dataset config): the whole problem is
   dropped and counted in `n_overlong_redrawn`. The default, `raise`, stops the stream as before.
+- **A limit for lost data workers** (`max_worker_deaths` in a dataset config, default 10): the number of worker
+  processes a stream may lose within 1000 batches before it stops with an error that lists every death. The stream
+  counter `n_worker_deaths` counts them, zero included.
 - `FlashANSRDataset.token_bucket_length(batch)`: the target length `collate` pads a raw batch to.
 - **A stream audit** (`scripts/audit_stream.py`, `flash_ansr.data.stream_audit`): the stream counters, the batches
   `length_split` would take in pieces and the target lengths over N problems of a training config, sha256 digests of
@@ -320,6 +323,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writing it as a formula raised `invalid token "-inf"` and ended the whole `fit()`. It is now sorted last like a restart
   with a NaN loss: another restart with finite constants is used if there is one, otherwise the candidate is listed as
   `FIT_FAILED` in the ledger. Fits with finite constants are unchanged.
+- **A data worker that dies no longer stops the stream for ever.** When a worker process was killed (out of memory, a
+  crash in native code), the main process did not notice, and the stream waited for its batch without a word. An
+  exception while a worker was set up had the same effect. The stream now logs the death (worker, process id, exit code
+  or signal, batches delivered, deaths so far), starts a new worker with the same configuration and draws the batch
+  again, for training and validation streams and for fixed sets. An exception in a worker, during its set-up too, stops
+  the stream with its message. Without a death, seeded streams and fixed sets give the batches they gave before.
 - **SimpliPy pinned to 8cf3804.** `number_form` gives every finite number a form, so a target literal whose numerator
   or denominator is beyond 2^1022 (a subnormal, a value near the float64 maximum, a long mantissa below about
   1e-292) is written by the exact constants format's rule instead of stopping the stream.
