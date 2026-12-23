@@ -312,6 +312,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   simplipy 0.14.8.
 
 ### Fixed
+- **The hybrid's PySR gets `rootn` by name.** `rootn` is defined in Julia once per process and passed by its name, like
+  the other operators. The warmup fit has a guess, like the hybrid's searches. The operators, the values of `rootn` and
+  the search are the same: deterministic searches return the same hall of fame.
 - **A fit with an infinite or NaN constant is a failed fit.** A constant can become infinite or NaN where the prediction
   does not show it (`x1 + exp(c)` at `c = -inf` is `x1`), so its loss is finite. Such a candidate counted as fitted, and
   writing it as a formula raised `invalid token "-inf"` and ended the whole `fit()`. It is now sorted last like a restart

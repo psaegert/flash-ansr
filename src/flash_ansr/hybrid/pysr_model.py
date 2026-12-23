@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -29,7 +30,7 @@ ROOTN_JULIA = (
     r"rootn(x::T, n::T) where {T} = (isfinite(n) && n == round(n) && n != 0 && abs(n) < 9.007199254740992e15) ? "
     r"((x >= 0) ? abs(x)^(one(T)/n) : (isodd(Int(abs(n))) ? -abs(x)^(one(T)/n) : T(NaN))) : T(NaN)"
 )
-BINARY_OPERATORS = ["+", "-", "*", "/", "^", ROOTN_JULIA]
+BINARY_OPERATORS = ["+", "-", "*", "/", "^", "rootn"]   # by name: ``_define_rootn`` defines it
 
 
 @dataclass
@@ -61,6 +62,13 @@ def _require_pysr() -> Any:
     return PySRRegressor
 
 
+@lru_cache(maxsize=None)
+def _define_rootn() -> None:
+    """Define ``rootn`` in Julia, once per process; PySR then takes it by name."""
+    from pysr.julia_import import jl
+    jl.seval(ROOTN_JULIA)
+
+
 def _no_export_spec() -> Any:
     """PySR's default expression spec without the export step (``flash_ansr.hybrid.pysr_spec``, which imports pysr)."""
     from flash_ansr.hybrid.pysr_spec import NoExportExpressionSpec
@@ -74,6 +82,7 @@ def create_model(*, timeout_in_seconds: float, niterations: int, settings: PySRS
     of its hall of fame (an ``expression_spec`` in ``settings.extra`` replaces that choice), so it has
     no ``predict``: the hybrid evaluates the equation strings with its own engine."""
     PySRRegressor = _require_pysr()
+    _define_rootn()
     settings = settings or PySRSettings()
     optional: dict[str, Any] = dict(settings.extra)
     if "expression_spec" not in optional:
@@ -99,8 +108,9 @@ def create_model(*, timeout_in_seconds: float, niterations: int, settings: PySRS
 
 def warmup(settings: PySRSettings | None = None) -> None:
     """Pay the Julia startup + SymbolicRegression.jl compile OUTSIDE any timed fit: a throwaway minimal
-    fit, best-effort (a failing warmup forfeits only the warmup)."""
-    model = create_model(timeout_in_seconds=60, niterations=1, settings=settings)
+    fit, best-effort (a failing warmup forfeits only the warmup). It is seeded with one guess, like the hybrid's
+    searches: Julia compiles PySR's code for guesses at the first fit that has any."""
+    model = create_model(timeout_in_seconds=60, niterations=1, settings=settings, guesses=["(2.0 * x0)"])
     x = np.linspace(-1.0, 1.0, 32).reshape(-1, 1)
     y = 2.0 * x[:, 0] + 1.0
     try:
