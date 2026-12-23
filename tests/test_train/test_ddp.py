@@ -272,20 +272,25 @@ class TestStreams:
         assert set(map(tuple, runs["shared_seed"][0][split])) & set(map(tuple, runs["shared_seed"][1][split]))
 
 
-@pytest.mark.parametrize("world_size", [None, 2])
+@pytest.mark.parametrize("world_size, stream", [(None, "training"), (2, "training"), (2, "validation")])
 def test_a_run_that_loses_a_data_worker_takes_all_its_steps(config_dir: str, tmp_path: Any,
-                                                            world_size: int | None) -> None:
-    """The last rank loses its only training worker in the middle of a batch. It starts another, the other rank waits
-    for it, and both take every step."""
+                                                            world_size: int | None, stream: str) -> None:
+    """The last rank loses its only training or validation worker in the middle of a batch. It starts another, the
+    other rank waits for it, and both take every step. The two streams' losses are logged apart."""
     steps, loses = 4, (world_size or 1) - 1
-    options = {"config_dir": config_dir, "out_dir": str(tmp_path), "steps": steps, "loses": loses, "deadline_s": 300}
+    options = {"config_dir": config_dir, "out_dir": str(tmp_path), "steps": steps, "loses": loses, "stream": stream,
+               "deadline_s": 300}
     results = launch("lost_worker", str(tmp_path), options, world_size)
     assert [result["steps"] for result in results] == [list(range(steps))] * len(results)
     assert_ranks_identical(results)
-    assert [result["deaths"] for result in results] == [int(rank == loses) for rank in range(len(results))]
+    other = {"training": "validation", "validation": "training"}[stream]
+    assert [result["deaths"] for result in results] == [
+        {stream: int(rank == loses), other: 0} for rank in range(len(results))]
     # Rank 0 logs the sum over the ranks, at every step.
     assert [entry["step"] for entry in results[0]["logged"]] == list(range(steps))
-    assert [entry["data/n_worker_deaths"] for entry in results[0]["logged"]][-1] == 1
+    logged = {"training": "data/n_worker_deaths", "validation": "data/n_val_worker_deaths"}
+    assert [entry[logged[stream]] for entry in results[0]["logged"]][-1] == 1
+    assert [entry[logged[other]] for entry in results[0]["logged"]] == [0] * steps
     for rank, result in enumerate(results):
         with open(tmp_path / f"rank{rank}.log") as handle:
             log = handle.read()

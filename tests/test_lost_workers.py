@@ -6,11 +6,16 @@ waits for a dead worker would wait for ever: the tests run under a deadline, whi
 from __future__ import annotations
 
 import contextlib
+import gc
 import hashlib
 import logging
 import multiprocessing
 import os
+import re
 import signal
+import subprocess
+import sys
+import threading
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, TypeVar
 
@@ -68,7 +73,7 @@ def within_the_deadline(function: Callable[[], T]) -> T:
 
 @pytest.fixture
 def directory(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> str:
-    """The directory for ``worker_deaths.arm``, which is undone after the test."""
+    """The directory for ``worker_deaths.set_plan``, which is undone after the test."""
     monkeypatch.setenv(worker_deaths.PLAN, "")
     monkeypatch.setattr(streaming, "_producer_worker", streaming._producer_worker)
     caplog.set_level(logging.WARNING)
@@ -118,7 +123,7 @@ def warnings_of(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 def test_a_worker_killed_in_the_middle_of_a_batch_is_replaced(
         dataset: FlashANSRDataset, directory: str, caplog: pytest.LogCaptureFixture) -> None:
-    worker_deaths.arm(directory, "draw", nth=6)
+    worker_deaths.set_plan(directory, "draw", nth=6)
     live: list[int | None] = []
 
     def run() -> int:
@@ -144,7 +149,7 @@ def test_a_death_while_it_reads_or_sends_leaves_the_others_running(
         dataset: FlashANSRDataset, directory: str, moment: str, nth: int) -> None:
     """The moments at which a worker with a shared queue holds the queue's lock. The workers share none: each gets a
     pipe for its jobs and one for its results, and nothing else."""
-    worker_deaths.arm(directory, moment, nth=nth)
+    worker_deaths.set_plan(directory, moment, nth=nth)
     assert len(stream(dataset, steps=8, workers=2)) == 8
     assert len(worker_deaths.died(directory)) == 1
     assert dataset.stream_counters["n_worker_deaths"] == 1
@@ -155,7 +160,7 @@ def test_a_death_while_it_reads_or_sends_leaves_the_others_running(
 def test_the_last_batch_is_drawn_again_by_a_spawned_worker(dataset: FlashANSRDataset, directory: str) -> None:
     """The only worker dies with the last batch. Its replacement is started from a thread, while the main process may
     use CUDA: it is spawned, never forked, and finds nothing of the main process."""
-    worker_deaths.arm(directory, "send", nth=3)
+    worker_deaths.set_plan(directory, "send", nth=3)
     assert len(stream(dataset, steps=3, workers=1)) == 3
     assert streaming._MP.get_start_method() == "spawn"
     started = worker_deaths.started(directory)
@@ -171,11 +176,39 @@ def test_a_seeded_stream_with_deaths_is_the_stream_its_seed_names(
     counters = dict(dataset.stream_counters)
     monkeypatch.setattr(streaming, "WORKER_DEATH_WINDOW", 3)
     dataset._stream.max_worker_deaths = 1
-    worker_deaths.arm(directory, "send", nth=4, times=2)
+    worker_deaths.set_plan(directory, "send", nth=4, times=2)
     assert stream(dataset, steps=8, workers=1, seed=0) == undisturbed
     assert len(set(undisturbed)) == 8
     assert len(worker_deaths.died(directory)) == 2
     assert (counters["n_worker_deaths"], dataset.stream_counters["n_worker_deaths"]) == (0, 2)
+
+
+def place_of(message: str) -> tuple[int, int, int]:
+    """The row, the batch and the seed that the log line of a death names."""
+    found = re.search(r"\. It was drawing row (\d+) of batch (\d+) of the one-worker stream with seed (\d+)(\.|$)", message)
+    assert found is not None, message
+    return int(found[1]), int(found[2]), int(found[3])
+
+
+@pytest.mark.parametrize("seed", [None, 0])
+def test_the_log_names_the_draw_and_the_draw_can_be_made_again(
+        dataset: FlashANSRDataset, directory: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+        seed: int | None) -> None:
+    """Two processes in turn are killed with their tenth problem. The stream with the seed the log names holds that
+    problem, value by value, in the row and batch it names."""
+    worker_deaths.set_plan(directory, "draw", nth=10, times=2)
+    assert len(stream(dataset, steps=5, workers=1, seed=seed)) == 5
+    places = [place_of(message) for message in warnings_of(caplog)]
+    assert [(row, batch) for row, batch, _ in places] == [(2, 3), (2, 3)]
+    # A seeded stream's replacement draws its predecessor's batches again. An unseeded one starts anew.
+    assert places[0][2] == places[1][2] == seed if seed is not None else places[0][2] != places[1][2]
+    monkeypatch.setattr(streaming, "_producer_worker", worker_deaths.REAL_WORKER)
+    for turn, (row, batch, named) in enumerate(places):
+        *_, again = within_the_deadline(lambda: list(dataset.iterate(
+            steps=batch, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN, seed=named, persistent=True)))
+        lost = worker_deaths.drawn(directory, turn)
+        assert again["expression"][row - 1] == lost["expression"]
+        assert again["y_tensors"][row - 1, :len(lost["y"]), 0].tolist() == lost["y"]
 
 
 def test_a_replacement_serves_the_dead_workers_entries_of_a_fixed_set(
@@ -189,7 +222,7 @@ def test_a_replacement_serves_the_dead_workers_entries_of_a_fixed_set(
     dataset = FlashANSRDataset.from_config({**CONFIG, "max_worker_deaths": 3,
                                             "fixed_set": {"path": path, "sha256": log["sha256"]}})
     assert dataset._stream.max_worker_deaths == 3
-    worker_deaths.arm(directory, "serve", nth=6)    # worker w serves the entries w, w + 2, ...: in its second batch
+    worker_deaths.set_plan(directory, "serve", nth=6)    # worker w serves the entries w, w + 2, ...: in its second batch
 
     def one_pass() -> list[tuple[int, str]]:
         return [(index, digest(batch, row)) for batch in dataset.iterate(
@@ -205,13 +238,14 @@ def test_a_replacement_serves_the_dead_workers_entries_of_a_fixed_set(
     assert len(worker_deaths.died(directory)) == 1
     (message,) = warnings_of(caplog)
     assert "It had delivered 1 batch and was filling slot " in message
-    assert "with the file entries [8, 10, 12]" in message or "with the file entries [9, 11, 13]" in message
+    assert re.search(r" with the file entries \[(8, 10, 12\]\. It was on row 2, the file entry 10|"
+                     r"9, 11, 13\]\. It was on row 2, the file entry 11)\. Deaths", message)
 
 
 def test_a_stream_that_keeps_losing_workers_stops(
         dataset: FlashANSRDataset, directory: str, caplog: pytest.LogCaptureFixture) -> None:
     dataset._stream.max_worker_deaths = 2
-    worker_deaths.arm(directory, "draw", nth=2, times=100)
+    worker_deaths.set_plan(directory, "draw", nth=2, times=100)
     with pytest.raises(RuntimeError) as raised:
         stream(dataset, steps=4, workers=1)
     dead = worker_deaths.died(directory)
@@ -219,20 +253,37 @@ def test_a_stream_that_keeps_losing_workers_stops(
     first, *lines = str(raised.value).splitlines()
     assert first == ("The data stream stops: 3 of its worker processes died within 1000 batches, and "
                      "max_worker_deaths is 2.")
-    assert lines == [f"- worker 0 (pid {pid}) died: {KILLED}. It had delivered 0 batches and was filling slot 0"
-                     for pid in dead]
     messages = warnings_of(caplog)
+    assert lines == [f"- worker 0 (pid {pid}) died: {KILLED}. It had delivered 0 batches and was filling slot 0. "
+                     f"It was drawing row 2 of batch 1 of the one-worker stream with seed {place_of(message)[2]}"
+                     for pid, message in zip(dead, messages)]
     assert [message.split(" so far: ")[1] for message in messages] == [
         "1. A new worker takes over.", "2. A new worker takes over.", "3. The stream stops."]
 
 
-@pytest.mark.parametrize("moment", ["draw_raises", "set_up_raises"])
+@pytest.mark.parametrize("moment, error", [
+    ("draw_raises", "ValueError: a made-up failure"), ("set_up_raises", "ValueError: a made-up failure"),
+    ("draw_panics", "Panic: a made-up failure"), ("draw_exits", "SystemExit: 3")])
 def test_an_exception_in_a_worker_stops_the_stream(
-        dataset: FlashANSRDataset, directory: str, caplog: pytest.LogCaptureFixture, moment: str) -> None:
-    worker_deaths.arm(directory, moment, nth=6, times=100)
-    with pytest.raises(RuntimeError, match="A data worker failed: ValueError: a made-up failure") as raised:
+        dataset: FlashANSRDataset, directory: str, caplog: pytest.LogCaptureFixture, moment: str, error: str) -> None:
+    """Any exception: a panic in Rust code is a BaseException and no Exception."""
+    worker_deaths.set_plan(directory, moment, nth=6, times=100)
+    with pytest.raises(RuntimeError, match=f"A data worker failed: {error}") as raised:
         stream(dataset, steps=8, workers=2)
     assert "Traceback" in str(raised.value)
+    assert warnings_of(caplog) == []
+
+
+def test_a_worker_that_exits_by_itself_stops_the_stream(
+        dataset: FlashANSRDataset, directory: str, caplog: pytest.LogCaptureFixture) -> None:
+    """It fails outside the worker function and can send nothing. No signal ended it, so it is not replaced."""
+    worker_deaths.set_plan(directory, "start_raises")
+    with pytest.raises(RuntimeError) as raised:
+        stream(dataset, steps=2, workers=1)
+    (pid,) = worker_deaths.started(directory)
+    assert str(raised.value).splitlines() == [
+        "A data worker ended by itself, not by a signal; its error output says more.",
+        f"- worker 0 (pid {pid}) died: exit code 1. It had delivered 0 batches and had no job. It was not drawing"]
     assert warnings_of(caplog) == []
 
 
@@ -251,7 +302,7 @@ def test_workers_that_are_told_to_end_leave_nothing_behind(dataset: FlashANSRDat
 
 
 def test_a_shutdown_while_a_replacement_starts(dataset: FlashANSRDataset, directory: str) -> None:
-    worker_deaths.arm(directory, "send", nth=2, then_hang=True)
+    worker_deaths.set_plan(directory, "send", nth=2, then_hang=True)
 
     def run() -> None:
         batches = dataset.iterate(steps=8, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN)
@@ -292,21 +343,94 @@ def test_a_death_during_a_shutdown(dataset: FlashANSRDataset, monkeypatch: pytes
     within_the_deadline(run)
 
 
-@pytest.mark.parametrize("exitcode, killed_here, assigned, description", [
-    (-signal.SIGKILL, False, [(3, None), (4, None)], f"died: {KILLED}. It had delivered 7 batches and was filling slot 3"),
-    (-signal.SIGSEGV, False, [], "died: SIGSEGV. It had delivered 7 batches and had no job"),
-    (128 + signal.SIGTERM, False, [], "died: SIGTERM. It had delivered 7 batches and had no job"),
-    (3, False, [(3, (8, 10))],
-     "died: exit code 3. It had delivered 7 batches and was filling slot 3 with the file entries [8, 10]"),
-    (-signal.SIGKILL, True, [],
+def test_a_main_script_that_fails_with_a_stream_open_ends_cleanly(tmp_path: Any) -> None:
+    """The stream is shut down at exit, and again when the interpreter drops its generator: the script's own traceback
+    is all that is printed."""
+    script = tmp_path / "main.py"
+    script.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})\n"
+        "from test_lost_workers import BATCH, CONFIG, MAX_SEQ_LEN, FlashANSRDataset\n"
+        "if __name__ == '__main__':\n"
+        "    dataset = FlashANSRDataset.from_config(CONFIG)\n"
+        "    batches = dataset.iterate(steps=8, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN)\n"
+        "    next(batches)\n"
+        "    print(*(shm.name for shm in dataset._stream._shms.values()))\n"
+        "    raise ValueError('the script fails')\n")
+    ended = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=DEADLINE_S)
+    assert ended.returncode == 1
+    assert ended.stderr.count("Traceback") == 1 and "Exception ignored" not in ended.stderr, ended.stderr
+    assert ended.stderr.rstrip().endswith("ValueError: the script fails")
+    names = ended.stdout.split()
+    assert names and not [name for name in names if os.path.exists(f"/dev/shm/{name}")]
+
+
+def test_a_garbage_collection_in_the_supervisor_shuts_the_stream_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A dataset that was dropped with its stream open is freed wherever the garbage collector runs next, here in the
+    supervisor thread, which can't wait for itself."""
+    before = set(multiprocessing.active_children())
+    ignored: list[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", ignored.append)
+    dataset = FlashANSRDataset.from_config(CONFIG)
+    batches = dataset.iterate(steps=50, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN)
+    within_the_deadline(batches.__next__)
+    supervisor = dataset._stream._supervisor
+    assert supervisor is not None
+    names = [shm.name for shm in dataset._stream._shms.values()]
+    shut_down_by: list[threading.Thread] = []
+    shutdown = streaming.SharedMemoryWorkerPool.shutdown
+
+    def recording(pool: Any) -> None:
+        shut_down_by.append(threading.current_thread())
+        shutdown(pool)
+
+    def loads(message: bytes) -> Any:
+        payload = streaming_loads(message)
+        gc.collect()
+        return payload
+
+    streaming_loads = streaming.pickle.loads
+    monkeypatch.setattr(streaming.SharedMemoryWorkerPool, "shutdown", recording)
+    monkeypatch.setattr(streaming, "pickle", SimpleNamespace(loads=loads, dumps=streaming.pickle.dumps))
+    pool = dataset._stream
+    cycle: list[Any] = [dataset, batches]
+    cycle.append(cycle)
+    gc.disable()
+    try:
+        del dataset, batches, cycle
+        pool._submit(0, (0, None))  # one more batch for the supervisor to receive
+        del pool
+        supervisor.join(DEADLINE_S)
+    finally:
+        gc.enable()
+    assert not supervisor.is_alive()
+    assert shut_down_by and set(shut_down_by) == {supervisor}
+    assert ignored == []
+    assert set(multiprocessing.active_children()) <= before
+    assert not [name for name in names if os.path.exists(f"/dev/shm/{name}")]
+
+
+@pytest.mark.parametrize("exitcode, killed_here, assigned, place, description", [
+    (-signal.SIGKILL, False, [(3, None), (4, None)], (8, 17),
+     f"died: {KILLED}. It had delivered 7 batches and was filling slot 3. It was drawing row 17 of batch 8 of worker 1 "
+     "in the stream with seed 5"),
+    (-signal.SIGSEGV, False, [(3, None)], (8, 0),
+     "died: SIGSEGV. It had delivered 7 batches and was filling slot 3. It was not drawing"),
+    (128 + signal.SIGTERM, False, [], (7, 0),
+     "died: SIGTERM. It had delivered 7 batches and had no job. It was not drawing"),
+    (3, False, [(3, (8, 10))], (8, 2),
+     "died: exit code 3. It had delivered 7 batches and was filling slot 3 with the file entries [8, 10]. It was on "
+     "row 2, the file entry 10"),
+    (-signal.SIGKILL, True, [], (7, 0),
      "died: its result pipe closed, and it was killed when it had not ended 5 s later. It had delivered 7 batches and "
-     "had no job"),
+     "had no job. It was not drawing"),
 ])
-def test_what_is_said_of_a_death(exitcode: int, killed_here: bool, assigned: Any, description: str) -> None:
+def test_what_is_said_of_a_death(exitcode: int, killed_here: bool, assigned: Any, place: tuple[int, int],
+                                 description: str) -> None:
     """A SIGKILL the stream sent itself is not taken for one from outside."""
     worker: Any = SimpleNamespace(index=1, process=SimpleNamespace(pid=99, exitcode=exitcode), assigned=assigned,
-                                  delivered=7)
-    assert streaming._describe_death(worker, killed_here) == f"worker 1 (pid 99) {description}"
+                                  delivered=7, seed=(5, 1))
+    assert streaming._describe_death(worker, killed_here, *place) == f"worker 1 (pid 99) {description}"
 
 
 def test_the_limit_is_a_dataset_option() -> None:

@@ -163,8 +163,8 @@ class FlashANSRDataset:
         Tokenizer used for expression serialization and padding.
     max_worker_deaths : int, default 10
         Worker processes the stream may lose within 1000 batches. A worker process that dies (killed by the system, a
-        crash in native code) is logged and replaced, and its batch is drawn again; one more death than this stops
-        the stream with an error. 0 stops at the first.
+        crash in native code) is logged with the draw it was on and replaced, and its batch is drawn again; one more
+        death than this stops the stream with an error. 0 stops at the first.
 
     Notes
     -----

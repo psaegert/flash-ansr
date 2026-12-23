@@ -7,8 +7,8 @@ import math
 import multiprocessing as mp
 import pickle
 import queue
+import secrets
 import signal
-import sys
 import threading
 import traceback
 import warnings
@@ -214,7 +214,8 @@ class WorkerConfig:
     missing_values: dict[str, float] | None = None
     #: :data:`OVERLONG_MODES`: what a sequence longer than ``max_seq_len`` does.
     overlong: str = "raise"
-    #: ``(seed, worker index)`` for a reproducible stream; ``None`` draws fresh entropy.
+    #: ``(seed, worker index)`` for a reproducible stream. ``None`` draws fresh entropy: every process gets
+    #: ``(128 random bits, 0)`` when it starts, from the main process, which can name it if the worker dies.
     seed: tuple[int, int] | None = None
     #: The worker's index in its pool, reported with each batch it fills (diagnostics).
     index: int = 0
@@ -245,6 +246,8 @@ class _Worker:
     asking: bool = False
     #: Batches it has delivered.
     delivered: int = 0
+    #: What its generator was seeded with (:attr:`WorkerConfig.seed`), once it is configured.
+    seed: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -279,6 +282,11 @@ class SharedMemoryWorkerPool:
       up, and then as it draws the last row of a batch. A thread of the main process, the supervisor, waits on all
       result pipes at once, and a pipe that ends is a death. The supervisor then logs it, puts the worker's jobs back
       and starts a new worker with the same configuration, by ``spawn`` like every worker (``_MP``).
+
+    Only a process that a signal ended is replaced. An exception in a worker, or a worker that exits by itself, is an
+    error of the code and stops the stream. The log of a death names the draw the worker was on, so that a crash in
+    native code can be traced: the main process knows the seed, and the worker keeps its batch and row in the shared
+    buffer ``places``, where they outlive it.
 
     A worker that is alive but stuck keeps its pipe open, so the pool waits for it.
     """
@@ -417,6 +425,12 @@ class SharedMemoryWorkerPool:
                 "shape": (self.pool_size, batch_size, max_seq_len),
                 "dtype": np.int64,
             },
+            "places": {
+                # per worker, not per slot: the batch it is on, counted from the start of its generator, and the row it
+                # draws; both from 1, and row 0 while it draws none
+                "shape": (self.num_workers, 2),
+                "dtype": np.int64,
+            },
         }
 
         # Each worker rebuilds its OWN ProblemSource from this config (with its own rng)
@@ -505,7 +519,11 @@ class SharedMemoryWorkerPool:
                     worker.asking = True
                     if not worker.configured:
                         worker.configured = True
-                        _send(worker, (self._shm_configs, self._worker_configs[worker.index]))
+                        config = self._worker_configs[worker.index]
+                        if config.seed is None:
+                            config = replace(config, seed=(secrets.randbits(128), 0))
+                        worker.seed = config.seed
+                        _send(worker, (self._shm_configs, config))
                 for worker in workers:
                     if worker.asking and self._pending[worker.index]:
                         worker.asking = False
@@ -529,8 +547,19 @@ class SharedMemoryWorkerPool:
                 _end_worker(worker)
 
     def _account_for_death(self, worker: _Worker) -> None:
-        """Reap a dead worker, log it and put its jobs back. Raises when the stream has lost too many workers."""
-        self._deaths.append(_Death(self._delivered, _describe_death(worker, killed_here=_end_worker(worker))))
+        """Reap a dead worker, log it and put its jobs back. Raises when the worker ended by itself, or when the stream
+        has lost too many."""
+        killed_here = _end_worker(worker)
+        place = self.buffers["places"][worker.index]
+        description = _describe_death(worker, killed_here, batch=int(place[0]), row=int(place[1]))
+        place[:] = 0  # for the next worker
+        exitcode = worker.process.exitcode
+        if exitcode is not None and exitcode >= 0 and exitcode != _TERMINATED:
+            # The system and a crash end a process by a signal. This one ended itself, with nothing sent: an error
+            # outside the worker's function (an import that fails), or a call of exit in a library.
+            raise RuntimeError("A data worker ended by itself, not by a signal; its error output says more.\n"
+                               f"- {description}")
+        self._deaths.append(_Death(self._delivered, description))
         recent = [death for death in self._deaths if self._delivered - death.after < WORKER_DEATH_WINDOW]
         stops = len(recent) > self.max_worker_deaths
         logger.warning("Data %s. Deaths in this stream so far: %d. %s", self._deaths[-1].description, len(self._deaths),
@@ -546,11 +575,18 @@ class SharedMemoryWorkerPool:
             config.replay += worker.delivered
 
     def shutdown(self) -> None:
-        """End the workers and release the shared memory, whatever state either is in. Does nothing the second time."""
+        """End the workers and release the shared memory, whatever state either is in. Does nothing when nothing is
+        open: a stream that is still open when the interpreter ends is shut down at exit, and its generator calls this
+        again when the modules are already gone."""
+        if self._init_signature is None:
+            return
         try:
             if self._supervisor is not None and self._wake_writer is not None:
                 self._wake_writer.send_bytes(_STOP)
-                self._supervisor.join()  # it ends the workers, so none is left to attach to a buffer
+                # It ends the workers, so none is left to attach to a buffer. When a garbage collection in the
+                # supervisor itself finds the dataset, the supervisor ends them after this call.
+                if self._supervisor is not threading.current_thread():
+                    self._supervisor.join()
         finally:
             for shm in self._shms.values():
                 try:
@@ -653,8 +689,9 @@ def _end_worker(worker: _Worker) -> bool:
     return not ended
 
 
-def _describe_death(worker: _Worker, killed_here: bool) -> str:
-    """Which worker died, of what, and what it was doing. ``Process.exitcode`` is negative for a signal."""
+def _describe_death(worker: _Worker, killed_here: bool, batch: int, row: int) -> str:
+    """Which worker died, of what, and what it was doing: the ``batch`` and ``row`` it was on (the buffer ``places``),
+    with the seed or the file entry that makes the draw again. ``Process.exitcode`` is negative for a signal."""
     exitcode = worker.process.exitcode
     if killed_here:
         cause = f"its result pipe closed, and it was killed when it had not ended {WORKER_EXIT_GRACE_S:g} s later"
@@ -675,7 +712,16 @@ def _describe_death(worker: _Worker, killed_here: bool) -> str:
     else:
         job = "had no job"
     batches = "1 batch" if worker.delivered == 1 else f"{worker.delivered} batches"
-    return f"worker {worker.index} (pid {worker.process.pid}) died: {cause}. It had delivered {batches} and {job}"
+    if row == 0 or worker.seed is None:
+        place = "It was not drawing"
+    elif worker.assigned and isinstance(worker.assigned[0][1], tuple):
+        place = f"It was on row {row}, the file entry {worker.assigned[0][1][row - 1]}"
+    else:
+        seed, index = worker.seed
+        stream = "the one-worker stream" if index == 0 else f"worker {index} in the stream"
+        place = f"It was drawing row {row} of batch {batch} of {stream} with seed {seed}"
+    return (f"worker {worker.index} (pid {worker.process.pid}) died: {cause}. It had delivered {batches} and {job}. "
+            f"{place}")
 
 
 def _worker_jobs(jobs: Connection, replay: int) -> Iterator[tuple[tuple[int, Any], bool]]:
@@ -692,14 +738,18 @@ def _worker_jobs(jobs: Connection, replay: int) -> Iterator[tuple[tuple[int, Any
         yield job, True
 
 
+class _Terminated(SystemExit):
+    """A worker got SIGTERM. Any other ``SystemExit`` in it is an error."""
+
+
 def _terminate(*_: Any) -> None:
-    sys.exit(_TERMINATED)
+    raise _Terminated(_TERMINATED)
 
 
 def _producer_worker(jobs: Connection, results: Connection) -> None:
     """A worker process: reads its configuration and then its jobs from ``jobs``, one at a time, and answers each with
     the filled slot's payload in ``results``. An exception anywhere in it is sent as well, and stops the stream with
-    its message."""
+    its message. A panic in Rust code arrives as a ``BaseException`` that is no ``Exception``."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     # An orderly exit: the libraries a worker imports hold named semaphores, which a killed process leaves behind.
     signal.signal(signal.SIGTERM, _terminate)
@@ -719,7 +769,9 @@ def _producer_worker(jobs: Connection, results: Connection) -> None:
         results.send_bytes(b"")  # up: asks for the configuration and the first job
         shm_configs, worker_config = jobs.recv()
         _fill_slots(jobs, results, shm_configs, worker_config)
-    except Exception as exc:  # noqa: BLE001 - reported to the main process, then raised
+    except _Terminated:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - reported to the main process, then raised
         results.send_bytes(pickle.dumps({
             "worker_error": f"{type(exc).__name__}: {exc}",
             "worker_traceback": traceback.format_exc(),
@@ -824,10 +876,13 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
         source.observed_columns = ObservedColumns(distractor_cfg)
     problem_iter = iter(source)
 
+    place = pools["places"][worker_config.index]
+
     try:
         # A stream job's n_support is IGNORED: the source config (`n_support: prior`) governs the per-sample
         # support size. A fixed-set job names the file entries to serve instead.
         for (slot_idx, job_entries), deliver in _worker_jobs(jobs, worker_config.replay):
+            place[0] += 1
             entries: tuple[int, ...] = tuple(job_entries) if fixed_share is not None else ()
             n_rows = len(entries) if fixed_share is not None else batch_size
             cursor = 0
@@ -856,6 +911,7 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
             asked = not deliver
             i = 0
             while i < n_rows:
+                place[1] = i + 1
                 if i == n_rows - 1 and not asked:
                     # Ask for the next job now: it arrives while the last row is drawn, and the worker never waits.
                     results.send_bytes(b"")
@@ -1210,6 +1266,7 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
                 metadata_batch.append(metadata)
 
                 i += 1
+            place[1] = 0
             payload: dict[str, Any] = {"metadata": metadata_batch, "constants": constants_batch}
             if task_blocks_on:
                 payload["n_skipped_task_blocks"] = n_skipped_task_blocks

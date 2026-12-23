@@ -345,8 +345,8 @@ def scenario_fixed_val(options: dict[str, Any], rank: int, world_size: int) -> d
 
 def scenario_lost_worker(options: dict[str, Any], rank: int, world_size: int) -> dict[str, Any]:
     """A run of the trainer over ``steps`` steps, with a validation pass halfway and at the end. In rank ``loses`` one
-    worker of the training stream is killed in the middle of a batch (``worker_deaths.py``). A run that waits for the
-    lost batch is ended by SIGALRM, ``deadline_s`` after its last step."""
+    worker of the ``stream``, training or validation, is killed in the middle of a batch (``worker_deaths.py``). A run
+    that waits for the lost batch is ended by SIGALRM, ``deadline_s`` after its last step."""
     trainer = make_trainer(options["config_dir"], optimizer="AdamW")
     logged: list[dict[str, float]] = []
     capture_logs(trainer, logged)
@@ -365,7 +365,17 @@ def scenario_lost_worker(options: dict[str, Any], rank: int, world_size: int) ->
         import worker_deaths
         directory = os.path.join(options["out_dir"], f"deaths{rank}")
         os.makedirs(directory)
-        worker_deaths.arm(directory, "draw", nth=6)
+        if options["stream"] == "training":
+            worker_deaths.set_plan(directory, "draw", nth=6)
+        else:   # the training worker runs by the first validation pass, so the plan is for the validation worker
+            validate_step = trainer._validate_step
+
+            def planned(*args: Any, **settings: Any) -> None:
+                trainer._validate_step = validate_step
+                worker_deaths.set_plan(directory, "draw", nth=2)
+                validate_step(*args, **settings)
+
+            trainer._validate_step = planned
     signal.alarm(options["deadline_s"])
     trainer.run(project_name="test", entity="test", name="test", steps=options["steps"],
                 validate_interval=options["steps"] // 2, validate_size=2 * world_size, validate_batch_size=2)
@@ -373,7 +383,8 @@ def scenario_lost_worker(options: dict[str, Any], rank: int, world_size: int) ->
         died = worker_deaths.died(directory)
     signal.alarm(0)
     return {"steps": steps, "params": parameters(trainer), "logged": logged, "died": died,
-            "deaths": trainer.train_dataset.stream_counters["n_worker_deaths"]}
+            "deaths": {"training": trainer.train_dataset.stream_counters["n_worker_deaths"],
+                       "validation": trainer.val_dataset.stream_counters["n_worker_deaths"]}}
 
 
 SCENARIOS = {"step": scenario_step, "newton_schulz": scenario_newton_schulz, "save": scenario_save,

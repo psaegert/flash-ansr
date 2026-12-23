@@ -1,6 +1,6 @@
 """Data workers that die at an exact moment, for ``test_lost_workers.py`` and the data-parallel tests (``test_ddp.py``).
 
-:func:`arm` puts :func:`worker` in the place of the stream's worker function. Each worker process then runs the real
+:func:`set_plan` puts :func:`worker` in the place of the stream's worker function. Each worker process then runs the real
 function, and the first ``times`` processes that come to the chosen moment kill themselves there with SIGKILL, as the
 system does when memory runs out. No clock decides anything: the moment is a call inside the worker, and a file that
 only one process can create says whose turn it is.
@@ -20,22 +20,34 @@ import flash_ansr.data.streaming as streaming
 REAL_WORKER = streaming._producer_worker
 PLAN = "FLASH_ANSR_TEST_WORKER_DEATHS"
 
-#: Set in the main process by :func:`arm`. A process that finds it set was forked; a spawned one starts without it.
+#: Set in the main process by :func:`set_plan`. A process that finds it set was forked; a spawned one starts without it.
 MAIN_PROCESS: int | None = None
 
 #: Where a worker can die (its ``nth`` time there), or raise.
 MOMENTS = (
-    "draw",             # it draws a problem, in the middle of a batch
+    "draw",             # it draws a problem, in the middle of a batch (``drawn.<k>`` holds the problem)
     "serve",            # it serves an entry of a fixed set, in the middle of a batch
     "take",             # it is about to read from its job pipe
     "send",             # a batch is written, and it is about to send the payload
     "send_half",        # half of a payload is sent
     "draw_raises",      # an exception instead of a death, in the middle of a batch
+    "draw_panics",      # the same with a BaseException that is no Exception, as a panic in Rust code arrives
+    "draw_exits",       # the same with a call of sys.exit
     "set_up_raises",    # an exception before the first batch
+    "start_raises",     # an exception before the worker function runs, as when an import fails
 )
 
 
-def arm(directory: str, moment: str, nth: int = 1, times: int = 1, then_hang: bool = False) -> None:
+class Panic(BaseException):
+    pass
+
+
+#: What a worker raises instead of dying, by the moment.
+RAISES = {"draw_raises": ValueError("a made-up failure"), "draw_panics": Panic("a made-up failure"),
+          "draw_exits": SystemExit(3)}
+
+
+def set_plan(directory: str, moment: str, nth: int = 1, times: int = 1, then_hang: bool = False) -> None:
     """Let the workers of every stream this process starts from now on follow the plan. ``directory`` (empty) gets a
     file ``started.<pid>`` per worker process and a file ``died.<k>`` holding the pid of each that died. With
     ``then_hang``, a process that starts after a death stops while it is still starting, and says so in ``hangs``."""
@@ -66,6 +78,12 @@ def died(directory: str) -> list[int]:
     return pids
 
 
+def drawn(directory: str, turn: int = 0) -> dict[str, Any]:
+    """The expression and the y values of the problem that the ``turn``-th worker to die at ``draw`` had drawn."""
+    with open(os.path.join(directory, f"drawn.{turn}")) as handle:
+        return json.load(handle)
+
+
 def wait_for(path: str) -> None:
     """Wait until another process has written ``path`` (the caller sets the deadline)."""
     while not os.path.exists(path):
@@ -88,7 +106,9 @@ def worker(*args: Any) -> None:
         _write(os.path.join(directory, "hangs"), str(os.getpid()))
         while True:
             signal.pause()
-    calls = [0]
+    if moment == "start_raises":
+        raise ImportError("a made-up failure")
+    calls, turns = [0], [0]
 
     def now() -> bool:
         """Whether this call is the moment, and this process one of those it is meant for."""
@@ -99,6 +119,7 @@ def worker(*args: Any) -> None:
             try:
                 with open(os.path.join(directory, f"died.{turn}"), "x") as handle:
                     handle.write(str(os.getpid()))
+                turns[0] = turn
                 return True
             except FileExistsError:
                 continue
@@ -107,13 +128,15 @@ def worker(*args: Any) -> None:
     def die() -> None:
         os.kill(os.getpid(), signal.SIGKILL)
 
-    if moment in ("draw", "draw_raises"):
+    if moment == "draw" or moment in RAISES:
         class Source(streaming.ProblemSource):  # type: ignore[misc]
             def __iter__(self) -> Any:
                 for problem in super().__iter__():
-                    if now():
-                        if moment == "draw_raises":
-                            raise ValueError("a made-up failure")
+                    if not problem.is_placeholder and now():
+                        if moment in RAISES:
+                            raise RAISES[moment]
+                        _write(os.path.join(directory, f"drawn.{turns[0]}"), json.dumps(
+                            {"expression": list(problem.skeleton), "y": problem.y_support.ravel().tolist()}))
                         die()
                     yield problem
 

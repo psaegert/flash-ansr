@@ -1357,6 +1357,8 @@ class Trainer:
                 put(f"split:{name}:count", count)
             stacked = torch.stack(scalars)
             counters: dict[str, Any] = dict(getattr(self.train_dataset, "stream_counters", {}))
+            # The validation stream's lost workers beside the training stream's (n_worker_deaths), zero included.
+            counters["n_val_worker_deaths"] = getattr(self.val_dataset, "stream_counters", {}).get("n_worker_deaths", 0)
             if self.dist.enabled:
                 # Reduced before the finiteness check, so every rank reads the same values and stops together
                 # (a raise on one rank alone would leave the others waiting in the next collective).

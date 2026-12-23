@@ -308,25 +308,35 @@ torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
 
 ### When a data worker dies
 
-A worker process of the stream can die: the system kills it when memory runs out, or native code crashes. The stream
-replaces it and goes on.
+A worker process of the stream can die by a signal: the system kills it when memory runs out, or native code crashes.
+The stream replaces it and goes on.
 
-- **The log.** Each death is one warning line with the worker's number, its process id, the exit code or signal, the
-  batches it had delivered, what it was doing, and the number of deaths so far. A SIGKILL that the stream did not send
-  reads "killed from outside, possibly out of memory"; the kernel log then says more.
+- **The log.** Each death is one warning line with the worker's number, its process id, the signal, the batches it had
+  delivered, what it was doing, the draw it was on, and the number of deaths so far. A SIGKILL that the stream did not
+  send reads "killed from outside, possibly out of memory"; the kernel log then says more.
+- **The draw.** The line names the row and the batch the worker was drawing and the seed of its stream, also when the
+  stream was not seeded. `dataset.iterate(steps=<batch>, batch_size=<as before>, num_workers=1, seed=<seed>)`, with the
+  other settings as before, makes the same draws again, and that row of its last batch is the one. It draws everything
+  the worker had drawn, so it takes about as long as the worker had been drawing. For worker 1 and up of a seeded
+  stream, iterate with the stream's own number of workers; `dataset.last_batch_worker` says which worker filled a batch.
+  A catalog that samples from a loaded set of skeletons also needs the same `PYTHONHASHSEED`, which orders the set.
+  In a fixed set the line names the file entry instead.
 - **The batch.** A new worker starts with the same configuration, and the batch the dead one was on is drawn again.
   A stream still yields every batch it was asked for, and a pass of a fixed set still serves every entry once.
 - **The limit.** The dataset option `max_worker_deaths` (default 10) is the number of workers a stream may lose within
-  1000 batches. One more stops it with an error that lists each death, its exit code or signal and the job it was on.
-  `0` stops at the first death. The option is no part of the recipe a fixed set records.
+  1000 batches. One more stops it with an error that lists each death as the log does. `0` stops at the first death.
+  The option is no part of the recipe a fixed set records.
 - **The counter.** `data/n_worker_deaths` is logged with the other stream counters at every step, zero included. In a
   data-parallel run it is the sum over the ranks. Each rank has a stream of its own and replaces its own workers, and
-  the other ranks wait for its next batch.
+  the other ranks wait for its next batch. `data/n_val_worker_deaths` is the same count for the validation stream, up
+  to the last validation pass before the step; deaths in a run's final pass are in the log only.
 - **Seeded streams.** The new worker draws and drops the batches the dead one had delivered, so the stream stays the
   one its seed names. An unseeded stream draws new problems.
 - **How it starts.** Every worker, a replacement too, is a fresh process (`spawn`), never a fork of the main process,
   which may be using CUDA.
-- An exception in a worker is not a death: it stops the stream with its message and traceback.
+- An exception in a worker is not a death: it stops the stream with its message and traceback. So does a panic in Rust
+  code. A worker that exits by itself without a message, for example because an import fails while it starts, stops the
+  stream too; the reason is then in its error output.
 - A worker that is alive but stuck is not noticed: the stream waits for it.
 
 ## Adding a new config
