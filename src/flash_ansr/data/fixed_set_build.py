@@ -5,7 +5,9 @@ The build draws from the recipe's source with ``numpy.random.default_rng(seed)``
 the stream can serve. A draw is dropped, with its draw number, skeleton and reason, when the source could not realize
 it (a placeholder: ``max_trials_exhausted`` or ``entry_error``) or when its tagged canonical form is not finite
 (``nonfinite_tagged_form``), the same check the stream worker makes (:func:`flash_ansr.data.streaming.write_target`).
-The domain rule of the recipe is unchanged; its rejections are the placeholders.
+The domain rule of the recipe is unchanged; its rejections are the placeholders. Under ``overlong: redraw_formula``
+the catalog redraws the formulas that cannot fit ``max_seq_len``, as in training, and the log counts them
+(``formulas_redrawn_for_length``).
 
 The check serves the written file through the stream twice with ``num_workers`` workers and once with one worker: each
 pass must serve every entry exactly once, and every entry's tokens and data must be byte-identical across the three
@@ -129,7 +131,7 @@ def build_fixed_set(config: str | Mapping[str, Any], output: str, *, size: int, 
     from symbolic_data import ProblemCatalog, ProblemSource
 
     from flash_ansr.data import FlashANSRDataset
-    from flash_ansr.data.streaming import _tagged_canonical_mode, write_target
+    from flash_ansr.data.streaming import LengthTest, _tagged_canonical_mode, write_target
     from flash_ansr.utils.skeleton import NonFiniteExpressionError
 
     if size <= 0:
@@ -143,6 +145,9 @@ def build_fixed_set(config: str | Mapping[str, Any], output: str, *, size: int, 
     source = ProblemSource(stream.source.config, rng=np.random.default_rng(seed))
     engine = source.catalog.simplipy_engine
     mode = _tagged_canonical_mode(source.catalog)
+    if stream.overlong == "redraw_formula":     # the formulas the stream's own catalog would keep
+        source.catalog.length_test = LengthTest(source.catalog, stream.tokenizer, max_seq_len,
+                                                units=stream.units_block is not None)
 
     kept: list[Any] = []
     drops: list[dict[str, Any]] = []
@@ -195,6 +200,8 @@ def build_fixed_set(config: str | Mapping[str, Any], output: str, *, size: int, 
         "size": size,
         "seed": int(seed),
         "n_drawn": n_drawn,
+        **({} if stream.overlong != "redraw_formula" else
+           {"formulas_redrawn_for_length": dict(sorted(source.catalog.length_redrawn.items()))}),
         "drops": {"by_reason": dict(sorted(collections.Counter(d["reason"] for d in drops).items())),
                   "entries": drops},
         "recipe_sha256": hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest(),

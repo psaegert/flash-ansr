@@ -45,7 +45,7 @@ from flash_ansr.utils.tensor_ops import mask_unused_variable_columns
 from flash_ansr.data.error_bars import problem_bars, rescale_bars
 from flash_ansr.data.missing_values import draw_missing, encoder_view
 from flash_ansr.data.distractors import ObservedColumns, draw_distractors, scale_distractors
-from flash_ansr.data.units import UNITS_STATUSES, apply_units
+from flash_ansr.data.units import UNITS_STATUSES, absorbs_units, apply_units
 
 
 logger = logging.getLogger(__name__)
@@ -74,8 +74,17 @@ NUMBER_VALUE_COUNTER_KEYS = ("n_fittable_values", "n_fittable_placeholders", "n_
 
 #: What the stream does with a problem whose training sequence is longer than ``max_seq_len``: ``raise`` (the
 #: default) stops the stream; ``redraw`` drops the whole problem, draws the next one and counts it in
-#: ``n_overlong_redrawn``. A sequence is never truncated.
-OVERLONG_MODES = ("raise", "redraw")
+#: ``n_overlong_redrawn``; ``redraw_formula`` does too, and before that has the catalog draw another formula, by its own
+#: redraw rule and before any data are drawn, for one no choice of units makes fit (:class:`LengthTest`), counted in
+#: :data:`LENGTH_COUNTER_KEYS`. A sequence is never truncated.
+OVERLONG_MODES = ("raise", "redraw", "redraw_formula")
+
+#: ``overlong: redraw_formula``'s per-batch counters of the formulas the catalog redrew: those the length test refused,
+#: and those over the catalog's own limit on the stored form (``sample_strategy.max_length``), never encoded.
+LENGTH_COUNTER_KEYS = ("n_overlong_formulas_redrawn", "n_overlong_stored_redrawn")
+
+#: The most tokens SimpliPy reads: ``simplify`` refuses a longer input.
+SIMPLIPY_MAX_TOKENS = 4096
 
 #: A stream replaces a worker process that died, and stops once more than ``max_worker_deaths`` (this default) of them
 #: died while it delivered its last ``WORKER_DEATH_WINDOW`` batches. The window is counted in batches, not in time: a
@@ -90,7 +99,8 @@ WORKER_EXIT_GRACE_S = 5.0
 _TERMINATED = 128 + signal.SIGTERM
 
 
-def write_target(engine: Any, problem: Any, mode: Any) -> "tuple[list[str], list[str], list[str], list[float], list[Any]]":
+def write_target(engine: Any, problem: Any, mode: Any, known: "tuple[list[str], list[str]] | None" = None,
+                 ) -> "tuple[list[str], list[str], list[str], list[float], list[Any]]":
     """The stream's target for one realized problem: its concrete expression, the tagged canonical form of it (in the
     catalog's target canon ``mode``), the positional skeleton of that form with its literal values, and each literal
     site's numeral. Raises ``NonFiniteExpressionError`` when the tagged form is not finite; the stream drops such a
@@ -98,9 +108,15 @@ def write_target(engine: Any, problem: Any, mode: Any) -> "tuple[list[str], list
 
     The tagged canonical differs STRUCTURALLY from the prefix canonical (rational literal spellings, negative exponents
     absorbed into pow, negation distributed into <sub> sections); see symbolic_data.token_ops.tagged_canonical.
-    np.pi and np.e stay symbolic tokens; every NUMERIC literal is extracted and spelled by its role."""
+    np.pi and np.e stay symbolic tokens; every NUMERIC literal is extracted and spelled by its role.
+
+    ``known`` is an expression with its tagged canonical form in ``mode``, taken instead of canonicalizing that
+    expression again (:attr:`LengthTest.known`)."""
     expression = substitute_constants(list(problem.skeleton), values=list(problem.constants), inplace=False)
-    target_expression = tagged_canonical(engine, expression, mode=mode)
+    if known is not None and known[0] == expression:
+        target_expression = list(known[1])
+    else:
+        target_expression = tagged_canonical(engine, expression, mode=mode)
     skeleton, literal_values = mask_literals_positional(engine, target_expression, keep_specials=True)
     site_numerals = literal_numerals(engine, target_expression, keep_specials=True)
     return expression, target_expression, skeleton, literal_values, site_numerals
@@ -150,6 +166,73 @@ def target_numerals(engine: Any, target_expression: Sequence[str], site_numerals
                              f"of units re-valued a pure number in {target_expression!r}")
         spelled.append(numeral)
     return spelled
+
+
+class LengthTest:
+    """Whether a catalog's fresh formula can fit the decoder: the catalog's ``length_test`` (symbolic-data's
+    ``LampleChartonCatalog.too_long``) under ``overlong: redraw_formula``.
+
+    The formula is written as the stream writes it: its tagged canonical form in the catalog's target canon, its
+    numbers in the vocabulary's constants format, ``<bos>``, ``<eos>`` and the expression wrappers. A stated complexity
+    does not count: the stream leaves the block out where it would not fit. With a units block, a number a change of
+    units can re-value counts as one token, the shortest it can become (``<constant>``), since the units are drawn
+    later. A refused formula is therefore over the length in every choice of units; one that is kept meets the
+    stream's own test on the sequence as written.
+
+    A formula longer than SimpliPy reads (:data:`SIMPLIPY_MAX_TOKENS`, stored or in the tagged dialect) has no training
+    sequence at all and is refused. No shorter stored form is refused for its stored length: the tagged
+    canonicalization is a second simplification, which can shorten a long formula by more than half.
+
+    A formula whose tagged form is not finite is kept, for the stream to drop and count as such, and so is one with a
+    placeholder, whose value is not drawn yet.
+    """
+
+    def __init__(self, catalog: Any, tokenizer: Tokenizer, max_seq_len: int, units: bool) -> None:
+        self.check(catalog)
+        self.engine = catalog.simplipy_engine
+        self.mode = _tagged_canonical_mode(catalog)
+        self.constants_format = tokenizer.constants_format or numerals.CONSTANTS_FORMAT
+        self.n_frame = 2 + 2 * ("<expression>" in tokenizer and "</expression>" in tokenizer)
+        self.max_seq_len = max_seq_len
+        self.units = units
+        #: The last formula tested and its tagged canonical form, for write_target.
+        self.known: tuple[list[str], list[str]] | None = None
+
+    @staticmethod
+    def check(catalog: Any) -> None:
+        """Refuse a catalog that takes no length test."""
+        if not hasattr(catalog, "length_test"):
+            raise ValueError("overlong: redraw_formula needs a generative catalog that takes a length test, which "
+                             f"this one ({type(catalog).__name__}) does not: use another catalog or a newer "
+                             "symbolic-data, or set overlong: redraw")
+
+    def shortest_length(self, expression: Sequence[str]) -> int:
+        """The tokens of the shortest training sequence that states ``expression``, without a stated complexity."""
+        tokens = [str(token) for token in expression]
+        target = tagged_canonical(self.engine, tokens, mode=self.mode)
+        self.known = (tokens, target)
+        skeleton, values = mask_literals_positional(self.engine, target, keep_specials=True)
+        written = literal_numerals(self.engine, target, keep_specials=True)
+        spelled = target_numerals(self.engine, target, written, values, self.constants_format, self.mode)
+        if self.units:
+            spelled = [None if absorbs_units(numeral, fittable) else spelling for numeral, fittable, spelling
+                       in zip(written, fittable_slots(self.engine, target), spelled)]
+        return len(serialize_numeral_tokens(skeleton, spelled, self.constants_format)[0]) + self.n_frame
+
+    def readable(self, skeleton: Sequence[str]) -> bool:
+        """Whether SimpliPy can read ``skeleton``, as stored and in the tagged dialect."""
+        return (len(skeleton) <= SIMPLIPY_MAX_TOKENS
+                and len(self.engine.to_tagged([str(token) for token in skeleton])) <= SIMPLIPY_MAX_TOKENS)
+
+    def __call__(self, skeleton: Sequence[str]) -> bool:
+        if "<constant>" in skeleton:
+            return True
+        if not self.readable(skeleton):
+            return False
+        try:
+            return self.shortest_length(skeleton) <= self.max_seq_len
+        except NonFiniteExpressionError:
+            return True
 
 
 def placeholder_counter_keys(catalog: object) -> list[str]:
@@ -881,6 +964,12 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
                                             assume_canonical=False))
         held_out_fn = _held_out
     noise_spec = getattr(source, "noise_spec", None)
+    # overlong: redraw_formula: the catalog draws another formula for one that cannot fit.
+    length_test: LengthTest | None = None
+    if worker_config.overlong == "redraw_formula":
+        from symbolic_data.generative import LONG_FOR_TEST, LONG_STORED   # LengthTest.check names a release without them
+        length_test = LengthTest(catalog, tokenizer, max_seq_len, units=units_cfg is not None)
+        catalog.length_test = length_test
     task_blocks_on = complexity_cfg is not None
     placeholder_keys = placeholder_counter_keys(catalog)
 
@@ -943,6 +1032,7 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
             n_numerals_out_of_set = 0
             value_counts = dict.fromkeys(NUMBER_VALUE_COUNTER_KEYS, 0)
             n_overlong_redrawn = 0
+            length_redrawn_before = None if length_test is None else dict(catalog.length_redrawn)
             n_skipped_task_blocks = 0
             units_counts = {status: 0 for status in UNITS_STATUSES}
             units_redraws = 0
@@ -1003,7 +1093,8 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
                 # problem shapes take the same path.
                 try:
                     expression, target_expression, skeleton, literal_values, site_numerals = write_target(
-                        simplipy_engine, problem, tagged_canon_mode)
+                        simplipy_engine, problem, tagged_canon_mode,
+                        known=None if length_test is None else length_test.known)
                 except NonFiniteExpressionError:
                     # Minted by OUR tagged simplify call (the producer validated the
                     # prefix form finite), so this is candidate-direction semantics:
@@ -1215,7 +1306,7 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
                 body_ids = tokenizer.encode(tokens_to_encode, oov=tokenizer_oov)
                 input_ids = [bos_token_id, *body_ids, eos_token_id]
                 if len(input_ids) > max_seq_len:
-                    if worker_config.overlong == "redraw" and fixed_share is None:
+                    if worker_config.overlong != "raise" and fixed_share is None:
                         # The whole problem goes; the next draw takes its row. A fixed set's entries are all
                         # served, so an over-length entry there still stops the stream.
                         n_overlong_redrawn += 1
@@ -1326,9 +1417,13 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
             payload["n_numerals_out_of_set"] = n_numerals_out_of_set
             if exact_format:
                 payload.update(value_counts)
-            # Problems redrawn because their sequence was longer than max_seq_len (overlong: redraw only).
-            if worker_config.overlong == "redraw":
+            # Problems redrawn because their sequence was longer than max_seq_len (not under overlong: raise).
+            if worker_config.overlong != "raise":
                 payload["n_overlong_redrawn"] = n_overlong_redrawn
+            # Formulas the catalog redrew for their length while filling THIS batch.
+            if length_redrawn_before is not None:
+                for key, cause in zip(LENGTH_COUNTER_KEYS, (LONG_FOR_TEST, LONG_STORED)):
+                    payload[key] = catalog.length_redrawn[cause] - length_redrawn_before.get(cause, 0)
             # Instances whose tagged canonicalization folded a degenerate sub-expression to a non-finite spelling
             # while filling THIS batch.
             payload["n_dropped_nonfinite"] = n_dropped_nonfinite

@@ -33,6 +33,7 @@ from flash_ansr.data.streaming import (
     DEFAULT_MAX_WORKER_DEATHS, NUMBER_VALUE_COUNTER_KEYS, OVERLONG_MODES, SharedMemoryWorkerPool)
 from flash_ansr.data.distractors import DISTRACTOR_COUNTER_KEYS, validate_distractor_block
 from flash_ansr.data.fixed_set import FIXED_SET_META_KEY, FixedSet
+from flash_ansr.data.streaming import LENGTH_COUNTER_KEYS, LengthTest
 from flash_ansr.data.missing_values import MISSING_COUNTER_KEYS, validate_missing_values
 from flash_ansr.data.units import UNITS_COUNTER_KEYS, validate_units_block
 from flash_ansr.utils import numerals
@@ -333,6 +334,8 @@ class FlashANSRDataset:
             missing_tokens = [t for t in COMPLEXITY_TOKENS if t not in tokenizer]
             if missing_tokens:
                 raise ValueError(f"complexity_block requires tokens {list(COMPLEXITY_TOKENS)}, missing {missing_tokens}.")
+        if self.overlong == "redraw_formula":
+            LengthTest.check(source.catalog)
         self.data = None
         #: Monotone worker-counter sums (skipped blocks, restructure gate, drops).
         self.stream_counters: dict[str, int] = {}
@@ -980,7 +983,7 @@ class FlashANSRDataset:
         # Worker health counters ("counted, never silent" -- audit 2026-08-24:
         # they were shipped in the payload and read by nobody). Monotone sums
         # over the run, logged by the trainer.
-        for counter_key in ("n_skipped_task_blocks",
+        for counter_key in ("n_skipped_task_blocks", *LENGTH_COUNTER_KEYS,
                             "n_dropped_nonfinite", "n_numerals_out_of_set",
                             *UNITS_COUNTER_KEYS, *DISTRACTOR_COUNTER_KEYS,
                             *MISSING_COUNTER_KEYS, *NUMBER_VALUE_COUNTER_KEYS, "n_overlong_redrawn",

@@ -220,6 +220,14 @@ def literal_slots(engine: Any, tokens: Sequence[str]) -> tuple[list[int], list[b
     return positions, fittable
 
 
+def absorbs_units(numeral: str, fittable: bool) -> bool:
+    """Whether a change of units can re-value the literal ``numeral``: a fittable number carries a free dimension
+    unless it is an integer the generator spelled as one. Beyond float64's exact-integer limit every value is
+    integral, so integrality says nothing about structure there."""
+    value = _fraction(numeral) if fittable else None
+    return value is not None and (value.denominator != 1 or abs(value) >= EXACT_INTEGER_LIMIT)
+
+
 @dataclass(frozen=True)
 class LawDimensions:
     """The law's change-of-units lattice: the solved linear system over the columns
@@ -262,13 +270,7 @@ def law_dimensions(engine: Any, tokens: Sequence[str], variables: Sequence[str])
     root = _parse(list(tokens), arity)
     positions, fittable = literal_slots(engine, tokens)
     slot_of = {pos: k for k, pos in enumerate(positions)}
-    absorbing: set[int] = set()
-    for k, (pos, fit) in enumerate(zip(positions, fittable)):
-        value = _fraction(tokens[pos])
-        # A sampled constant carries a free dimension unless it is an integer the generator spelled as one. Beyond
-        # float64's exact-integer limit every value is integral, so integrality says nothing about structure there.
-        if fit and value is not None and (value.denominator != 1 or abs(value) >= EXACT_INTEGER_LIMIT):
-            absorbing.add(k)
+    absorbing = {k for k, (pos, fit) in enumerate(zip(positions, fittable)) if absorbs_units(tokens[pos], fit)}
     var_set = set(variables)
     rows: list[dict[tuple[Any, ...], Fraction]] = []
 

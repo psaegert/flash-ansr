@@ -223,8 +223,25 @@ happens to it:
 - `raise` (the default) stops the stream with an error that names the sequence.
 - `redraw` drops the whole problem, formula and data, and the next draw takes its row. The stream counts these in
   `n_overlong_redrawn`, logged with the other stream counters (`data/n_overlong_redrawn`). Training data are then
-  conditioned on fitting the length; the counter says how often that bit. A fixed set serves every entry and still
-  raises; `overlong` is part of the recipe a fixed set records, since a build with `redraw` skips over-length problems.
+  conditioned on fitting the length; the counter says how often that bit.
+- `redraw_formula` decides earlier: the catalog draws another formula, by its own redraw rule and before any data are
+  drawn, for one whose training sequence cannot fit. It needs a generative catalog of a symbolic-data with
+  `length_test`.
+  - The formula is measured as the stream writes it: the tagged canonical form in the catalog's canon, numbers in the
+    vocabulary's constants format, `<bos>`, `<eos>` and the expression wrappers. A stated complexity does not count,
+    since the stream leaves the block out where it would not fit.
+  - With a `units_block`, a number a change of units can re-value counts as one token, the shortest it can become. So
+    no formula is redrawn that some units would make fit, and one the drawn units write too long is redrawn whole, as
+    under `redraw` (`n_overlong_redrawn`).
+  - `n_overlong_formulas_redrawn` counts the formulas redrawn for their encoded length, and
+    `n_overlong_stored_redrawn` those over the catalog's `sample_strategy.max_length`, which are never encoded. Set
+    `max_length` well above the decoder's length, so that the second stays small.
+  - The stream takes the canonical form the test computed and does not compute it again, so a kept formula costs
+    almost nothing more.
+
+A fixed set serves every entry and still raises on one over the length. `overlong` is part of the recipe a fixed set
+records. A build with `redraw_formula` redraws the formulas that cannot fit, as training does; one with `redraw` fails
+on an over-length entry.
 
 ### Auditing a config's stream before a run
 
