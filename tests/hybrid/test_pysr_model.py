@@ -1,5 +1,6 @@
 """The GP stage's regressor: built over the 23-operator vocabulary with the seeds forwarded (a fake
-PySRRegressor records the kwargs); the real Julia search only under FLASH_ANSR_HYBRID_JULIA=1."""
+PySRRegressor records the kwargs); the real Julia search only under
+``FLASH_ANSR_HYBRID_JULIA=1 pytest -p no:faulthandler`` (why: see ``needs_julia``)."""
 import importlib.util
 import os
 import sys
@@ -10,6 +11,13 @@ import pandas as pd
 import pytest
 
 import flash_ansr.hybrid.pysr_model as pm
+
+# Without ``-p no:faulthandler`` these tests pass and their results are complete, but Python can end with a segmentation
+# fault while it closes: Julia pauses its threads with a memory fault that its own signal handler catches, and pytest's
+# faulthandler plugin removes that handler when the session ends. See https://github.com/JuliaPy/PythonCall.jl/pull/818
+needs_julia = pytest.mark.skipif(
+    os.environ.get("FLASH_ANSR_HYBRID_JULIA") != "1",
+    reason="set FLASH_ANSR_HYBRID_JULIA=1 and run pytest with -p no:faulthandler to run the Julia search")
 
 
 class _FakeRegressor:
@@ -92,7 +100,7 @@ def test_rootn_is_defined_once_and_no_fit_defines_it_again(monkeypatch):
     assert fits == [(16, 1), (24, 2)]
 
 
-@pytest.mark.skipif(os.environ.get("FLASH_ANSR_HYBRID_JULIA") != "1", reason="set FLASH_ANSR_HYBRID_JULIA=1 to run the Julia search")
+@needs_julia
 def test_real_fits_share_one_definition_of_rootn():
     """Two real fits on different data: Julia's method of ``rootn`` is the one from before the first fit."""
     from pysr.julia_import import jl
@@ -107,7 +115,7 @@ def test_real_fits_share_one_definition_of_rootn():
     assert methods[0] == methods[1] != -1
 
 
-@pytest.mark.skipif(os.environ.get("FLASH_ANSR_HYBRID_JULIA") != "1", reason="set FLASH_ANSR_HYBRID_JULIA=1 to run the Julia search")
+@needs_julia
 def test_rootn_in_julia_follows_the_table():
     """Odd index = signed root, even = NaN on negatives, negative = reciprocal, index 0, non-integer or >= 2^53 = NaN."""
     from pysr.julia_import import jl
@@ -123,7 +131,7 @@ def test_rootn_in_julia_follows_the_table():
             np.testing.assert_allclose(root(float(x), float(n)), value, rtol=1e-6, equal_nan=True, err_msg=f"{kind} rootn({x}, {n})")
 
 
-@pytest.mark.skipif(os.environ.get("FLASH_ANSR_HYBRID_JULIA") != "1", reason="set FLASH_ANSR_HYBRID_JULIA=1 to run the Julia search")
+@needs_julia
 def test_real_search_returns_a_hall_of_fame():
     rng = np.random.default_rng(0)
     x = rng.uniform(-2, 2, size=(64, 2))
@@ -134,7 +142,7 @@ def test_real_search_returns_a_hall_of_fame():
     assert {"complexity", "loss", "score", "equation"} <= set(out["equations"][0])
 
 
-@pytest.mark.skipif(os.environ.get("FLASH_ANSR_HYBRID_JULIA") != "1", reason="set FLASH_ANSR_HYBRID_JULIA=1 to run the Julia search")
+@needs_julia
 def test_real_search_never_builds_sympy(monkeypatch):
     """PySR turns every hall-of-fame entry into sympy at the end of fit; on 2026-09-29 a 25-deep tanh/sinh chain held
     one fit there for more than 8 hours. The hybrid's search must finish without calling that conversion at all."""
@@ -151,7 +159,7 @@ def test_real_search_never_builds_sympy(monkeypatch):
     assert out["error"] is None and out["expression"] and len(out["equations"]) > 1
 
 
-@pytest.mark.skipif(os.environ.get("FLASH_ANSR_HYBRID_JULIA") != "1", reason="set FLASH_ANSR_HYBRID_JULIA=1 to run the Julia search")
+@needs_julia
 def test_dropping_the_exports_leaves_the_search_unchanged():
     """A deterministic search (serial, fixed seed) with and without the exports: the same hall of fame and pick."""
     from pysr.expression_specs import ExpressionSpec
