@@ -32,8 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   draws another formula, by its own redraw rule and before any data are drawn, for one whose training sequence cannot
   fit the decoder (`flash_ansr.data.streaming.LengthTest`). The stream counters
   `n_overlong_formulas_redrawn` and `n_overlong_stored_redrawn` count the formulas refused by that test and those over
-  the catalog's own `sample_strategy.max_length`. Needs a symbolic-data with `length_test`. The other modes are
-  unchanged.
+  the catalog's own `sample_strategy.max_length`. A fixed-set build in this mode also drops, by name in its log
+  (`longer_than_max_seq_len`), a draw whose sequence is too long in the units its entry gets. Needs a symbolic-data
+  with `length_test`. The other modes are unchanged.
 - **A stream audit** (`scripts/audit_stream.py`, `flash_ansr.data.stream_audit`): the stream counters, the batches
   `length_split` would take in pieces and the target lengths over N problems of a training config, sha256 digests of
   the seeded stream's first batches, and the environment (`PYTHONHASHSEED`, package versions, install sources and

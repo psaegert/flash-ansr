@@ -236,12 +236,16 @@ happens to it:
   - `n_overlong_formulas_redrawn` counts the formulas redrawn for their encoded length, and
     `n_overlong_stored_redrawn` those over the catalog's `sample_strategy.max_length`, which are never encoded. Set
     `max_length` well above the decoder's length, so that the second stays small.
+  - SimpliPy reads formulas of up to 4,096 tokens. One that is longer, as stored or in the tagged dialect, cannot be
+    written as a target. If `max_length` lets it through, it is redrawn and counted in `n_overlong_formulas_redrawn`.
   - The stream takes the canonical form the test computed and does not compute it again, so a kept formula costs
     almost nothing more.
 
 A fixed set serves every entry and still raises on one over the length. `overlong` is part of the recipe a fixed set
-records. A build with `redraw_formula` redraws the formulas that cannot fit, as training does; one with `redraw` fails
-on an over-length entry.
+records. A build with `redraw_formula` redraws the formulas that cannot fit, as training does. It also draws each
+entry's units as the stream will, and drops a draw those units write too long: the build log names it
+(`longer_than_max_seq_len`), and the next draw is tried for the same entry. A build with `redraw` tests no length and
+fails on an over-length entry.
 
 ### Auditing a config's stream before a run
 

@@ -5,13 +5,18 @@ The build draws from the recipe's source with ``numpy.random.default_rng(seed)``
 the stream can serve. A draw is dropped, with its draw number, skeleton and reason, when the source could not realize
 it (a placeholder: ``max_trials_exhausted`` or ``entry_error``) or when its tagged canonical form is not finite
 (``nonfinite_tagged_form``), the same check the stream worker makes (:func:`flash_ansr.data.streaming.write_target`).
-The domain rule of the recipe is unchanged; its rejections are the placeholders. Under ``overlong: redraw_formula``
-the catalog redraws the formulas that cannot fit ``max_seq_len``, as in training, and the log counts them
-(``formulas_redrawn_for_length``).
+The domain rule of the recipe is unchanged; its rejections are the placeholders.
+
+Under ``overlong: redraw_formula`` the build decides by length as training does. The catalog redraws the formulas that
+cannot fit ``max_seq_len``, and the log counts them (``formulas_redrawn_for_length``). A formula it keeps can still be
+too long in the units drawn for it. So the build draws the units of the entry each draw would become, from the
+generator the stream uses for that entry (:func:`flash_ansr.data.fixed_set.example_rng`), and drops a draw whose
+sequence is then over ``max_seq_len`` (``longer_than_max_seq_len``); the next draw is tried for the same entry.
 
 The check serves the written file through the stream twice with ``num_workers`` workers and once with one worker: each
 pass must serve every entry exactly once, and every entry's tokens and data must be byte-identical across the three
-passes. An entry the stream would drop, or a sequence longer than ``max_seq_len``, fails the build.
+passes. An entry the stream would drop, or a sequence longer than ``max_seq_len`` (under ``overlong: raise`` and
+``redraw``, where the build tests no length), fails the build.
 
 The file is built once and copied: its sha256 covers the zip container, whose member timestamps differ between
 builds. ``content_sha256`` covers the stored arrays and records alone, for comparing a rebuild with the original.
@@ -29,7 +34,7 @@ from typing import Any, Mapping
 import numpy as np
 
 from flash_ansr.data.fixed_set import (FIXED_SET_FORMAT, FIXED_SET_META_KEY, FixedSet, dataset_recipe,
-                                       file_sha256)
+                                       example_rng, file_sha256)
 
 #: Each random or derived step on the path from a recipe to a validation batch, and how a fixed set holds it.
 #: ``baked``: stored in the file at build. ``per-example``: drawn by the stream worker from the generator seeded
@@ -124,6 +129,24 @@ def _serve(path: str, sha256: str, config_: dict[str, Any], *, batch_size: int, 
     return digests
 
 
+def _served_length(problem: Any, written: tuple[Any, ...], length_test: Any, catalog: Any,
+                   units_block: dict[str, Any] | None, rng: np.random.Generator) -> int:
+    """The tokens the stream writes for ``problem`` as a fixed-set entry whose own draws come from ``rng``: ``written``
+    (:func:`~flash_ansr.data.streaming.write_target`'s answer) with its numbers in the units drawn first there."""
+    from flash_ansr.data.streaming import target_numerals, units_holdout_check
+    from flash_ansr.data.units import apply_units
+
+    _, target, skeleton, values, site_numerals = written
+    literals = np.asarray(values, dtype=np.float64)
+    if units_block is not None:
+        literals = apply_units(
+            engine=length_test.engine, target_tokens=target, literals=literals, x_support=problem.x_support,
+            y_support=problem.y_support, y_encoder=problem.y_support_noisy, variables=catalog.variables, rng=rng,
+            cfg=units_block, is_held_out=units_holdout_check(catalog)).literals
+    return length_test.written_length(skeleton, target_numerals(
+        length_test.engine, target, site_numerals, literals, length_test.constants_format, length_test.mode))
+
+
 def build_fixed_set(config: str | Mapping[str, Any], output: str, *, size: int, seed: int, max_seq_len: int,
                     batch_size: int = 64, num_workers: int = 4, max_draws: int | None = None) -> dict[str, Any]:
     """Draw, filter, write and check a fixed set of ``size`` entries from the dataset recipe ``config``; write it to
@@ -145,9 +168,10 @@ def build_fixed_set(config: str | Mapping[str, Any], output: str, *, size: int, 
     source = ProblemSource(stream.source.config, rng=np.random.default_rng(seed))
     engine = source.catalog.simplipy_engine
     mode = _tagged_canonical_mode(source.catalog)
+    length_test: LengthTest | None = None
     if stream.overlong == "redraw_formula":     # the formulas the stream's own catalog would keep
-        source.catalog.length_test = LengthTest(source.catalog, stream.tokenizer, max_seq_len,
-                                                units=stream.units_block is not None)
+        length_test = LengthTest(source.catalog, stream.tokenizer, max_seq_len, units=stream.units_block is not None)
+        source.catalog.length_test = length_test
 
     kept: list[Any] = []
     drops: list[dict[str, Any]] = []
@@ -167,11 +191,18 @@ def build_fixed_set(config: str | Mapping[str, Any], output: str, *, size: int, 
                           "skeleton": skeleton, "eq_id": problem.eq_id})
             continue
         try:
-            write_target(engine, problem, mode)
+            written = write_target(engine, problem, mode)
         except NonFiniteExpressionError as exc:
             drops.append({"draw": draw, "reason": "nonfinite_tagged_form", "detail": str(exc),
                           "skeleton": skeleton, "eq_id": problem.eq_id})
             continue
+        if length_test is not None:
+            length = _served_length(problem, written, length_test, source.catalog, stream.units_block,
+                                    rng=example_rng(seed, len(kept)))
+            if length > max_seq_len:
+                drops.append({"draw": draw, "reason": "longer_than_max_seq_len", "detail": f"{length} tokens",
+                              "skeleton": skeleton, "eq_id": problem.eq_id})
+                continue
         kept.append(problem)
     if len(kept) < size:
         raise RuntimeError(f"the source ended after {n_drawn} draws with {len(kept)} of {size} entries")

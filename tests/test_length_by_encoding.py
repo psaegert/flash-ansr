@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import pickle
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 import yaml
-from symbolic_data import ProblemSource
+from symbolic_data import ProblemCatalog, ProblemSource
 from symbolic_data.generative import LONG_FOR_TEST, LONG_STORED
 from test_exact_numbers import _exact_tokenizer_config, exact_tokenizer  # noqa: F401  (fixture)
 
@@ -65,6 +66,28 @@ def _stream(tokenizer: Tokenizer, max_seq_len: int, max_length: int = 1024, prod
         for batch in dataset.iterate(steps=steps, batch_size=16, num_workers=1, seed=SEED, max_seq_len=max_seq_len):
             sequences += [[vocab[i] for i in row if vocab[i] != "<pad>"] for row in batch["input_ids"].tolist()]
         return sequences, dict(dataset.stream_counters)
+
+
+def _fill(dataset: FlashANSRDataset, contents: list[int | None], max_seq_len: int, seed: int | None = None,
+          ) -> list[tuple[list[list[int]], dict[str, Any]]]:
+    """What the stream's worker writes for jobs with these contents (the seed of a batch, or None in a seeded stream), run
+    in this process: per batch the rows of ``input_ids`` without the padding, and the payload."""
+    pool, sent = dataset._stream, []
+    pool.initialize(prefetch_factor=len(contents), batch_size=16, n_per_equation=1, max_seq_len=max_seq_len,
+                    num_workers=1, seed=seed)
+    slots = [pool.acquire_slot() for _ in contents]
+    jobs = iter(zip(slots, contents))
+
+    def recv() -> tuple[int, int | None]:
+        for job in jobs:
+            return job
+        raise EOFError                                                  # the main process has closed the pipe
+
+    streaming._fill_slots(SimpleNamespace(recv=recv), SimpleNamespace(send_bytes=sent.append), pool._shm_configs,
+                          pool._worker_configs[0])
+    pad = dataset.tokenizer["<pad>"]
+    rows = [[[i for i in row if i != pad] for row in pool.buffers["input_ids"][slot].tolist()] for slot in slots]
+    return list(zip(rows, map(pickle.loads, filter(None, sent)), strict=True))      # an empty message asks for a job
 
 
 def test_the_length_is_the_streams(exact_tokenizer: Tokenizer) -> None:  # noqa: F811
@@ -157,6 +180,40 @@ def test_the_form_the_test_wrote_is_not_written_again(exact_tokenizer: Tokenizer
     assert write_target(engine, other, length_test.mode, known=length_test.known)[1] == ["sin", "x1"]
 
 
+def test_the_worker_takes_the_form_the_test_wrote(exact_tokenizer: Tokenizer,  # noqa: F811
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each formula the stream's worker draws is canonicalized once, by the length test, and none a second time for its
+    target."""
+    tested, canonicalized = [], []
+    shortest_length, tagged_canonical = LengthTest.shortest_length, streaming.tagged_canonical
+    monkeypatch.setattr(LengthTest, "shortest_length", lambda self, expression: (
+        tested.append(list(expression)), shortest_length(self, expression))[1])
+    monkeypatch.setattr(streaming, "tagged_canonical", lambda engine, expression, mode=None: (
+        canonicalized.append(list(expression)), tagged_canonical(engine, expression, mode=mode))[1])
+    with FlashANSRDataset(source=_source(), tokenizer=exact_tokenizer, target_dialect="tagged",
+                          overlong="redraw_formula") as dataset:
+        (_, payload), = _fill(dataset, [None], 1024, seed=SEED)
+    assert len(payload["metadata"]) == 16
+    assert len(tested) >= 16
+    assert canonicalized == tested
+
+
+def test_every_batch_of_a_stream_without_a_seed_is_tested(exact_tokenizer: Tokenizer) -> None:  # noqa: F811
+    """There each batch comes from a new source on the worker's catalog. The catalog keeps the length test, each batch
+    counts its own redraws, and a batch is still the first one of the one-worker stream with its seed."""
+    def dataset() -> FlashANSRDataset:
+        return FlashANSRDataset(source=_source(), tokenizer=exact_tokenizer, target_dialect="tagged",
+                                overlong="redraw_formula")
+    with dataset() as stream:
+        batches = _fill(stream, [1, 2, 3], SHORT)
+    for seed, (rows, payload) in zip((1, 2, 3), batches, strict=True):
+        assert max(map(len, rows)) <= SHORT
+        with dataset() as stream:
+            (first, counted), = _fill(stream, [None], SHORT, seed=seed)
+        assert rows == first
+        assert payload[REFUSED] == counted[REFUSED] > 0
+
+
 def test_formulas_that_are_not_too_long_are_left_to_the_stream(source: ProblemSource,  # noqa: F811
                                                                exact_tokenizer: Tokenizer) -> None:  # noqa: F811
     """A placeholder's value is not drawn yet, and a non-finite form is no question of length."""
@@ -169,6 +226,28 @@ def test_formulas_that_are_not_too_long_are_left_to_the_stream(source: ProblemSo
 def test_a_catalog_that_takes_no_length_test_is_refused(exact_tokenizer: Tokenizer) -> None:  # noqa: F811
     with pytest.raises(ValueError, match="takes a length test"):
         LengthTest(SimpleNamespace(sample_strategy={"max_length": 1}), exact_tokenizer, 1024, units=False)
+
+
+def test_a_dataset_refuses_such_a_catalog_before_it_streams(exact_tokenizer: Tokenizer) -> None:  # noqa: F811
+    source = ProblemSource({"catalog": ProblemCatalog.from_problems([])})
+    with FlashANSRDataset(source=source, tokenizer=exact_tokenizer, target_dialect="tagged", overlong="redraw"):
+        pass
+    with pytest.raises(ValueError, match=r"takes a length test, which this one \(ProblemCatalog\) does not"):
+        FlashANSRDataset(source=source, tokenizer=exact_tokenizer, target_dialect="tagged", overlong="redraw_formula")
+
+
+def test_simplipy_reads_as_many_tokens_as_stated(source: ProblemSource) -> None:  # noqa: F811
+    """``SIMPLIPY_MAX_TOKENS`` is a copy of SimpliPy's limit: that many tokens are simplified, one more is refused, in
+    both dialects."""
+    engine = source.catalog.simplipy_engine
+    prefix = ["sin"] + ["+", "x1"] * (SIMPLIPY_MAX_TOKENS // 2 - 1) + ["x1"]
+    tagged = ["<add>"] + ["x1"] * (SIMPLIPY_MAX_TOKENS - 2) + ["</add>"]
+    assert len(prefix) == len(tagged) == 4096
+    assert engine.simplify(prefix) == ["sin", "*", "2048", "x1"]
+    assert engine.simplify(tagged) == ["<mul>", "4094", "x1", "</mul>"]
+    for longer in (["sin", *prefix], ["<add>", "x1", *tagged[1:]]):
+        with pytest.raises(ValueError, match="too long"):
+            engine.simplify(longer)
 
 
 def test_a_formula_simplipy_cannot_read_is_refused(source: ProblemSource,  # noqa: F811
@@ -195,3 +274,23 @@ def test_a_fixed_set_holds_no_formula_over_the_length(tmp_path: Any) -> None:
                           num_workers=1)
     assert log["formulas_redrawn_for_length"][LONG_FOR_TEST] > 0
     assert LONG_STORED not in log["formulas_redrawn_for_length"]
+    assert log["drops"]["by_reason"].get("longer_than_max_seq_len", 0) == 0      # no units: the test's length is final
+
+
+def test_a_fixed_set_drops_what_its_units_write_too_long(tmp_path: Any) -> None:
+    """The build draws an entry's units as the stream will: what it keeps, the stream can serve (its check would fail
+    otherwise), a formula that fits only in those units included, and what they write over the length is dropped by
+    name."""
+    recipe = {"source": _source_config(products=True), "tokenizer": _exact_tokenizer_config(),
+              "target_dialect": "tagged", "overlong": "redraw_formula", "units_block": UNITS}
+    # 8 tokens hold a number times an input exactly when the number is <constant> or one token.
+    log = build_fixed_set(recipe, str(tmp_path / "val.npz"), size=30, seed=0, max_seq_len=8, batch_size=6,
+                          num_workers=1)
+    dropped = [entry for entry in log["drops"]["entries"] if entry["reason"] == "longer_than_max_seq_len"]
+    assert len(dropped) == log["drops"]["by_reason"]["longer_than_max_seq_len"] > 0
+    assert all(int(entry["detail"].removesuffix(" tokens")) > 8 and entry["skeleton"] for entry in dropped)
+    assert log["n_drawn"] == 30 + len(log["drops"]["entries"])
+    source = _source(products=True)
+    as_drawn = LengthTest(source.catalog, Tokenizer.from_config(_exact_tokenizer_config()), 8, units=False)
+    kept = ProblemCatalog.from_npz(str(tmp_path / "val.npz")).problems
+    assert any(as_drawn.shortest_length(problem.skeleton) > 8 for problem in kept)

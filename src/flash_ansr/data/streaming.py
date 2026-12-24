@@ -83,7 +83,8 @@ OVERLONG_MODES = ("raise", "redraw", "redraw_formula")
 #: and those over the catalog's own limit on the stored form (``sample_strategy.max_length``), never encoded.
 LENGTH_COUNTER_KEYS = ("n_overlong_formulas_redrawn", "n_overlong_stored_redrawn")
 
-#: The most tokens SimpliPy reads: ``simplify`` refuses a longer input.
+#: The most tokens SimpliPy reads: ``simplify`` refuses a longer input. A copy of the engine's own limit, which SimpliPy
+#: does not expose to Python.
 SIMPLIPY_MAX_TOKENS = 4096
 
 #: A stream replaces a worker process that died, and stops once more than ``max_worker_deaths`` (this default) of them
@@ -180,8 +181,8 @@ class LengthTest:
     stream's own test on the sequence as written.
 
     A formula longer than SimpliPy reads (:data:`SIMPLIPY_MAX_TOKENS`, stored or in the tagged dialect) has no training
-    sequence at all and is refused. No shorter stored form is refused for its stored length: the tagged
-    canonicalization is a second simplification, which can shorten a long formula by more than half.
+    sequence at all: it is refused, and counted with the others. No shorter stored form is refused for its stored
+    length: the tagged canonicalization is a second simplification, which can shorten a long formula by more than half.
 
     A formula whose tagged form is not finite is kept, for the stream to drop and count as such, and so is one with a
     placeholder, whose value is not drawn yet.
@@ -217,6 +218,11 @@ class LengthTest:
         if self.units:
             spelled = [None if absorbs_units(numeral, fittable) else spelling for numeral, fittable, spelling
                        in zip(written, fittable_slots(self.engine, target), spelled)]
+        return self.written_length(skeleton, spelled)
+
+    def written_length(self, skeleton: Sequence[str], spelled: Sequence[str | None]) -> int:
+        """The tokens of the training sequence that writes ``skeleton`` with the numbers ``spelled``
+        (:func:`target_numerals`), without a stated complexity."""
         return len(serialize_numeral_tokens(skeleton, spelled, self.constants_format)[0]) + self.n_frame
 
     def readable(self, skeleton: Sequence[str]) -> bool:
@@ -233,6 +239,18 @@ class LengthTest:
             return self.shortest_length(skeleton) <= self.max_seq_len
         except NonFiniteExpressionError:
             return True
+
+
+def units_holdout_check(catalog: Any) -> Callable[[list[str]], bool] | None:
+    """The check of a target re-valued by a change of units against the catalog's holdout pools
+    (:func:`~flash_ansr.data.units.apply_units`'s ``is_held_out``), or None for a catalog without pools."""
+    if not hasattr(catalog, "is_held_out"):
+        return None
+
+    def held_out(tokens: list[str]) -> bool:
+        return bool(catalog.is_held_out(list(catalog.simplipy_engine.to_prefix(list(tokens))), [],
+                                        assume_canonical=False))
+    return held_out
 
 
 def placeholder_counter_keys(catalog: object) -> list[str]:
@@ -957,12 +975,7 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
     # Absent inputs and missing values (flash_ansr.data.missing_values): only the encoder's copy changes.
     missing_cfg = worker_config.missing_values
     variable_set = set(variables)
-    held_out_fn: Callable[[list[str]], bool] | None = None
-    if units_cfg is not None and hasattr(catalog, "is_held_out"):
-        def _held_out(tokens: list[str]) -> bool:
-            return bool(catalog.is_held_out(list(simplipy_engine.to_prefix(list(tokens))), [],
-                                            assume_canonical=False))
-        held_out_fn = _held_out
+    held_out_fn = units_holdout_check(catalog)
     noise_spec = getattr(source, "noise_spec", None)
     # overlong: redraw_formula: the catalog draws another formula for one that cannot fit.
     length_test: LengthTest | None = None
