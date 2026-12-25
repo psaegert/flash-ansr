@@ -48,6 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The default, `"refine"`, fits a written value like a placeholder, as before.
 
 ### Changed
+- **A seed per batch in unseeded streams.** `FlashANSRDataset.iterate` without `seed` gives every batch 128 random bits
+  from the operating system as its seed, and the batch is a function of that seed alone: the first batch of
+  `iterate(num_workers=1, seed=<seed>)` with the same settings. With `n_per_equation` above 1, the last expression of a
+  batch gets fewer problems when the batch is full. Streams with a `seed` and fixed sets give the batches they gave
+  before.
 - **Saved fit results are format 7**: each candidate adds `value_frozen` and `value_thaw`. A format-6 result still
   loads, with both at their defaults.
 - **SimpliPy is pinned to a commit** that carries `SimpliPyEngine.number_form`, which no SimpliPy release has yet.
@@ -327,11 +332,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A data worker that dies no longer stops the stream for ever.** When a worker process was killed (out of memory, a
   crash in native code), the main process did not notice, and the stream waited for its batch without a word. An
   exception while a worker was set up had the same effect. The stream now logs the death (worker, process id, signal,
-  batches delivered, deaths so far), starts a new worker with the same configuration and draws the batch again, for
-  training and validation streams and for fixed sets. The log line also names the draw the worker was on, by row, batch
-  and seed, in an unseeded stream too, so that it can be made again (`docs/training.md`). An exception in a worker,
-  during its set-up too, stops the stream with its message, as do a panic in Rust code and a worker that exits by
-  itself. Without a death, seeded streams and fixed sets give the batches they gave before.
+  batches delivered, deaths so far), starts a new worker with the same configuration and goes on, for training and
+  validation streams and for fixed sets. A seeded stream and a fixed set draw the lost batch again; an unseeded stream
+  goes on with another one, and the log line names the seed that makes the lost one again (`docs/training.md`). An
+  exception in a worker, during its set-up too, stops the stream with its message, as do a panic in Rust code and a
+  worker that exits by itself. Without a death, seeded streams and fixed sets give the batches they gave before.
 - **SimpliPy pinned to 8cf3804.** `number_form` gives every finite number a form, so a target literal whose numerator
   or denominator is beyond 2^1022 (a subnormal, a value near the float64 maximum, a long mantissa below about
   1e-292) is written by the exact constants format's rule instead of stopping the stream.

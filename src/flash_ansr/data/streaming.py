@@ -214,8 +214,7 @@ class WorkerConfig:
     missing_values: dict[str, float] | None = None
     #: :data:`OVERLONG_MODES`: what a sequence longer than ``max_seq_len`` does.
     overlong: str = "raise"
-    #: ``(seed, worker index)`` for a reproducible stream. ``None`` draws fresh entropy: every process gets
-    #: ``(128 random bits, 0)`` when it starts, from the main process, which can name it if the worker dies.
+    #: ``(seed, worker index)`` for a reproducible stream. ``None``: every job brings the seed of its batch.
     seed: tuple[int, int] | None = None
     #: The worker's index in its pool, reported with each batch it fills (diagnostics).
     index: int = 0
@@ -238,7 +237,8 @@ class _Worker:
     #: From the worker: an empty message to ask for a job, once when it is up and then when it draws the last row of a
     #: batch, and one pickled payload per filled slot.
     results: Connection
-    #: The jobs it has, ``(slot, n_support or file entries)``: the one it is on, and at a batch's end the next.
+    #: The jobs it has: the one it is on, and at a batch's end the next. A job is ``(slot, content)``, and the content
+    #: is the batch's seed, a tuple of file entries (a fixed set), or ``None`` (a seeded stream).
     assigned: collections.deque[tuple[int, Any]] = field(default_factory=collections.deque)
     #: It has its configuration.
     configured: bool = False
@@ -246,8 +246,6 @@ class _Worker:
     asking: bool = False
     #: Batches it has delivered.
     delivered: int = 0
-    #: What its generator was seeded with (:attr:`WorkerConfig.seed`), once it is configured.
-    seed: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -270,6 +268,12 @@ _MP = mp.get_context("spawn")
 _STOP = b"stop"
 
 
+def _fresh_seed() -> int:
+    """128 random bits from the operating system. They depend on no generator of this process, so neither another rank
+    nor a run that resumes this one gets them again."""
+    return secrets.randbits(128)
+
+
 class SharedMemoryWorkerPool:
     """Manage worker processes that stream samples into shared memory.
 
@@ -283,10 +287,15 @@ class SharedMemoryWorkerPool:
       result pipes at once, and a pipe that ends is a death. The supervisor then logs it, puts the worker's jobs back
       and starts a new worker with the same configuration, by ``spawn`` like every worker (``_MP``).
 
+    In a stream without a seed, every job brings a fresh one, and its batch is a function of that seed alone: the first
+    batch of the one-worker stream with it. A job that is put back gets another seed, so a draw that crashes its worker
+    does not come again by itself. In a seeded stream worker ``i`` draws all its batches from one generator, and a new
+    worker draws its predecessor's again.
+
     Only a process that a signal ended is replaced. An exception in a worker, or a worker that exits by itself, is an
-    error of the code and stops the stream. The log of a death names the draw the worker was on, so that a crash in
-    native code can be traced: the main process knows the seed, and the worker keeps its batch and row in the shared
-    buffer ``places``, where they outlive it.
+    error of the code and stops the stream. The log of a death names the seed and the draw the worker was on, so that a
+    crash in native code can be traced: the main process knows the seed, and the worker keeps its batch and row in the
+    shared buffer ``places``, where they outlive it.
 
     A worker that is alive but stuck keeps its pipe open, so the pool waits for it.
     """
@@ -357,7 +366,8 @@ class SharedMemoryWorkerPool:
         seed: int | None = None,
         fixed_shares: Sequence[FixedShare] | None = None,
     ) -> None:
-        """Allocate shared buffers and spin up producer workers (worker ``i`` seeded ``(seed, i)`` when given).
+        """Allocate shared buffers and spin up producer workers (worker ``i`` seeded ``(seed, i)`` when given; without
+        ``seed`` every batch has a seed of its own).
 
         With ``fixed_shares`` (one per worker), worker ``i`` serves share ``i`` of a fixed set, by the jobs
         :meth:`submit_share_job` hands it."""
@@ -384,6 +394,11 @@ class SharedMemoryWorkerPool:
                     "call `dataset.shutdown()` before iterating with new ones")
             return
         self._init_signature = signature
+        if (seed is None and fixed_shares is None
+                and (self.source.method != "procedural" or self.source.size_hint() is not None)):
+            # The source ends: it enumerates a finite set of expressions, and a new one per batch would begin with the
+            # same ones each time. Each worker goes through its set once, as in a stream with a seed.
+            seed = _fresh_seed()
 
         self.num_workers = available_cores() if num_workers is None else num_workers
         if fixed_shares is not None and len(fixed_shares) != self.num_workers:
@@ -519,11 +534,7 @@ class SharedMemoryWorkerPool:
                     worker.asking = True
                     if not worker.configured:
                         worker.configured = True
-                        config = self._worker_configs[worker.index]
-                        if config.seed is None:
-                            config = replace(config, seed=(secrets.randbits(128), 0))
-                        worker.seed = config.seed
-                        _send(worker, (self._shm_configs, config))
+                        _send(worker, (self._shm_configs, self._worker_configs[worker.index]))
                 for worker in workers:
                     if worker.asking and self._pending[worker.index]:
                         worker.asking = False
@@ -547,11 +558,12 @@ class SharedMemoryWorkerPool:
                 _end_worker(worker)
 
     def _account_for_death(self, worker: _Worker) -> None:
-        """Reap a dead worker, log it and put its jobs back. Raises when the worker ended by itself, or when the stream
-        has lost too many."""
+        """Reap a dead worker, log it and put its jobs back, each with a new seed if it had one. Raises when the worker
+        ended by itself, or when the stream has lost too many."""
         killed_here = _end_worker(worker)
+        config = self._worker_configs[worker.index]
         place = self.buffers["places"][worker.index]
-        description = _describe_death(worker, killed_here, batch=int(place[0]), row=int(place[1]))
+        description = _describe_death(worker, killed_here, config.seed, batch=int(place[0]), row=int(place[1]))
         place[:] = 0  # for the next worker
         exitcode = worker.process.exitcode
         if exitcode is not None and exitcode >= 0 and exitcode != _TERMINATED:
@@ -569,8 +581,8 @@ class SharedMemoryWorkerPool:
                 f"The data stream stops: {len(recent)} of its worker processes died within {WORKER_DEATH_WINDOW} "
                 f"batches, and max_worker_deaths is {self.max_worker_deaths}.\n"
                 + "\n".join(f"- {death.description}" for death in recent))
-        self._pending[worker.index].extendleft(reversed(worker.assigned))
-        config = self._worker_configs[worker.index]
+        jobs = [(slot, _fresh_seed() if isinstance(content, int) else content) for slot, content in worker.assigned]
+        self._pending[worker.index].extendleft(reversed(jobs))
         if config.seed is not None:
             config.replay += worker.delivered
 
@@ -619,8 +631,11 @@ class SharedMemoryWorkerPool:
         return self._free_slots.popleft()
 
     def submit_job(self, slot_idx: int, n_support: int | None) -> None:
-        """Queue a work item for a specific slot; the next worker without a job takes it."""
-        self._submit(0, (slot_idx, n_support))
+        """Queue a batch for a specific slot; the next worker without a job takes it. In a stream without a seed the
+        batch gets its own here. ``n_support`` is ignored: the source config (``n_support: prior``) governs the support
+        size of each sample."""
+        unseeded = all(config.seed is None for config in self._worker_configs)
+        self._submit(0, (slot_idx, _fresh_seed() if unseeded else None))
 
     def submit_share_job(self, slot_idx: int, worker: int, indices: Sequence[int]) -> None:
         """Queue a fixed-set job: worker ``worker`` fills slot ``slot_idx`` with exactly the file entries ``indices``
@@ -689,9 +704,10 @@ def _end_worker(worker: _Worker) -> bool:
     return not ended
 
 
-def _describe_death(worker: _Worker, killed_here: bool, batch: int, row: int) -> str:
+def _describe_death(worker: _Worker, killed_here: bool, seed: tuple[int, int] | None, batch: int, row: int) -> str:
     """Which worker died, of what, and what it was doing: the ``batch`` and ``row`` it was on (the buffer ``places``),
-    with the seed or the file entry that makes the draw again. ``Process.exitcode`` is negative for a signal."""
+    with the seed or the file entry that makes the draw again. The seed is the batch's own, or ``seed``, the worker's in
+    a seeded stream. ``Process.exitcode`` is negative for a signal."""
     exitcode = worker.process.exitcode
     if killed_here:
         cause = f"its result pipe closed, and it was killed when it had not ended {WORKER_EXIT_GRACE_S:g} s later"
@@ -706,20 +722,25 @@ def _describe_death(worker: _Worker, killed_here: bool, batch: int, row: int) ->
     else:
         known = {int(member): member.name for member in signal.Signals}
         cause = known.get(-exitcode, f"signal {-exitcode}")
-    if worker.assigned:
-        slot, entries = worker.assigned[0]
-        job = f"was filling slot {slot}" + (f" with the file entries {list(entries)}" if isinstance(entries, tuple) else "")
-    else:
+    slot, content = worker.assigned[0] if worker.assigned else (None, None)
+    if slot is None:
         job = "had no job"
-    batches = "1 batch" if worker.delivered == 1 else f"{worker.delivered} batches"
-    if row == 0 or worker.seed is None:
-        place = "It was not drawing"
-    elif worker.assigned and isinstance(worker.assigned[0][1], tuple):
-        place = f"It was on row {row}, the file entry {worker.assigned[0][1][row - 1]}"
+    elif isinstance(content, tuple):
+        job = f"was filling slot {slot} with the file entries {list(content)}"
+    elif content is not None:
+        job = f"was filling slot {slot} with the batch of seed {content}"
     else:
-        seed, index = worker.seed
-        stream = "the one-worker stream" if index == 0 else f"worker {index} in the stream"
-        place = f"It was drawing row {row} of batch {batch} of {stream} with seed {seed}"
+        job = f"was filling slot {slot}"
+    batches = "1 batch" if worker.delivered == 1 else f"{worker.delivered} batches"
+    if row == 0:
+        place = "It was not drawing"
+    elif isinstance(content, tuple):
+        place = f"It was on row {row}, the file entry {content[row - 1]}"
+    elif seed is None:
+        place = f"It was drawing row {row}"
+    else:
+        stream = "the one-worker stream" if seed[1] == 0 else f"worker {seed[1]} in the stream"
+        place = f"It was drawing row {row} of batch {batch} of {stream} with seed {seed[0]}"
     return (f"worker {worker.index} (pid {worker.process.pid}) died: {cause}. It had delivered {batches} and {job}. "
             f"{place}")
 
@@ -782,9 +803,8 @@ def _producer_worker(jobs: Connection, results: Connection) -> None:
 def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, dict[str, Any]],
                 worker_config: WorkerConfig) -> None:
     """The worker's loop: draws problems and writes one batch per job into the slot the job names."""
-    # One per-worker Generator created in the CHILD: distinct streams per worker for
-    # decorrelation (replaces the old getpid()-based global np.random/random seeding).
-    # A seeded pool gives worker i the seed (seed, i).
+    # In a seeded stream, the generator of all this worker's batches, seeded (seed, i) for worker i. Without a seed,
+    # every job brings its batch's own.
     worker_rng = np.random.default_rng(None if worker_config.seed is None else list(worker_config.seed))
 
     tokenizer = worker_config.tokenizer
@@ -866,24 +886,33 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
     shms = {name: shared_memory.SharedMemory(name=cfg["name"]) for name, cfg in shm_configs.items()}
     pools = {name: np.ndarray(cfg["shape"], dtype=cfg["dtype"], buffer=shms[name].buf) for name, cfg in shm_configs.items()}
 
-    # One source iterator for the worker's lifetime: the source yields ready Problems (handling
-    # skeleton sampling + support sampling internally, with the per-sample support size drawn from
-    # the catalog's prior). Consecutive problems share a skeleton when problems_per_expression > 1.
-    # The structure x shape noise model asks which columns an instance will show BEFORE it draws the noise, so that
-    # errors in x and the y noise's `input` structure fall on visible columns only, used and distractor alike
-    # (exchangeable: noise must not tell the two apart). The distractor choice is made there, once.
-    if getattr(noise_spec, "structure", None) is not None and hasattr(source, "observed_columns"):
-        source.observed_columns = ObservedColumns(distractor_cfg)
-    problem_iter = iter(source)
+    def problems_of(source: ProblemSource) -> Iterator[Any]:
+        """The source yields ready Problems (handling skeleton sampling + support sampling internally, with the
+        per-sample support size drawn from the catalog's prior). Consecutive problems share a skeleton when
+        problems_per_expression > 1."""
+        # The structure x shape noise model asks which columns an instance will show BEFORE it draws the noise, so that
+        # errors in x and the y noise's `input` structure fall on visible columns only, used and distractor alike
+        # (exchangeable: noise must not tell the two apart). The distractor choice is made there, once.
+        if getattr(noise_spec, "structure", None) is not None and hasattr(source, "observed_columns"):
+            source.observed_columns = ObservedColumns(distractor_cfg)
+        return iter(source)
+
+    problem_iter = problems_of(source)
 
     place = pools["places"][worker_config.index]
 
     try:
-        # A stream job's n_support is IGNORED: the source config (`n_support: prior`) governs the per-sample
-        # support size. A fixed-set job names the file entries to serve instead.
-        for (slot_idx, job_entries), deliver in _worker_jobs(jobs, worker_config.replay):
+        # A job's content: the file entries to serve (a fixed set), the seed of the batch, or None (a seeded stream).
+        for (slot_idx, content), deliver in _worker_jobs(jobs, worker_config.replay):
             place[0] += 1
-            entries: tuple[int, ...] = tuple(job_entries) if fixed_share is not None else ()
+            entries: tuple[int, ...] = tuple(content) if fixed_share is not None else ()
+            if isinstance(content, int):
+                # A new generator AND a new source on the same catalog: the source holds the rest of an expression's
+                # problems, and the catalog's prior draws are made in blocks that it keeps as long as the generator
+                # is the same object. With both new, nothing of an earlier batch is left.
+                worker_rng = np.random.default_rng([content, 0])
+                problem_iter = problems_of(
+                    ProblemSource({**worker_config.source_config, "catalog": catalog}, rng=worker_rng))
             n_rows = len(entries) if fixed_share is not None else batch_size
             cursor = 0
 

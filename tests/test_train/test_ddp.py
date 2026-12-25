@@ -260,6 +260,12 @@ class TestStreams:
             assert self.repeats(rank[split]) == (0, 0)
         assert self.repeats(ranks[0][split] + ranks[1][split]) == (0, 0)
 
+    def test_no_two_batches_have_a_seed_in_common(self, runs: dict[str, Any]) -> None:
+        # Training and validation, on both ranks. The ranks' own generators were in the same state at the start.
+        seeds = [rank["seeds"] for rank in runs["fresh"]]
+        assert all(len(rank) >= 8 and None not in rank for rank in seeds)
+        assert len({*seeds[0], *seeds[1]}) == len(seeds[0]) + len(seeds[1])
+
     @pytest.mark.parametrize("split", ["train", "val"])
     def test_the_check_finds_streams_that_repeat_each_other(self, runs: dict[str, Any], split: str) -> None:
         # Every worker of every rank seeded (0, 0): each worker fills the same batches in the same order, so the

@@ -163,8 +163,9 @@ class FlashANSRDataset:
         Tokenizer used for expression serialization and padding.
     max_worker_deaths : int, default 10
         Worker processes the stream may lose within 1000 batches. A worker process that dies (killed by the system, a
-        crash in native code) is logged with the draw it was on and replaced, and its batch is drawn again; one more
-        death than this stops the stream with an error. 0 stops at the first.
+        crash in native code) is logged with the draw it was on and replaced, and the stream goes on with another batch
+        (a seeded stream or a fixed set with the same one); one more death than this stops the stream with an error. 0
+        stops at the first.
 
     Notes
     -----
@@ -793,10 +794,11 @@ class FlashANSRDataset:
             Enable progress reporting.
         seed : int, optional
             A test hook: seed the workers' generators (worker ``i`` draws from ``(seed, i)``), so a stream with
-            the same settings and worker count writes the same instances. ``None`` (the default) draws fresh
-            entropy. With more than one worker the ORDER of the batches still depends on timing; one worker gives
-            a reproducible stream. Training runs do not seed their stream, and no training config sets this:
-            every run draws fresh entropy.
+            the same settings and worker count writes the same instances. With more than one worker the ORDER of
+            the batches still depends on timing; one worker gives a reproducible stream. ``None`` (the default) gives
+            every batch a seed of its own, fresh from the operating system; the batch is the first one of the
+            one-worker stream with that seed. Training runs do not seed their stream, and no training config sets
+            this.
         shard : (int, int), default (0, 1)
             A fixed set only: ``(rank, world_size)`` of a data-parallel run. Rank ``rank`` serves its workers' shares
             of the file (flash_ansr.data.fixed_set), so the ranks together serve every entry once.

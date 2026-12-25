@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import pickle
 import signal
 import struct
 import time
@@ -28,7 +29,7 @@ MOMENTS = (
     "draw",             # it draws a problem, in the middle of a batch (``drawn.<k>`` holds the problem)
     "serve",            # it serves an entry of a fixed set, in the middle of a batch
     "take",             # it is about to read from its job pipe
-    "send",             # a batch is written, and it is about to send the payload
+    "send",             # a batch is written, and it is about to send the payload (``payload.<k>`` holds it)
     "send_half",        # half of a payload is sent
     "draw_raises",      # an exception instead of a death, in the middle of a batch
     "draw_panics",      # the same with a BaseException that is no Exception, as a panic in Rust code arrives
@@ -84,15 +85,21 @@ def drawn(directory: str, turn: int = 0) -> dict[str, Any]:
         return json.load(handle)
 
 
+def payload(directory: str, turn: int = 0) -> dict[str, Any]:
+    """The payload that the ``turn``-th worker to die at ``send`` was about to send."""
+    with open(os.path.join(directory, f"payload.{turn}"), "rb") as handle:
+        return pickle.load(handle)
+
+
 def wait_for(path: str) -> None:
     """Wait until another process has written ``path`` (the caller sets the deadline)."""
     while not os.path.exists(path):
         time.sleep(0.02)
 
 
-def _write(path: str, content: str) -> None:
-    with open(path + ".part", "w") as handle:
-        handle.write(content)
+def _write(path: str, content: str | bytes) -> None:
+    with open(path + ".part", "wb") as handle:
+        handle.write(content.encode() if isinstance(content, str) else content)
     os.rename(path + ".part", path)
 
 
@@ -172,6 +179,8 @@ def worker(*args: Any) -> None:
                 if moment == "send_half":
                     message = struct.pack("!i", len(buf)) + bytes(buf)
                     os.write(self._handle, message[:len(message) // 2])
+                else:
+                    _write(os.path.join(directory, f"payload.{turns[0]}"), bytes(buf))
                 die()
             send(self, buf)
 

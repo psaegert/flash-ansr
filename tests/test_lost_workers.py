@@ -1,4 +1,5 @@
-"""The data stream replaces a worker process that dies, draws its batch again, and stops when it loses too many.
+"""The data stream replaces a worker process that dies, fills its slot with another batch (the same one in a seeded
+stream), and stops when it loses too many.
 
 The workers kill themselves at exact moments (``worker_deaths.py``), so nothing here depends on timing. A stream that
 waits for a dead worker would wait for ever: the tests run under a deadline, which only such a stream reaches.
@@ -8,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import hashlib
+import json
 import logging
 import multiprocessing
 import os
@@ -19,7 +21,9 @@ import threading
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, TypeVar
 
+import numpy as np
 import pytest
+import torch
 
 import worker_deaths
 from flash_ansr import FlashANSRDataset, get_path
@@ -111,14 +115,71 @@ def digest(batch: dict[str, Any], row: int | None = None) -> str:
     return parts.hexdigest()
 
 
-def stream(dataset: FlashANSRDataset, steps: int, workers: int, **options: Any) -> list[str]:
+def stream(dataset: FlashANSRDataset, steps: int, workers: int, batch_size: int = BATCH, **options: Any) -> list[str]:
     """The digests of ``steps`` batches."""
     return within_the_deadline(lambda: [digest(batch) for batch in dataset.iterate(
-        steps=steps, batch_size=BATCH, num_workers=workers, max_seq_len=MAX_SEQ_LEN, **options)])
+        steps=steps, batch_size=batch_size, num_workers=workers, max_seq_len=MAX_SEQ_LEN, **options)])
 
 
 def warnings_of(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.name == streaming.__name__]
+
+
+def in_a_new_process(directory: Any, out: str, batch_size: int = BATCH, **options: Any) -> list[dict[str, Any]]:
+    """The batches that ``dataset.iterate(**options)`` yields in a Python process of its own. The process seeds the
+    generators it has for everybody's use (``random``, numpy's, torch's) with 0, as a training script may."""
+    script = directory / "new_process.py"
+    script.write_text(
+        "import json, random, sys\n"
+        f"sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r})\n"
+        "import numpy, torch\n"
+        "from test_lost_workers import CONFIG, MAX_SEQ_LEN, FlashANSRDataset\n"
+        "if __name__ == '__main__':\n"
+        "    for seed in (random.seed, numpy.random.seed, torch.manual_seed):\n"
+        "        seed(0)\n"
+        "    dataset = FlashANSRDataset.from_config(CONFIG)\n"
+        "    torch.save(list(dataset.iterate(num_workers=1, max_seq_len=MAX_SEQ_LEN, persistent=True,\n"
+        "                                    **json.loads(sys.argv[2]))), sys.argv[1])\n")
+    path = str(directory / out)
+    ended = subprocess.run([sys.executable, str(script), path, json.dumps({"batch_size": batch_size, **options})],
+                           capture_output=True, text=True, timeout=DEADLINE_S)
+    assert ended.returncode == 0, ended.stderr
+    return torch.load(path, weights_only=False)
+
+
+def exactly(value: Any) -> Any:
+    """``value`` with every array in it as its type, shape and bytes."""
+    if isinstance(value, torch.Tensor):
+        value = value.numpy()
+    if isinstance(value, np.ndarray):
+        return str(value.dtype), value.shape, value.tobytes()
+    if isinstance(value, dict):
+        return {key: exactly(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [exactly(item) for item in value]
+    return repr(value)
+
+
+@pytest.fixture
+def lost(dataset: FlashANSRDataset, directory: str) -> Iterator[list[dict[str, Any]]]:
+    """The batches lost at the moment ``send``, as ``dataset`` would have yielded them. Each is complete in its slot and
+    in the payload the worker was about to send, and it is read when the death is logged: after that, the slot is filled
+    again."""
+    batches: list[dict[str, Any]] = []
+
+    class Reader(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            slot = re.search(r" was filling slot (\d+)", record.getMessage())
+            assert slot is not None
+            batches.append(dataset._assemble_batch(
+                int(slot[1]), worker_deaths.payload(directory, len(batches)), None, persistent=True))
+
+    reader = Reader()
+    logging.getLogger(streaming.__name__).addHandler(reader)
+    try:
+        yield batches
+    finally:
+        logging.getLogger(streaming.__name__).removeHandler(reader)
 
 
 def test_a_worker_killed_in_the_middle_of_a_batch_is_replaced(
@@ -183,32 +244,84 @@ def test_a_seeded_stream_with_deaths_is_the_stream_its_seed_names(
     assert (counters["n_worker_deaths"], dataset.stream_counters["n_worker_deaths"]) == (0, 2)
 
 
-def place_of(message: str) -> tuple[int, int, int]:
-    """The row, the batch and the seed that the log line of a death names."""
-    found = re.search(r"\. It was drawing row (\d+) of batch (\d+) of the one-worker stream with seed (\d+)(\.|$)", message)
+def seed_of(message: str) -> int:
+    """The seed of the lost batch that the log line of a death in an unseeded stream names."""
+    found = re.search(r" and was filling slot \d+ with the batch of seed (\d+)\. ", message)
     assert found is not None, message
-    return int(found[1]), int(found[2]), int(found[3])
+    return int(found[1])
 
 
 @pytest.mark.parametrize("seed", [None, 0])
 def test_the_log_names_the_draw_and_the_draw_can_be_made_again(
         dataset: FlashANSRDataset, directory: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
         seed: int | None) -> None:
-    """Two processes in turn are killed with their tenth problem. The stream with the seed the log names holds that
-    problem, value by value, in the row and batch it names."""
+    """Two processes in turn are killed with their tenth problem, in the second row of their third batch. An unseeded
+    stream's line names that batch's own seed, a seeded stream's the batch's number too, and the problem is there again,
+    value by value."""
     worker_deaths.set_plan(directory, "draw", nth=10, times=2)
     assert len(stream(dataset, steps=5, workers=1, seed=seed)) == 5
-    places = [place_of(message) for message in warnings_of(caplog)]
-    assert [(row, batch) for row, batch, _ in places] == [(2, 3), (2, 3)]
-    # A seeded stream's replacement draws its predecessor's batches again. An unseeded one starts anew.
-    assert places[0][2] == places[1][2] == seed if seed is not None else places[0][2] != places[1][2]
+    messages = warnings_of(caplog)
+    assert len(messages) == 2
     monkeypatch.setattr(streaming, "_producer_worker", worker_deaths.REAL_WORKER)
-    for turn, (row, batch, named) in enumerate(places):
+    for turn, message in enumerate(messages):
+        if seed is None:
+            assert ". It was drawing row 2. Deaths" in message
+            steps, named = 1, seed_of(message)
+        else:
+            assert ". It was drawing row 2 of batch 3 of the one-worker stream with seed 0. Deaths" in message
+            steps, named = 3, seed
         *_, again = within_the_deadline(lambda: list(dataset.iterate(
-            steps=batch, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN, seed=named, persistent=True)))
-        lost = worker_deaths.drawn(directory, turn)
-        assert again["expression"][row - 1] == lost["expression"]
-        assert again["y_tensors"][row - 1, :len(lost["y"]), 0].tolist() == lost["y"]
+            steps=steps, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN, seed=named, persistent=True)))
+        problem = worker_deaths.drawn(directory, turn)
+        assert again["expression"][1] == problem["expression"]
+        assert again["y_tensors"][1, :len(problem["y"]), 0].tolist() == problem["y"]
+
+
+@pytest.mark.parametrize("n_per_equation", [1, 3])
+def test_a_new_process_makes_the_lost_batch_again(
+        dataset: FlashANSRDataset, directory: str, lost: list[dict[str, Any]], tmp_path: Any,
+        caplog: pytest.LogCaptureFixture, n_per_equation: int) -> None:
+    """With nothing but the seed in the log line and the stream's settings, byte for byte. The worker had delivered four
+    batches: its catalog has literals left that it drew for later expressions, and with three problems per expression
+    two of the last expression's are left. About half the expressions hold such a literal, so 16 of them do somewhere."""
+    settings: dict[str, Any] = {"batch_size": 16, "n_per_equation": n_per_equation}
+    worker_deaths.set_plan(directory, "send", nth=5)
+    assert len(stream(dataset, steps=5, workers=1, **settings)) == 5
+    (message,) = warnings_of(caplog)
+    assert "It had delivered 4 batches and was filling slot " in message
+    (again,) = in_a_new_process(tmp_path, "again.pt", steps=1, seed=seed_of(message), **settings)
+    (batch,) = lost
+    assert again.keys() == batch.keys()
+    for key, value in batch.items():
+        assert exactly(again[key]) == exactly(value), key
+
+
+def test_an_unseeded_stream_goes_on_with_another_batch(
+        dataset: FlashANSRDataset, directory: str, lost: list[dict[str, Any]], caplog: pytest.LogCaptureFixture) -> None:
+    """A draw that crashes its worker each time can't hold the stream up. (A seeded stream draws the lost batch again:
+    test_a_seeded_stream_with_deaths_is_the_stream_its_seed_names.)"""
+    worker_deaths.set_plan(directory, "send", nth=2, times=2)
+    delivered = stream(dataset, steps=6, workers=1)
+    assert len(delivered) == 6
+    assert len({seed_of(message) for message in warnings_of(caplog)}) == 2
+    assert len({*delivered, *(digest(batch) for batch in lost)}) == 6 + 2
+
+
+def test_a_second_start_draws_other_batches(tmp_path: Any) -> None:
+    """A run that resumes starts its stream anew, in a process whose own generators may be in the same state as the
+    first one's were. No batch of the first start comes again."""
+    first, second = ([digest(batch) for batch in in_a_new_process(tmp_path, name, steps=4)] for name in ("1.pt", "2.pt"))
+    assert len({*first, *second}) == 8
+
+
+def test_a_source_that_ends_goes_on_from_batch_to_batch() -> None:
+    """A source with a ``size`` enumerates that many expressions, in order. Its batches go on in it, also without a seed:
+    a new source for each batch would begin with the same expressions."""
+    source = {**CONFIG["source"], "sampling": {**CONFIG["source"]["sampling"], "size": 5 * BATCH}}
+    dataset = FlashANSRDataset.from_config({**CONFIG, "source": source})
+    batches = within_the_deadline(lambda: [tuple(batch["skeleton_hash"]) for batch in dataset.iterate(
+        steps=3, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN)])
+    assert len(set(batches)) == 3
 
 
 def test_a_replacement_serves_the_dead_workers_entries_of_a_fixed_set(
@@ -254,9 +367,8 @@ def test_a_stream_that_keeps_losing_workers_stops(
     assert first == ("The data stream stops: 3 of its worker processes died within 1000 batches, and "
                      "max_worker_deaths is 2.")
     messages = warnings_of(caplog)
-    assert lines == [f"- worker 0 (pid {pid}) died: {KILLED}. It had delivered 0 batches and was filling slot 0. "
-                     f"It was drawing row 2 of batch 1 of the one-worker stream with seed {place_of(message)[2]}"
-                     for pid, message in zip(dead, messages)]
+    assert lines == [f"- worker 0 (pid {pid}) died: {KILLED}. It had delivered 0 batches and was filling slot 0 "
+                     f"with the batch of seed {seed_of(message)}. It was drawing row 2" for pid, message in zip(dead, messages)]
     assert [message.split(" so far: ")[1] for message in messages] == [
         "1. A new worker takes over.", "2. A new worker takes over.", "3. The stream stops."]
 
@@ -290,8 +402,11 @@ def test_a_worker_that_exits_by_itself_stops_the_stream(
 def test_workers_that_are_told_to_end_leave_nothing_behind(dataset: FlashANSRDataset) -> None:
     """They end in the middle of a batch, and still release the named semaphores of the libraries they import."""
     def run() -> list[int | None]:
-        batches = dataset.iterate(steps=8, batch_size=BATCH, num_workers=2, max_seq_len=MAX_SEQ_LEN)
-        next(batches)
+        batches = dataset.iterate(steps=100_000, batch_size=BATCH, num_workers=2, max_seq_len=MAX_SEQ_LEN)
+        delivered = set()
+        while len(delivered) < 2:   # until both are up: one that is told to end while it makes a semaphore leaves it
+            next(batches)
+            delivered.add(dataset.last_batch_worker)
         pids = [process.pid for process in multiprocessing.active_children()]
         batches.close()
         return pids
@@ -398,7 +513,7 @@ def test_a_garbage_collection_in_the_supervisor_shuts_the_stream_down(monkeypatc
     gc.disable()
     try:
         del dataset, batches, cycle
-        pool._submit(0, (0, None))  # one more batch for the supervisor to receive
+        pool.submit_job(0, None)  # one more batch for the supervisor to receive
         del pool
         supervisor.join(DEADLINE_S)
     finally:
@@ -411,6 +526,11 @@ def test_a_garbage_collection_in_the_supervisor_shuts_the_stream_down(monkeypatc
 
 
 @pytest.mark.parametrize("exitcode, killed_here, assigned, place, description", [
+    (-signal.SIGKILL, False, [(3, 2 ** 127), (4, 6)], (8, 17),
+     f"died: {KILLED}. It had delivered 7 batches and was filling slot 3 with the batch of seed "
+     "170141183460469231731687303715884105728. It was drawing row 17"),
+    (-signal.SIGSEGV, False, [(3, 0)], (8, 0),
+     "died: SIGSEGV. It had delivered 7 batches and was filling slot 3 with the batch of seed 0. It was not drawing"),
     (-signal.SIGKILL, False, [(3, None), (4, None)], (8, 17),
      f"died: {KILLED}. It had delivered 7 batches and was filling slot 3. It was drawing row 17 of batch 8 of worker 1 "
      "in the stream with seed 5"),
@@ -429,8 +549,18 @@ def test_what_is_said_of_a_death(exitcode: int, killed_here: bool, assigned: Any
                                  description: str) -> None:
     """A SIGKILL the stream sent itself is not taken for one from outside."""
     worker: Any = SimpleNamespace(index=1, process=SimpleNamespace(pid=99, exitcode=exitcode), assigned=assigned,
-                                  delivered=7, seed=(5, 1))
-    assert streaming._describe_death(worker, killed_here, *place) == f"worker 1 (pid 99) {description}"
+                                  delivered=7)
+    seeded = bool(assigned) and assigned[0][1] is None
+    said = streaming._describe_death(worker, killed_here, (5, 1) if seeded else None, *place)
+    assert said == f"worker 1 (pid 99) {description}"
+
+
+def test_a_stream_shut_down_by_its_consumer_says_so(dataset: FlashANSRDataset) -> None:
+    batches = dataset.iterate(steps=8, batch_size=BATCH, num_workers=1, max_seq_len=MAX_SEQ_LEN)
+    within_the_deadline(batches.__next__)
+    dataset.shutdown()
+    with pytest.raises(RuntimeError, match="not properly initialized"):
+        within_the_deadline(batches.__next__)
 
 
 def test_the_limit_is_a_dataset_option() -> None:

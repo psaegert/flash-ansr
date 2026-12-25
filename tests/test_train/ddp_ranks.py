@@ -21,6 +21,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import signal
 import sys
 from typing import Any
@@ -279,8 +280,10 @@ def from_every_worker(batches: Any, dataset: Any, workers: int, per_worker: int 
 
 def scenario_streams(options: dict[str, Any], rank: int, world_size: int) -> dict[str, Any]:
     """Training and validation batches drawn by the trainer's own streams (global ``batch_size``,
-    ``num_workers`` workers each) until every worker has filled two, as fingerprints with the producing worker. With
-    ``shared_seed`` every worker of every rank gets the seed ``(0, 0)``: streams that repeat each other."""
+    ``num_workers`` workers each) until every worker has filled two, as fingerprints with the producing worker, and
+    the seeds of all batches the two streams asked for. Every rank first puts the generators it has for everybody's use
+    (``random``, numpy's, torch's) in the same state. With ``shared_seed`` every worker of every rank gets the seed
+    ``(0, 0)``: streams that repeat each other."""
     trainer = make_trainer(options["config_dir"], batch_size=options["batch_size"])
     workers = options["num_workers"]
     trainer.num_workers = workers
@@ -297,6 +300,21 @@ def scenario_streams(options: dict[str, Any], rank: int, world_size: int) -> dic
         streaming.replace = same_seed  # type: ignore[assignment]
         for dataset in (trainer.train_dataset, trainer.val_dataset):
             dataset.iterate = functools.partial(dataset.iterate, seed=0)
+    seeds: list[int | None] = []
+
+    def record_seeds(pool: Any) -> None:
+        submit = pool._submit
+
+        def recording(worker: int, job: tuple[int, int | None]) -> None:
+            seeds.append(job[1])
+            submit(worker, job)
+
+        pool._submit = recording
+
+    for dataset in (trainer.train_dataset, trainer.val_dataset):
+        record_seeds(dataset._stream)
+    for seed in (random.seed, np.random.seed, torch.manual_seed):
+        seed(0)
     cap = 200
     try:
         train = from_every_worker(trainer._training_batches(cap), trainer.train_dataset, workers, cap=cap)
@@ -305,7 +323,7 @@ def scenario_streams(options: dict[str, Any], rank: int, world_size: int) -> dic
                                 workers, cap=cap)
     finally:
         trainer._release_datasets()
-    return {"train": train, "val": val}
+    return {"train": train, "val": val, "seeds": seeds}
 
 
 def scenario_fixed_val(options: dict[str, Any], rank: int, world_size: int) -> dict[str, Any]:

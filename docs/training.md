@@ -276,9 +276,9 @@ torchrun --standalone --nproc_per_node=4 -m flash_ansr train \
 `NPROC_PER_NODE=4 ./scripts/train.sh <config>` does the same.
 
 - `batch_size` stays the global batch. Each of the N ranks draws `batch_size / N` examples per step from its own data
-  stream; `-w/--num_workers` is the worker count of each rank's stream. No stream is seeded: every worker is its own
-  process and draws every problem from a generator it creates from fresh OS entropy, so the workers of a rank, and the
-  ranks, draw independent problems.
+  stream; `-w/--num_workers` is the worker count of each rank's stream. No stream is seeded: every batch is drawn from a
+  seed of its own, fresh random bits from the operating system, so the workers of a rank, and the ranks, draw
+  independent problems.
 - Every rank holds the whole model and optimizer state. DistributedDataParallel averages the gradients (in fp32), and
   each loss is normalized by its count over all ranks (supervised tokens; valid points for the outlier loss), so N
   ranks take the step one process takes at the whole batch, up to the order of summation. AdaMuon splits each
@@ -314,15 +314,20 @@ The stream replaces it and goes on.
 - **The log.** Each death is one warning line with the worker's number, its process id, the signal, the batches it had
   delivered, what it was doing, the draw it was on, and the number of deaths so far. A SIGKILL that the stream did not
   send reads "killed from outside, possibly out of memory"; the kernel log then says more.
-- **The draw.** The line names the row and the batch the worker was drawing and the seed of its stream, also when the
-  stream was not seeded. `dataset.iterate(steps=<batch>, batch_size=<as before>, num_workers=1, seed=<seed>)`, with the
-  other settings as before, makes the same draws again, and that row of its last batch is the one. It draws everything
-  the worker had drawn, so it takes about as long as the worker had been drawing. For worker 1 and up of a seeded
-  stream, iterate with the stream's own number of workers; `dataset.last_batch_worker` says which worker filled a batch.
-  A catalog that samples from a loaded set of skeletons also needs the same `PYTHONHASHSEED`, which orders the set.
+- **The draw.** In an unseeded stream, as every training run has, the line names the seed of the lost batch and the row
+  the worker was drawing.
+  `dataset.iterate(steps=1, batch_size=<as before>, num_workers=1, seed=<seed>)`, with the other settings as before,
+  makes that batch again, so you can see whether the crash repeats. For a training run these are the rank's batch size
+  and `max_seq_len=<the model's decoder_max_seq_len>`. Nothing else is needed: an unseeded stream gives every
+  batch a seed of its own, 128 random bits from the operating system, and the batch depends on no other batch, worker or
+  rank. The seed comes from no generator of the run, so a run that resumes never draws the batches of the first start
+  again, and two ranks never draw the same one.
+  A catalog that samples from a loaded set of skeletons also needs the same `PYTHONHASHSEED`, which orders the set. Set
+  it before you start the run: unset, it is random in every process, and such a batch can't be made again.
   In a fixed set the line names the file entry instead.
-- **The batch.** A new worker starts with the same configuration, and the batch the dead one was on is drawn again.
-  A stream still yields every batch it was asked for, and a pass of a fixed set still serves every entry once.
+- **The batch.** A new worker starts with the same configuration and fills the slot with a new batch, from a new seed.
+  The lost batch is not drawn again by itself, so one expression that crashes its worker each time can't stop the run.
+  A stream still yields as many batches as it was asked for, and a pass of a fixed set still serves every entry once.
 - **The limit.** The dataset option `max_worker_deaths` (default 10) is the number of workers a stream may lose within
   1000 batches. One more stops it with an error that lists each death as the log does. `0` stops at the first death.
   The option is no part of the recipe a fixed set records.
@@ -330,8 +335,12 @@ The stream replaces it and goes on.
   data-parallel run it is the sum over the ranks. Each rank has a stream of its own and replaces its own workers, and
   the other ranks wait for its next batch. `data/n_val_worker_deaths` is the same count for the validation stream, up
   to the last validation pass before the step; deaths in a run's final pass are in the log only.
-- **Seeded streams.** The new worker draws and drops the batches the dead one had delivered, so the stream stays the
-  one its seed names. An unseeded stream draws new problems.
+- **Seeded streams.** With `iterate(seed=...)`, a worker draws all its batches from one generator. The new worker
+  draws and drops the batches the dead one had delivered and then draws the lost one again, so the stream stays the one
+  its seed names. The log line names the row, the batch's number and the stream's seed. `iterate` with that seed and
+  `steps=<batch>` makes the lost batch again as its last one; it draws all batches before it too. For worker 1 and up,
+  iterate with the stream's own number of workers; `dataset.last_batch_worker` says which worker filled a batch.
+  A source that ends (a `size` in its `sampling` block) is streamed like this without a seed too: the stream picks one.
 - **How it starts.** Every worker, a replacement too, is a fresh process (`spawn`), never a fork of the main process,
   which may be using CUDA.
 - An exception in a worker is not a death: it stops the stream with its message and traceback. So does a panic in Rust
