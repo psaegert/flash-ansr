@@ -416,6 +416,22 @@ def test_workers_that_are_told_to_end_leave_nothing_behind(dataset: FlashANSRDat
     assert not [name for name in os.listdir("/dev/shm") if any(f"-{pid}-" in name for pid in pids)]
 
 
+def test_a_worker_ends_when_the_exception_of_its_signal_is_dropped(
+        dataset: FlashANSRDataset, directory: str, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture) -> None:
+    """Told to end, a worker ends before its next draw, and before it waits for its next job, even where the code it
+    was in drops the exception that the signal raised."""
+    worker_deaths.set_plan(directory, "draw_drops_signal", nth=2)
+    assert len(stream(dataset, steps=6, workers=2)) == 6
+    (told,) = worker_deaths.died(directory)
+    (message,) = warnings_of(caplog)
+    assert f"(pid {told}) died: SIGTERM. It had delivered 0 batches and was filling slot " in message
+
+    monkeypatch.setattr(streaming, "_told_to_end", True)
+    with pytest.raises(streaming._Terminated):
+        next(streaming._worker_jobs(None, 0))  # type: ignore[arg-type]
+
+
 def test_a_shutdown_while_a_replacement_starts(dataset: FlashANSRDataset, directory: str) -> None:
     worker_deaths.set_plan(directory, "send", nth=2, then_hang=True)
 

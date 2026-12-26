@@ -27,6 +27,7 @@ MAIN_PROCESS: int | None = None
 #: Where a worker can die (its ``nth`` time there), or raise.
 MOMENTS = (
     "draw",             # it draws a problem, in the middle of a batch (``drawn.<k>`` holds the problem)
+    "draw_drops_signal",  # it gets SIGTERM in the middle of a batch, in code that drops the exception this raises
     "serve",            # it serves an entry of a fixed set, in the middle of a batch
     "take",             # it is about to read from its job pipe
     "send",             # a batch is written, and it is about to send the payload (``payload.<k>`` holds it)
@@ -135,13 +136,24 @@ def worker(*args: Any) -> None:
     def die() -> None:
         os.kill(os.getpid(), signal.SIGKILL)
 
-    if moment == "draw" or moment in RAISES:
+    def drop_signal() -> None:
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(60)
+        except SystemExit:
+            pass
+
+    if moment in ("draw", "draw_drops_signal") or moment in RAISES:
         class Source(streaming.ProblemSource):  # type: ignore[misc]
             def __iter__(self) -> Any:
                 for problem in super().__iter__():
                     if not problem.is_placeholder and now():
                         if moment in RAISES:
                             raise RAISES[moment]
+                        if moment == "draw_drops_signal":
+                            drop_signal()
+                            yield problem
+                            continue
                         _write(os.path.join(directory, f"drawn.{turns[0]}"), json.dumps(
                             {"expression": list(problem.skeleton), "y": problem.y_support.ravel().tolist()}))
                         die()

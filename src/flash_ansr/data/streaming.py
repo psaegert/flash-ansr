@@ -749,6 +749,7 @@ def _worker_jobs(jobs: Connection, replay: int) -> Iterator[tuple[tuple[int, Any
     """``(job, deliver)`` for each job the main process sends, until it closes the pipe. The first job comes ``replay``
     extra times before it counts, with ``deliver`` False: the worker draws those batches and drops them."""
     while True:
+        _end_if_told()
         try:
             job = jobs.recv()
         except EOFError:
@@ -763,8 +764,21 @@ class _Terminated(SystemExit):
     """A worker got SIGTERM. Any other ``SystemExit`` in it is an error."""
 
 
+#: Whether this process is a worker that got SIGTERM.
+_told_to_end = False
+
+
 def _terminate(*_: Any) -> None:
+    global _told_to_end
+    _told_to_end = True
     raise _Terminated(_TERMINATED)
+
+
+def _end_if_told() -> None:
+    """End a worker that got SIGTERM and is still running. Compiled code can drop the exception of a signal handler that
+    ran inside it: numpy's ``Generator.choice`` does when it chooses one entry from a list or an array of strings."""
+    if _told_to_end:
+        raise _Terminated(_TERMINATED)
 
 
 def _producer_worker(jobs: Connection, results: Connection) -> None:
@@ -940,6 +954,7 @@ def _fill_slots(jobs: Connection, results: Connection, shm_configs: dict[str, di
             asked = not deliver
             i = 0
             while i < n_rows:
+                _end_if_told()
                 place[1] = i + 1
                 if i == n_rows - 1 and not asked:
                     # Ask for the next job now: it arrives while the last row is drawn, and the worker never waits.

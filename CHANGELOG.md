@@ -336,7 +336,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validation streams and for fixed sets. A seeded stream and a fixed set draw the lost batch again; an unseeded stream
   goes on with another one, and the log line names the seed that makes the lost one again (`docs/training.md`). An
   exception in a worker, during its set-up too, stops the stream with its message, as do a panic in Rust code and a
-  worker that exits by itself. Without a death, seeded streams and fixed sets give the batches they gave before.
+  worker that exits by itself. A stream that is closed tells its workers to end (SIGTERM), and they end without
+  finishing their batch; one that has not ended after 5 seconds is killed. Without a death, seeded streams and fixed
+  sets give the batches they gave before.
 - **SimpliPy pinned to 8cf3804.** `number_form` gives every finite number a form, so a target literal whose numerator
   or denominator is beyond 2^1022 (a subnormal, a value near the float64 maximum, a long mantissa below about
   1e-292) is written by the exact constants format's rule instead of stopping the stream.
