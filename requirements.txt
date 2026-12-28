@@ -9,9 +9,9 @@ scipy>=1.7
 # Pre-release pin: SimpliPyEngine.number_form is in no SimpliPy release yet. Replace with the release that carries it
 # before any flash-ansr release.
 simplipy @ git+https://github.com/psaegert/simplipy@8cf3804b121d421465012990c7b982bc79587987
-# Pre-release pin: the noise levels, recording and exact-target options are in no symbolic-data release yet.
-# Replace with the release that carries them before any flash-ansr release.
-symbolic-data @ git+https://github.com/psaegert/symbolic-data@c6e0e5c9769e32110c3b4cee0304f6b9a6e8b445
+# Pre-release pin: the noise levels, recording and exact-target options and the length test are in no symbolic-data
+# release yet. Replace with the release that carries them before any flash-ansr release.
+symbolic-data @ git+https://github.com/psaegert/symbolic-data@5e4bb5458be7db50eabf6d091798bee97d3feee6
 torch>=2.0
 torch_optimizer
 tqdm
