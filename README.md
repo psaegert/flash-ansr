@@ -131,7 +131,7 @@ config = SoftmaxSamplingConfig(
 )
 ```
 
-Constant refinement runs in parallel; control it via `compute={"workers": N, "persistent_pool": True}` on `FlashANSR.load`. By default (`workers=None`) the pool uses every available CPU core, which oversubscribes shared machines; pass an explicit integer to cap it (`0` disables multiprocessing).
+Constant refinement runs in parallel; control it via `compute={"workers": N, "persistent_pool": True}` on `FlashANSR.load`. By default (`workers=None`) the pool uses every available CPU core, which oversubscribes shared machines; pass an explicit integer to cap it (`0` disables multiprocessing). A worker that has no candidate left helps with the starting points of the fits still running; the results are the same bit for bit without it (`"share_starts": False`).
 
 To opt out of these defaults:
 

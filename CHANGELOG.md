@@ -161,6 +161,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`flash_ansr.data.serialization.tagged_target_tokens`). The explicit dialect still requires every engine operator.
 
 ### Added
+- **Idle workers help with the constant fits that are still running** (`compute={"share_starts": True}`, the default).
+  A candidate is fitted from `n_restarts` starting points. When a problem's candidates run out, a worker without one
+  takes single starting points of the fits that other workers are at.
+  - Constants, scores, prices and order are the same bit for bit with and without it. All starting points of a fit are
+    drawn before the first is fitted, in the same order from the same random stream, and the outcomes go back under
+    the number of their start.
+  - A start is calculated by the owner of the fit when the worker that took it dies or is interrupted by a signal.
+  - It works on both worker pools. Where a system has no file locks (Windows), or gives none, every worker fits its own
+    starts, as with `share_starts: False`.
+  - The main process keeps three files open for each worker, and two with `share_starts: False`.
 - **`fit(y_err=)` weights the constant fit and the ranking.** With error bars of y (and the new
   `RefineConfig.error_weights='auto'`, the default) each residual is divided by the bar on its side: the upper bar
   where the candidate lies above the point, the lower bar where it lies below, the other side where that one is zero

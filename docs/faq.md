@@ -26,6 +26,12 @@ FlashANSR.load(..., compute={"workers": N, "persistent_pool": True})
 
 Pass an explicit integer to cap the pool size (`0` disables multiprocessing). This is the right knob on shared machines where the default would oversubscribe the CPUs.
 
+### Do the workers change the result?
+
+No. A seeded fit gives the same constants, scores and order at any number of workers. The longest candidates are fitted first, and a worker that has no candidate left takes single starting points of the fits that are still running. The starting points are drawn before the first of them is fitted, so it does not matter which process fits one. `compute={"share_starts": False}` lets every worker fit its own starting points only, for example to compare times. Where a system has no file locks (Windows), nothing is shared.
+
+Starts are shared through nameless files in shared memory (`/dev/shm`, else the temporary folder). For each worker, such a file holds the data of the fit it offers and the outcomes that other workers have left for it, until that fit ends. With the methods `least_squares_trf` and `least_squares_dogbox` an outcome contains the Jacobian matrix (points times constants), so with many points and constants the files can be many times as large as the data. For each worker the main process keeps three files open, and two without sharing: with the common limit of 1,024 open files (`ulimit -n`) a pool can have about 330 workers.
+
 ### How do I turn off the inference-speed defaults?
 
 KV-cache decoding, auto-batching and static decoding are enabled by default and designed to be quality-neutral. To opt out:

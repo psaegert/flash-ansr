@@ -6,10 +6,13 @@ constants against ``(X, y)`` data using SciPy least-squares / minimize backends,
 squares instead (:func:`y_sigma`, :func:`weighted_residual`).
 """
 import importlib
+import marshal
 import re
 import math
 from collections.abc import Iterable, Sequence
-from typing import Literal, Callable, Any
+from functools import partial
+from types import CodeType
+from typing import Literal, Callable, Any, NamedTuple
 import warnings
 
 import numpy as np
@@ -21,6 +24,7 @@ from simplipy import SimpliPyEngine
 from simplipy import masking
 from simplipy.utils import explicit_constant_placeholders as identify_constants, is_constant_placeholder
 from symbolic_data.token_ops import apply_variable_mapping
+from flash_ansr._start_board import share_starts
 from flash_ansr.utils.skeleton import fraction_float
 from flash_ansr.utils.tensor_ops import pad_input_set
 
@@ -205,6 +209,22 @@ RefineScope = Literal['placeholders', 'fittable', 'all']
 #: literal is verbatim, typed or not); ``'all'`` frees every literal including the typed ones,
 #: whatever their spelling (``2``, ``-2``, ``2.5`` and ``3/2`` alike).
 DEFAULT_REFINE_SCOPE: RefineScope = 'fittable'
+
+
+class FitData(NamedTuple):
+    """What every start of one fit shares: the fitted rows and how their constants are fitted. ``sigma`` is
+    :func:`y_sigma`'s for these rows, None for the plain residual. ``one_sigma`` is the one sigma of every row
+    (:func:`uniform_sigma`): the plain residual is fitted, and only the covariance is put on the weighted scale."""
+    X: np.ndarray
+    y: np.ndarray
+    sigma: np.ndarray | None
+    one_sigma: float | None
+    method: str
+    optimizer_kwargs: dict[str, Any]
+
+
+#: The outcome of one start: the constants, their covariance and the loss (two empty arrays and nan where it failed).
+Fit = tuple[np.ndarray, np.ndarray, float]
 
 
 def fit_effort(length: int, n_constants: int) -> int:
@@ -419,7 +439,7 @@ class Refiner:
     prefix_expression_with_constants: list[str]
     constants_symbols: list[str]
     code_string: str
-    expression_code: Callable
+    expression_code: CodeType
     expression_lambda: Callable
     constants_cov: np.ndarray | None
 
@@ -646,30 +666,10 @@ class Refiner:
         loss_sigma = None if one_sigma is not None else sigma
         self._initialize_expression(expression, X.shape[1], refine_scope)
 
-        def pred_function(X: np.ndarray, *constants: np.ndarray | None) -> np.ndarray:
-            if len(constants) == 0:
-                y_pred = self.expression_lambda(*X.T)
-            else:
-                y_pred = self.expression_lambda(*X.T, *constants)
-
-            n_samples = X.shape[0]
-
-            if isinstance(y_pred, torch.Tensor):
-                y_pred = y_pred.detach().cpu().numpy()
-
-            if isinstance(y_pred, np.ndarray):
-                if y_pred.ndim == 0:
-                    y_pred = np.full((n_samples,), float(y_pred))
-                else:
-                    y_pred = y_pred.reshape(-1)
-                    if y_pred.size == 1 and n_samples > 1:
-                        y_pred = np.full((n_samples,), float(y_pred[0]))
-                    elif y_pred.size != n_samples:
-                        y_pred = np.resize(y_pred, n_samples)
-            else:
-                y_pred = np.full((n_samples,), y_pred)
-
-            return np.asarray(y_pred, dtype=float)
+        # R1 (SIMPLIFICATION_CONTRACT_v2 §3): variables range over R -- nan is never an INPUT. A nonfinite row is outside
+        # the domain the rules are certified on and may neither fit nor convict a fit. Every row on finite data.
+        rows = np.all(np.isfinite(y), axis=-1) & np.all(np.isfinite(X), axis=-1)
+        data = FitData(X[rows], y[rows], None if loss_sigma is None else loss_sigma[rows], one_sigma, method, optimizer_kwargs or {})
 
         # Forget all previous results
         self._all_constants_values = []
@@ -682,14 +682,10 @@ class Refiner:
 
             constants_values = np.array([])
             constants_cov = np.array([])
-            # R1: score on the rows inside the contract's domain (finite X and y) -- the same mask
-            # the optimizer fits under. Identical on finite data; a nonfinite row is outside R^n
-            # and may neither fit nor convict a fit.
-            _r1 = np.all(np.isfinite(y), axis=-1) & np.all(np.isfinite(X), axis=-1)
             try:
-                diff = pred_function(X[_r1]) - y[_r1, 0]
-                if loss_sigma is not None:
-                    diff = weighted_residual(diff, loss_sigma[_r1])
+                diff = self._predict_rows(self.expression_lambda, data.X) - data.y[:, 0]
+                if data.sigma is not None:
+                    diff = weighted_residual(diff, data.sigma)
                 if np.isnan(diff).any():
                     self.loss = np.nan
                 else:
@@ -711,33 +707,32 @@ class Refiner:
 
         self._all_constants_values = []
         self.valid_fit = False
-        _r1 = np.all(np.isfinite(y), axis=-1) & np.all(np.isfinite(X), axis=-1)
 
-        for _ in range(n_restarts):
-            try:
-                constants, constants_cov = self._fit(pred_function, X, y, p0, p0_noise, p0_noise_kwargs, method, no_constants_error, optimizer_kwargs,
-                                                     sigma=sigma)
-            except (ConvergenceError, OverflowError):
-                self._all_constants_values.append((np.array([]), np.array([]), np.nan))
-                continue
+        # Every start is drawn before the first is fitted, in the order of the starts: idle workers of the same pool may
+        # then fit some of them (:mod:`flash_ansr._start_board`), and no fit draws a random number.
+        n_constants = len(self.constants_symbols)
+        draw_start = partial(self._draw_start, n_constants, p0, p0_noise, p0_noise_kwargs or {})
+        stream = np.random.get_state() if n_restarts > 1 else None
+        starts = [draw_start() for _ in range(n_restarts)]
 
-            try:
-                diff = pred_function(X[_r1], *constants) - y[_r1, 0]
-                if loss_sigma is not None:
-                    diff = weighted_residual(diff, loss_sigma[_r1])
-                if np.isnan(diff).any():
-                    loss = np.nan
-                else:
-                    loss = np.mean(diff ** 2)  # type: ignore
-            except (OverflowError, TypeError):
-                loss = np.nan
+        with share_starts(lambda: (marshal.dumps(self.expression_code), data), starts,
+                          effort=fit_effort(len(expression), n_constants),
+                          room=8 * n_constants * (1 + max(n_constants, len(data.X))) + 4096) as from_another_worker:
+            for number, start in enumerate(starts):
+                try:
+                    fit = from_another_worker(number) or self._fit_start(self.expression_lambda, data, start)
+                except BaseException:
+                    # A caller that goes on after this draws from the stream as if no later start had been drawn.
+                    if stream is not None:
+                        np.random.set_state(stream)
+                        for _ in range(number + 1):
+                            draw_start()
+                    raise
+                self._all_constants_values.append(fit)
 
-            self._all_constants_values.append((constants, constants_cov, loss))
-
-        expected_constants = len(self.constants_symbols)
         filtered_constants: list[tuple[np.ndarray, np.ndarray | None, float]] = []
         for constants, constants_cov, loss in self._all_constants_values:
-            if len(constants) == expected_constants:
+            if len(constants) == n_constants:
                 filtered_constants.append((constants, constants_cov, loss))
 
         self._assign_fits(filtered_constants)
@@ -752,80 +747,12 @@ class Refiner:
 
         return self
 
-    def _fit(
-            self,
-            pred_function: Callable,
-            X: np.ndarray,
-            y: np.ndarray,
-            p0: np.ndarray | None = None,
-            p0_noise: Literal['uniform', 'normal', 'cauchy', 'magspan'] | None = 'normal',
-            p0_noise_kwargs: dict | None = None,
-            method: Literal[
-                'curve_fit_lm',
-                'minimize_bfgs',
-                'minimize_lbfgsb',
-                'minimize_neldermead',
-                'minimize_powell',
-                'least_squares_trf',
-                'least_squares_dogbox',
-            ] = 'curve_fit_lm',
-            no_constants_error: Literal['raise', 'ignore'] = 'ignore',
-            optimizer_kwargs: dict | None = None,
-            sigma: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        '''
-        Fit the constants of the expression to the data
-
-        Parameters
-        ----------
-        pred_function : Callable
-            Function that predicts y from X and the constants
-        X : np.ndarray
-            The input data
-        y : np.ndarray
-            The output data
-        p0 : np.ndarray, optional
-            Initial guess for the constants
-        p0_noise : str, optional
-            Add noise to the initial guess. One of
-            - 'uniform': Uniform noise
-            - 'normal': Normal noise
-            - 'cauchy': Heavy-tailed Cauchy noise (matches a cauchy training prior over constants)
-            - 'magspan': Magnitude-spanning init, random sign * 10**U(log_low, log_high)
-        p0_noise_kwargs : dict, optional
-            Keyword arguments for the noise generation
-        method : str, optional
-            The optimization method to use. One of
-            - 'curve_fit_lm': Use the curve_fit method with the Levenberg-Marquardt algorithm
-            - 'minimize_bfgs': Use the minimize method with the BFGS algorithm
-            - 'minimize_lbfgsb': Use the minimize method with the L-BFGS-B algorithm
-            - 'minimize_neldermead': Use the minimize method with the Nelder-Mead algorithm
-            - 'minimize_powell': Use the minimize method with the Powell algorithm
-            - 'least_squares_trf': Use the least_squares solver with the trust region reflective algorithm
-            - 'least_squares_dogbox': Use the least_squares solver with the dogbox algorithm
-        no_constants_error : str, optional
-            What to do if the expression does not contain any constants. One of
-            - 'raise': Raise an error
-            - 'ignore': Ignore the error
-        optimizer_kwargs : dict, optional
-            Keyword arguments for the optimizer
-        sigma : np.ndarray, optional
-            :func:`y_sigma`'s ``(n, 2)`` per-row sigma: fit the normalized residual (:func:`weighted_residual`)
-            instead of the plain one. One sigma for every fitted row only scales the objective, so the fit then
-            runs the unweighted optimizer path and only the covariance is put on the weighted scale. ``None``:
-            unweighted.
-        '''
-
-        if len(self.constants_symbols) == 0:
-            if no_constants_error == 'raise':
-                raise ValueError("The expression does not contain any constants")
-            return np.array([]), np.array([])
-
-        p0_noise_kwargs = p0_noise_kwargs or {}
-        optimizer_kwargs = optimizer_kwargs or {}
-
+    @staticmethod
+    def _draw_start(n_constants: int, p0: np.ndarray | None, p0_noise: str | None, p0_noise_kwargs: dict[str, Any]) -> np.ndarray:
+        """One start of a fit: a copy of ``p0`` (zeros without it) plus noise from numpy's global stream (:meth:`fit`)."""
         # Copy p0 so per-restart noise is never accumulated in place across restarts, and the
         # caller-supplied array is never mutated (each restart starts from a fresh initial guess).
-        p0 = np.zeros(len(self.constants_symbols)) if p0 is None else np.array(p0, dtype=float)
+        p0 = np.zeros(n_constants) if p0 is None else np.array(p0, dtype=float)
 
         # Initial guess for the constants
         if isinstance(p0_noise, str):
@@ -833,24 +760,24 @@ class Refiner:
                 case 'uniform':
                     match p0_noise_kwargs.get('type', 'add'):
                         case 'add':
-                            p0 += np.random.uniform(size=len(self.constants_symbols), low=p0_noise_kwargs.get('low', 0), high=p0_noise_kwargs.get('high', 1))
+                            p0 += np.random.uniform(size=n_constants, low=p0_noise_kwargs.get('low', 0), high=p0_noise_kwargs.get('high', 1))
                         case 'multiply':
-                            p0 *= np.random.uniform(size=len(self.constants_symbols), low=p0_noise_kwargs.get('low', 0), high=p0_noise_kwargs.get('high', 1))
+                            p0 *= np.random.uniform(size=n_constants, low=p0_noise_kwargs.get('low', 0), high=p0_noise_kwargs.get('high', 1))
                         case _:
                             raise ValueError(f"Invalid option for p0_noise: Expected one of 'add', 'multiply', got {p0_noise_kwargs.get('type', 'add')}")
                 case 'normal':
                     match p0_noise_kwargs.get('type', 'add'):
                         case 'add':
-                            p0 += np.random.normal(size=len(self.constants_symbols), loc=p0_noise_kwargs.get('loc', 0), scale=p0_noise_kwargs.get('scale', 1))
+                            p0 += np.random.normal(size=n_constants, loc=p0_noise_kwargs.get('loc', 0), scale=p0_noise_kwargs.get('scale', 1))
                         case 'multiply':
-                            p0 *= np.random.normal(size=len(self.constants_symbols), loc=p0_noise_kwargs.get('loc', 0), scale=p0_noise_kwargs.get('scale', 1))
+                            p0 *= np.random.normal(size=n_constants, loc=p0_noise_kwargs.get('loc', 0), scale=p0_noise_kwargs.get('scale', 1))
                         case _:
                             raise ValueError(f"Invalid option for p0_noise: Expected one of 'add', 'multiply', got {p0_noise_kwargs.get('type', 'add')}")
                 case 'cauchy':
                     # Heavy-tailed init matching a cauchy training prior over constants. standard_cauchy is
                     # location 0 / scale 1; rescale + shift to (loc, scale). Cauchy has no finite moments, so
                     # individual draws can be very large -- intended only for matching a cauchy training prior.
-                    cauchy_draw = np.random.standard_cauchy(size=len(self.constants_symbols)) * p0_noise_kwargs.get('scale', 1) + p0_noise_kwargs.get('loc', 0)
+                    cauchy_draw = np.random.standard_cauchy(size=n_constants) * p0_noise_kwargs.get('scale', 1) + p0_noise_kwargs.get('loc', 0)
                     match p0_noise_kwargs.get('type', 'add'):
                         case 'add':
                             p0 += cauchy_draw
@@ -863,9 +790,8 @@ class Refiner:
                     # p0 lands at a log-uniformly-drawn magnitude rather than clustering near one scale.
                     # Defaults |p0| in [10**-0.5, 10**3] ~= [0.32, 1000], the band screened synthetically
                     # against cauchy/normal. Independent of `scale`; tune the span via log_low/log_high.
-                    k = len(self.constants_symbols)
-                    magspan_draw = np.random.choice([-1.0, 1.0], size=k) * 10.0 ** np.random.uniform(
-                        low=p0_noise_kwargs.get('log_low', -0.5), high=p0_noise_kwargs.get('log_high', 3.0), size=k)
+                    magspan_draw = np.random.choice([-1.0, 1.0], size=n_constants) * 10.0 ** np.random.uniform(
+                        low=p0_noise_kwargs.get('log_low', -0.5), high=p0_noise_kwargs.get('log_high', 3.0), size=n_constants)
                     match p0_noise_kwargs.get('type', 'add'):
                         case 'add':
                             p0 += magspan_draw
@@ -878,24 +804,69 @@ class Refiner:
                 case _:
                     raise ValueError(f"Invalid option for p0: Expected one of 'uniform', 'normal', 'cauchy', 'magspan' or None, got {p0}")
 
-        # Minimize the objective function
-        try:
-            # R1 (SIMPLIFICATION_CONTRACT_v2 §3): variables range over R -- nan is never an INPUT.
-            # Masking on y alone left X unvalidated (the contract's named unmet obligation): a
-            # nonfinite X row is a row outside the domain the rules are certified on, and it must
-            # be excluded at the boundary rather than poison the fit. No-op on finite data.
-            valid_mask = np.all(np.isfinite(y), axis=-1) & np.all(np.isfinite(X), axis=-1)
-            X_valid = X[valid_mask]
-            y_valid = y[valid_mask]
-            sigma_valid = None if sigma is None else sigma[valid_mask]
-            # One sigma for every row (a scalar error bar) scales the objective by 1 / sigma**2 and moves no optimum.
-            # The fit then takes the unweighted optimizer path, so its constants are bit for bit those of a fit
-            # without bars (the ranking prices the realized constants down to their last bits), and only the
-            # covariance is put on the weighted scale after the fit.
-            one_sigma = uniform_sigma(sigma_valid)
-            if one_sigma is not None:
-                sigma_valid = None
+        return p0
 
+    @staticmethod
+    def _predict_rows(function: Callable[..., Any], X: np.ndarray, *constants: Any) -> np.ndarray:
+        """The values of a compiled expression on the rows of ``X``: one float per row, for a constant value too."""
+        if len(constants) == 0:
+            y_pred = function(*X.T)
+        else:
+            y_pred = function(*X.T, *constants)
+
+        n_samples = X.shape[0]
+
+        if isinstance(y_pred, torch.Tensor):
+            y_pred = y_pred.detach().cpu().numpy()
+
+        if isinstance(y_pred, np.ndarray):
+            if y_pred.ndim == 0:
+                y_pred = np.full((n_samples,), float(y_pred))
+            else:
+                y_pred = y_pred.reshape(-1)
+                if y_pred.size == 1 and n_samples > 1:
+                    y_pred = np.full((n_samples,), float(y_pred[0]))
+                elif y_pred.size != n_samples:
+                    y_pred = np.resize(y_pred, n_samples)
+        else:
+            y_pred = np.full((n_samples,), y_pred)
+
+        return np.asarray(y_pred, dtype=float)
+
+    @staticmethod
+    def _fit_start(function: Callable[..., Any], data: FitData, p0: np.ndarray) -> Fit:
+        """Fit the constants of a compiled expression from the start ``p0``. The outcome depends on the arguments alone,
+        so any worker of a pool can calculate it."""
+        try:
+            constants, constants_cov = Refiner._fit(partial(Refiner._predict_rows, function), data, p0)
+        except (ConvergenceError, OverflowError):
+            return np.array([]), np.array([]), np.nan
+
+        try:
+            diff = Refiner._predict_rows(function, data.X, *constants) - data.y[:, 0]
+            if data.sigma is not None:
+                diff = weighted_residual(diff, data.sigma)
+            if np.isnan(diff).any():
+                loss = np.nan
+            else:
+                loss = np.mean(diff ** 2)  # type: ignore
+        except (OverflowError, TypeError):
+            loss = np.nan
+
+        return constants, constants_cov, loss
+
+    @staticmethod
+    def load_start(simplipy_engine: SimpliPyEngine, job: tuple[bytes, FitData]) -> Callable[[np.ndarray], Fit]:
+        """:meth:`_fit_start` for a fit that another worker offers: its compiled expression and its data."""
+        code, data = job
+        return partial(Refiner._fit_start, simplipy_engine.code_to_lambda(marshal.loads(code)), data)
+
+    @staticmethod
+    def _fit(pred_function: Callable[..., np.ndarray], data: FitData, p0: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Run the optimizer ``data.method`` from ``p0``. Returns the constants and their covariance, and raises
+        :class:`ConvergenceError` where the optimizer fails."""
+        X_valid, y_valid, sigma_valid, one_sigma, method, optimizer_kwargs = data
+        try:
             # Ignore OptimizeWarning warnings
             warnings.filterwarnings("ignore", category=OptimizeWarning)
 

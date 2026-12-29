@@ -16,6 +16,7 @@ from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 import contextlib
 from contextlib import contextmanager
+from functools import partial
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Any, Iterable, Iterator, Mapping, TypedDict, Callable, Sequence, TypeVar
@@ -37,6 +38,7 @@ from simplipy import SimpliPyEngine
 from symbolic_data.token_ops import normalize_skeleton
 
 from flash_ansr._refine_pool import RecoverableForkPool
+from flash_ansr._start_board import StartBoard, help_with_starts, open_board
 from flash_ansr.generation import run_softmax_sampling
 from flash_ansr.model import FlashANSRModel, Tokenizer
 from flash_ansr.preprocessing import PromptPrefix, prepare_prompt_prefix
@@ -1195,7 +1197,7 @@ def _simplify_pool_init(engine: Any) -> None:
     _SIMPLIFY_ENGINE = engine
 
 
-def _persistent_pool_init(engine: Any) -> None:
+def _persistent_pool_init(engine: Any, board: StartBoard | None = None) -> None:
     """Initializer for the persistent pre-CUDA pool: seed BOTH worker-global engines once.
 
     The persistent pool serves refine (``_refine_candidate_worker`` -> ``_GLOBAL_SIMPLIPY_ENGINE``)
@@ -1208,6 +1210,8 @@ def _persistent_pool_init(engine: Any) -> None:
     multi-thread LAPACK pool would oversubscribe cores (the one-sklearn-job-at-a-time landmine) and is
     deployment-matched (the cluster mandates ``OMP/MKL/OPENBLAS=1``). The limiter object is kept alive
     in a module global so the limit persists past this function.
+
+    ``board``: the starts the workers of this pool offer each other (:mod:`flash_ansr._start_board`).
     """
     global _GLOBAL_SIMPLIPY_ENGINE, _SIMPLIFY_ENGINE, _WORKER_THREAD_LIMITER
     try:
@@ -1217,6 +1221,32 @@ def _persistent_pool_init(engine: Any) -> None:
         pass
     _GLOBAL_SIMPLIPY_ENGINE = engine
     _SIMPLIFY_ENGINE = engine
+    if board is not None:
+        board.join()
+
+
+def _help_with_starts(call: int) -> bool:
+    """A pool job behind the candidates of a call: a worker that comes to it has no candidate left to fit."""
+    return help_with_starts(call, partial(Refiner.load_start, _GLOBAL_SIMPLIPY_ENGINE))
+
+
+def _queue_helper(submit: Callable[..., Future], call: int, futures: list[Future]) -> Future:
+    """Queue a helping job. After its turn it is queued again while the call has ``futures``, so that the jobs another
+    thread gives to the pool meanwhile (in overlap mode the simplification of the next problem's draws) do not wait for
+    the fits."""
+    def after_its_turn(helper: Future) -> None:
+        if helper.cancelled():
+            return
+        error = helper.exception()
+        if error is None and helper.result() and futures:
+            with contextlib.suppress(RuntimeError):   # the pool was closed or broke meanwhile
+                _queue_helper(submit, call, futures)
+        elif error is not None and not isinstance(error, BrokenProcessPool):
+            warnings.warn(f"A worker stopped helping with the starts of other fits, which does not change them: {error!r}")
+
+    helper = submit(_help_with_starts, call)
+    helper.add_done_callback(after_its_turn)
+    return helper
 
 
 #: The effort (:func:`flash_ansr.refine.fit_effort`) up to which candidates travel to a worker together. Handing over takes
@@ -1256,20 +1286,27 @@ def _work_through(worker: Callable[[Any], Any], jobs: list[dict[str, Any]]) -> l
 
 def _run_on_pool(submit: Callable[..., Future], worker: Callable[[Any], Any], jobs: Sequence[dict[str, Any]],
                  read: Callable[[Any], Any], progress: Callable[[Iterable[tuple[int, Any]]], Iterable[tuple[int, Any]]],
-                 n_workers: int) -> list[Any]:
+                 n_workers: int, board: StartBoard | None) -> list[Any]:
     """``read(worker(job))`` of every job, in the order of the jobs. ``submit`` is an executor's; ``read`` runs in this
     process as each outcome arrives (:meth:`FlashANSR._run_ordered_jobs`). :func:`_hand_out_order` says which job goes
-    to the workers when."""
-    places = {submit(_work_through, worker, [jobs[index] for index in group]): group
-              for group in _hand_out_order(jobs, n_workers)}
+    to the workers when. With the pool's ``board``, a worker that finds no job left takes starts of the fits that are
+    still running, until the last job is through."""
     outcomes: list[Any] = [None] * len(jobs)
+    futures: list[Future] = []
     try:
-        arriving = (pair for future in as_completed(places) for pair in zip(places[future], future.result()))
-        for index, outcome in progress(arriving):
-            outcomes[index] = read(outcome)
+        with (board.call() if board is not None else contextlib.nullcontext()) as call:
+            places = {}
+            for group in _hand_out_order(jobs, n_workers):
+                futures.append(submit(_work_through, worker, [jobs[index] for index in group]))
+                places[futures[-1]] = group
+            for _ in range(board.n_workers if board is not None else 0):
+                futures.append(_queue_helper(submit, call, futures))
+            arriving = (pair for future in as_completed(places) for pair in zip(places[future], future.result()))
+            for index, outcome in progress(arriving):
+                outcomes[index] = read(outcome)
     finally:
-        for future in places:   # after an error: a job that has not begun need not run
-            future.cancel()
+        while futures:   # what has not begun need not run: helpers, and after an error the remaining jobs
+            futures.pop().cancel()
     return outcomes
 
 
@@ -1742,6 +1779,7 @@ class FlashANSR(BaseEstimator):
         # ``load(persistent_refine_pool=True)``) refinement + simplify route onto it instead of
         # forking a fresh pool per call; ``None`` keeps the legacy per-call-fork path (the default).
         self._refine_pool: RecoverableForkPool | None = None
+        self._start_board: StartBoard | None = None   # that pool's
 
         # Load is the first moment both the generation config and the tokenizer are in hand, so a
         # decoding option this vocabulary cannot serve is refused HERE, not after an encoder pass.
@@ -1784,7 +1822,8 @@ class FlashANSR(BaseEstimator):
             The torch ``device``, the refiner ``workers`` (``None`` = every core the process may run on, ``0`` = serial) and
             ``persistent_pool`` (one worker pool forked BEFORE any CUDA initialization and reused
             across calls: the structural mitigation for the fork-after-CUDA deadlock family; requires
-            the ``fork`` start method and more than one worker, otherwise a no-op).
+            the ``fork`` start method and more than one worker, otherwise a no-op). With ``share_starts`` (default)
+            workers that have no candidate left take single starts of the fits still running; no result depends on it.
 
         Returns
         -------
@@ -1863,10 +1902,11 @@ class FlashANSR(BaseEstimator):
 
             # 2. Fork the pool NOW -- before any CUDA op. The initializer seeds the worker engine
             #    globals once (problem-independent); per-problem X/y travel in each refine job payload.
+            self._start_board = self._open_start_board(self.refiner_workers)
             self._refine_pool = RecoverableForkPool(
                 self.refiner_workers,
                 initializer=_persistent_pool_init,
-                initargs=(self.simplipy_engine,),
+                initargs=(self.simplipy_engine, self._start_board),
             )
         finally:
             if _blas_limit is not None:
@@ -1933,6 +1973,9 @@ class FlashANSR(BaseEstimator):
         if pool is not None:
             pool.shutdown()
             self._refine_pool = None
+            if self._start_board is not None:
+                self._start_board.close()
+                self._start_board = None
 
     def __del__(self) -> None:  # best-effort cleanup; callers should prefer close()
         try:
@@ -3025,6 +3068,10 @@ class FlashANSR(BaseEstimator):
         ladder = getattr(self, 'constant_ladder', None)
         return ladder is not None and bool(getattr(ladder, 'pool_bound', False))
 
+    def _open_start_board(self, n_workers: int) -> StartBoard | None:
+        """The board on which the workers of a pool share the starts of their fits, None where they do not."""
+        return open_board(n_workers, self.n_restarts) if self.compute.share_starts else None
+
     def _run_ordered_jobs(self, jobs: list[dict[str, Any]], worker: Callable[[dict[str, Any]], Any], gs: "Generation", *,
                           desc: str, verbose: bool, read: Callable[[Any], Any] = lambda outcome: outcome) -> list[Any]:
         """Run ``worker`` over ``jobs``: on the persistent pool, on a pool forked for this call, or serially.
@@ -3052,7 +3099,8 @@ class FlashANSR(BaseEstimator):
             # initialized CUDA, so a pool that a worker's death broke must not be rebuilt here.
             payloads = [{**job, 'X': gs.X, 'y': gs.y} for job in jobs]
             try:
-                return _run_on_pool(self._refine_pool.submit, worker, payloads, read, progress, max_workers)
+                return _run_on_pool(self._refine_pool.submit, worker, payloads, read, progress, max_workers,
+                                    self._start_board)
             except BrokenProcessPool:
                 if self._overlap_mode:
                     # The thread that holds the GPU is live: a fresh pool must not be forked here. The caller that set
@@ -3062,8 +3110,14 @@ class FlashANSR(BaseEstimator):
                               "falling back to a per-call fork pool for the rest of this run.")
                 self.close()
         if use_parallel:
-            with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp.get_context('fork')) as executor:
-                return _run_on_pool(executor.submit, worker, jobs, read, progress, max_workers)
+            board = self._open_start_board(max_workers)
+            try:
+                with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp.get_context('fork'),
+                                         initializer=None if board is None else board.join) as executor:
+                    return _run_on_pool(executor.submit, worker, jobs, read, progress, max_workers, board)
+            finally:
+                if board is not None:
+                    board.close()
         return [read(worker({**job, 'X': gs.X, 'y': gs.y, 'simplipy_engine': self.simplipy_engine}))
                 for job in progress(jobs)]
 

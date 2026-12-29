@@ -57,16 +57,17 @@ def test_one_non_finite_candidate_does_not_cost_the_others(estimator, monkeypatc
     operator = "exp" if law is HIDDEN_BY_EXP else "pow"
     fit, stand_ins = Refiner._fit, []
 
-    def stand_in(self, pred_function, X_fit, *args, **kwargs):  # type: ignore[no-untyped-def]
+    def stand_in(pred_function, data, p0):  # type: ignore[no-untyped-def]
         """The real fitter, except that it returns ``constant`` for the hidden constant of ``law``."""
-        if operator not in self.input_expression:
-            return fit(self, pred_function, X_fit, *args, **kwargs)
+        compiled, = pred_function.args
+        if operator not in compiled.__code__.co_names:
+            return fit(pred_function, data, p0)
         values = np.array([2.0, constant])
-        assert np.isfinite(pred_function(X_fit, *values)).all(), "the prediction must hide the constant"
+        assert np.isfinite(pred_function(data.X, *values)).all(), "the prediction must hide the constant"
         stand_ins.append(values)
         return values, np.eye(2)
 
-    monkeypatch.setattr(Refiner, "_fit", stand_in)
+    monkeypatch.setattr(Refiner, "_fit", staticmethod(stand_in))
     result = estimator(GOOD, law).fit(X, y, seed=0)
 
     assert stand_ins, "vacuous: the stand-in was never used"

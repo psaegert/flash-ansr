@@ -155,12 +155,17 @@ class ComputeConfig:
     else fp32; ``'bf16'`` demands it (an error where it is not native); ``'fp32'`` keeps full
     precision, e.g. to reproduce results drawn before 0.20. The model is trained under bf16 autocast,
     so bf16 is its training numerics, and inference runs in bf16 by default. Pools drawn
-    in different precisions are different protocols and must not be mixed in one comparison."""
+    in different precisions are different protocols and must not be mixed in one comparison.
+
+    ``share_starts``: a worker that has no candidate left takes single starts of the constant fits that are still
+    running, so a few long fits do not keep one worker each busy while the others idle. The fits are the same bit for
+    bit either way; ``False`` lets every worker calculate its own (to compare times)."""
 
     device: str = 'cpu'
     workers: int | None = None
     persistent_pool: bool = False
     precision: str = 'auto'
+    share_starts: bool = True
 
     def __post_init__(self) -> None:
         workers: Any = self.workers   # typed Any: mypy does not know int is a numbers.Integral
@@ -169,6 +174,7 @@ class ComputeConfig:
         object.__setattr__(self, 'device', str(self.device))
         object.__setattr__(self, 'workers', None if workers is None else int(workers))
         object.__setattr__(self, 'persistent_pool', bool(self.persistent_pool))
+        object.__setattr__(self, 'share_starts', bool(self.share_starts))
         if self.precision not in PRECISIONS:
             raise ValueError(f"ComputeConfig.precision must be one of {PRECISIONS}; got {self.precision!r}")
 
