@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The default, `"refine"`, fits a written value like a placeholder, as before.
 
 ### Changed
+- **The candidates of a fit keep one order at any number of workers.** The refinement returns them in the order they
+  were drawn: on the pool forked for one call, on the persistent pool and in a serial fit. Candidates that tie in the
+  ranking (equal score, equal expression) have the same places in every run. After a candidate raises an error, the
+  candidates that have not begun are not fitted.
 - **A seed per batch in unseeded streams.** `FlashANSRDataset.iterate` without `seed` gives every batch 128 random bits
   from the operating system as its seed, and the batch is a function of that seed alone: the first batch of
   `iterate(num_workers=1, seed=<seed>)` with the same settings. With `n_per_equation` above 1, the last expression of a

@@ -12,7 +12,7 @@ import math
 import time
 import hashlib
 import multiprocessing as mp
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 import contextlib
 from contextlib import contextmanager
@@ -1219,6 +1219,21 @@ def _persistent_pool_init(engine: Any) -> None:
     _SIMPLIFY_ENGINE = engine
 
 
+def _run_on_pool(submit: Callable[..., Future], worker: Callable[[Any], Any], jobs: Sequence[Any],
+                 read: Callable[[Any], Any], progress: Callable[[Iterable[Future]], Iterable[Future]]) -> list[Any]:
+    """``read(worker(job))`` of every job, in the order of the jobs. ``submit`` is an executor's; ``read`` runs in this
+    process as each outcome arrives (:meth:`FlashANSR._run_ordered_jobs`)."""
+    place = {submit(worker, job): index for index, job in enumerate(jobs)}
+    outcomes: list[Any] = [None] * len(jobs)
+    try:
+        for future in progress(as_completed(place)):
+            outcomes[place[future]] = read(future.result())
+    finally:
+        for future in place:   # after an error: a job that has not begun need not run
+            future.cancel()
+    return outcomes
+
+
 def _simplify_pool_worker(raw_expr: tuple) -> tuple | None:
     """The dedup key of one raw expression, computed in a worker: ``simplify_realized``, the very
     function the serial path calls (pure CPU, deterministic), so the parallel map holds the serial
@@ -1697,7 +1712,7 @@ class FlashANSR(BaseEstimator):
         # thread that holds the GPU runs generation concurrently with refinement, so
         # ``_fit_refine`` MUST keep all per-candidate work in forked pool workers (whose global-RNG
         # reseed is process-isolated) and MUST NOT fork a fresh pool on the calling thread (that would
-        # be a fork-after-CUDA-while-another-thread-is-live hazard). See ``_run_refinement_jobs``.
+        # be a fork-after-CUDA-while-another-thread-is-live hazard). See ``_run_ordered_jobs``.
         self._overlap_mode: bool = False
 
     @classmethod
@@ -2971,40 +2986,49 @@ class FlashANSR(BaseEstimator):
         ladder = getattr(self, 'constant_ladder', None)
         return ladder is not None and bool(getattr(ladder, 'pool_bound', False))
 
-    def _run_ordered_jobs(self, jobs: list[dict[str, Any]], worker: Any, gs: "Generation", *, desc: str,
-                          verbose: bool) -> list[Any]:
-        """Run ``worker`` over ``jobs`` and return the outcomes IN ORDER, on the same executor the
-        fit phase uses: the persistent pool (per-job X/y), a per-call fork pool, or serially."""
+    def _run_ordered_jobs(self, jobs: list[dict[str, Any]], worker: Callable[[dict[str, Any]], Any], gs: "Generation", *,
+                          desc: str, verbose: bool, read: Callable[[Any], Any] = lambda outcome: outcome) -> list[Any]:
+        """Run ``worker`` over ``jobs``: on the persistent pool, on a pool forked for this call, or serially.
+
+        Returns ``read(outcome)`` of every job IN THE ORDER OF THE JOBS, whichever finishes first: candidates that tie
+        in the ranking keep that order, so a seeded fit gives the same result on every path and at any number of
+        workers. ``read`` runs in this process as each outcome arrives, while the workers go on with the rest."""
         if not jobs:
             return []
-        available_methods = mp.get_all_start_methods()
+        forks = 'fork' in mp.get_all_start_methods()
         max_workers = min(self.refiner_workers, len(jobs))
-        use_parallel = max_workers > 1 and 'fork' in available_methods
+        use_parallel = max_workers > 1 and forks
+        if max_workers > 1 and not forks:
+            warnings.warn("Parallel refinement requires the 'fork' start method; falling back to serial execution.")
+
+        def progress(iterable: Iterable[_T]) -> Iterator[_T]:
+            return _iterate_with_progress(iterable, total=len(jobs), verbose=verbose, desc=desc)
+
+        # In overlap mode EVERY call goes onto the persistent pool, a single job too (``use_parallel`` is False for it):
+        # the workers reseed numpy's global stream per candidate, which must never happen on this thread, where it
+        # would race the ``torch.multinomial`` draws of the thread that holds the GPU.
         if self._refine_pool is not None and (use_parallel or self._overlap_mode):
-            for job in jobs:
-                job['X'] = gs.X
-                job['y'] = gs.y
+            # The engine is already in the worker globals (pool initializer); X and y travel in each job, so two
+            # concurrent calls never race a module global. recover=False: this runs AFTER generation has initialized
+            # CUDA, so the pool must NOT re-fork on a worker death (that would be a fork after CUDA).
+            payloads = [{**job, 'X': gs.X, 'y': gs.y} for job in jobs]
             chunksize = max(1, len(jobs) // (max(1, max_workers) * 8))
             try:
-                return list(self._refine_pool.map_ordered(
-                    worker, jobs, chunksize=chunksize, recover=False,
-                    wrap=(lambda it: _iterate_with_progress(it, total=len(jobs), verbose=verbose, desc=desc))))
+                return self._refine_pool.map_ordered(worker, payloads, chunksize=chunksize, recover=False,
+                                                     wrap=lambda outcomes: map(read, progress(outcomes)))
             except BrokenProcessPool:
                 if self._overlap_mode:
+                    # The thread that holds the GPU is live: a fresh pool must not be forked here. The caller that set
+                    # the mode ends it.
                     raise
                 warnings.warn("Persistent refine pool broke (worker death); disabling it and "
                               "falling back to a per-call fork pool for the rest of this run.")
                 self.close()
         if use_parallel:
-            ctx = mp.get_context('fork')
-            with ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as executor:
-                return list(_iterate_with_progress(executor.map(worker, jobs), total=len(jobs), verbose=verbose, desc=desc))
-        outcomes = []
-        for job in _iterate_with_progress(jobs, total=len(jobs), verbose=verbose, desc=desc):
-            serial_payload = job.copy()
-            serial_payload.update({'X': gs.X, 'y': gs.y, 'simplipy_engine': self.simplipy_engine})
-            outcomes.append(worker(serial_payload))
-        return outcomes
+            with ProcessPoolExecutor(max_workers=max_workers, mp_context=mp.get_context('fork')) as executor:
+                return _run_on_pool(executor.submit, worker, jobs, read, progress)
+        return [read(worker({**job, 'X': gs.X, 'y': gs.y, 'simplipy_engine': self.simplipy_engine}))
+                for job in progress(jobs)]
 
     def _run_bounded_ladder(self, results: list, gs: "Generation", *, input_dim: int, converge_error: str,
                             refine_seed: int | None, verbose: bool, chunk: int = 64) -> None:
@@ -3167,96 +3191,28 @@ class FlashANSR(BaseEstimator):
             refinement_jobs.append(job)
 
         if refinement_jobs:
+            def _read_outcome(outcome: tuple[dict[str, Any] | None, str | None]) -> list[Result]:
+                """The result entries of one refined candidate: none where its fit failed."""
+                result, warning_msg = outcome
+                if warning_msg and converge_error == 'print':
+                    print(warning_msg)
+                entries: list[Result] = []
+                if result is not None:
+                    self._append_result_entries(entries, result, input_dim)
+                return entries
+
             def _run_refinement_jobs(jobs: list[dict[str, Any]]) -> None:
-                if not jobs:
-                    return
-
-                available_methods = mp.get_all_start_methods()
-                max_workers = min(self.refiner_workers, len(jobs))
-                use_parallel = max_workers > 1 and 'fork' in available_methods
-
-                if max_workers > 1 and not use_parallel:
-                    warnings.warn("Parallel refinement requires the 'fork' start method; falling back to serial execution.")
-
                 # Assign each job an INTRINSIC p0-noise seed (hashed from the candidate's own
-                # raw_beam tokens, not its position) BEFORE the parallel/serial split, so both
-                # code paths refine identically, the result is independent of completion order,
-                # and a dropped/added candidate does not cascade-shift other seeds. The raw_beam
-                # is the dedup-unique candidate identity (the decoded `expression` can collide).
+                # raw_beam tokens, not its position), so every path refines identically, the result
+                # is independent of completion order, and a dropped/added candidate does not
+                # cascade-shift other seeds. The raw_beam is the dedup-unique candidate identity
+                # (the decoded `expression` can collide).
                 for job in jobs:
                     key_tokens = job.get('raw_beam') or job.get('expression', [])
                     job['seed'] = _candidate_refine_seed(refine_seed, key_tokens)
-
-                ran_on_pool = False
-                # In overlap mode route EVERY problem (including a single-candidate problem, for which
-                # ``use_parallel`` is False because ``max_workers = min(workers, len(jobs)) == 1``) onto
-                # the persistent pool: the per-candidate global-RNG reseed in ``_refine_candidate_worker``
-                # then happens only in forked worker processes (isolated copies), never on the consumer
-                # thread where it would race the ``torch.multinomial`` draws of the thread that holds the GPU.
-                if self._refine_pool is not None and (use_parallel or self._overlap_mode):
-                    # Persistent pre-CUDA pool: the engine is already in the worker globals (pool
-                    # initializer); per-problem X/y travel in each job payload (no _RefinementContext
-                    # fork-COW race). recover=False: this runs AFTER generation has initialized CUDA, so
-                    # the pool must NOT re-fork on a worker death (that would reintroduce fork-after-CUDA).
-                    for job in jobs:
-                        job['X'] = gs.X
-                        job['y'] = gs.y
-                    chunksize = max(1, len(jobs) // (max(1, max_workers) * 8))
-                    try:
-                        outcomes = self._refine_pool.map_ordered(
-                            _refine_candidate_worker,
-                            jobs,
-                            chunksize=chunksize,
-                            recover=False,
-                            wrap=(lambda it: _iterate_with_progress(it, total=len(jobs), verbose=verbose, desc="Fitting Constants")),
-                        )
-                    except BrokenProcessPool:
-                        if self._overlap_mode:
-                            # The thread that holds the GPU is live; we must NOT fork a fresh pool here. Surface the
-                            # break so OverlappedEvaluationEngine quiesces the producer and degrades.
-                            raise
-                        warnings.warn("Persistent refine pool broke (worker death); disabling it and "
-                                      "falling back to a per-call fork pool for the rest of this run.")
-                        self.close()
-                    else:
-                        for result, warning_msg in outcomes:
-                            if warning_msg and converge_error == 'print':
-                                print(warning_msg)
-                            if result is not None:
-                                self._append_result_entries(results, result, input_dim)
-                        ran_on_pool = True
-
-                if ran_on_pool:
-                    pass
-                elif use_parallel:
-                    ctx = mp.get_context('fork')
-                    with ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as executor:
-                        futures = [executor.submit(_refine_candidate_worker, job) for job in jobs]
-                        for future in _iterate_with_progress(
-                            as_completed(futures),
-                            total=len(futures),
-                            verbose=verbose,
-                            desc="Fitting Constants",
-                        ):
-                            result, warning_msg = future.result()
-                            if warning_msg and converge_error == 'print':
-                                print(warning_msg)
-                            if result is not None:
-                                self._append_result_entries(results, result, input_dim)
-                else:
-                    for job in _iterate_with_progress(
-                        jobs,
-                        total=len(jobs),
-                        verbose=verbose,
-                        desc="Fitting Constants",
-                    ):
-                        serial_payload = job.copy()
-                        serial_payload.update({'X': gs.X, 'y': gs.y, 'simplipy_engine': self.simplipy_engine})
-                        result, warning_msg = _refine_candidate_worker(serial_payload)
-                        if warning_msg and converge_error == 'print':
-                            print(warning_msg)
-                        if result is not None:
-                            self._append_result_entries(results, result, input_dim)
+                for entries in self._run_ordered_jobs(jobs, _refine_candidate_worker, gs, desc="Fitting Constants",
+                                                      verbose=verbose, read=_read_outcome):
+                    results.extend(entries)
 
             with _RefinementContext(self.simplipy_engine, gs.X, gs.y):
                 _t_ref = time.time()
