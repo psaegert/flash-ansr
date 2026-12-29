@@ -1,14 +1,16 @@
 """A canonical form keeps its fitted values adjustable. A literal of the canonical form that holds a fitted value
 (alone, or merged with a value the fit kept as written) is a slot, also after a fit under ``'placeholders'``; a
-written value stays written, also where the canon re-spells it (``* 1/2 x1`` -> ``/ x1 2``)."""
+written value stays written, also where the canon re-spells it (``* 1/2 x1`` -> ``/ x1 2``). A canonical form is taken
+only where it predicts what the fit predicts, compared at the size of the targets."""
 import numpy as np
 import pytest
 from simplipy import SimpliPyEngine
 
 import flash_ansr.flash_ansr as harness
+import flash_ansr.spelling as spelling
 from flash_ansr.flash_ansr import canonicalize_fitted, respell_result
 from flash_ansr.refine import Refiner
-from flash_ansr.scoring import score_row
+from flash_ansr.scoring import resolve_ranking, same_predictions, score_row
 from flash_ansr.spelling import ConstantLadderConfig
 
 
@@ -146,3 +148,102 @@ def test_the_ladder_child_keeps_its_fitted_constant_and_scores_as_before(engine,
                                        payload["ranking_weights"])
     if sigma is not None:
         assert child["ndf"] == X.shape[0] - 1                          # the fitted value counts as fitted
+
+
+SIZES = [1e-300, 1e-20, 1.0, 1e20, 1e300]
+
+
+@pytest.mark.parametrize("size", SIZES)
+def test_two_predictions_are_compared_at_the_size_of_the_targets(size):
+    y = size * np.asarray([1.5, -3.0, 0.0, 2.0])                       # the unit lies between 3 and 6 sizes
+    for targets in (y, np.append(y, [np.nan, np.inf, -np.inf])):       # only finite targets count
+        assert same_predictions(y, y + 2e-12 * size, targets)
+        assert not same_predictions(y, y + 1e-11 * size, targets)
+        assert not same_predictions(y, -y, targets)
+        assert same_predictions(np.append(y, [np.nan, np.inf]), np.append(y, [np.nan, np.inf]), targets)
+        assert not same_predictions(np.append(y, np.nan), np.append(y, size), targets)
+        assert not same_predictions(np.append(y, np.inf), np.append(y, -np.inf), targets)
+        assert not same_predictions(y, y[:3], targets)
+
+
+def test_the_unit_of_targets_without_a_size_and_of_the_largest_floats():
+    for y in (np.zeros(4), np.full(4, np.nan), np.empty(0)):           # no finite target differs from 0: units of 1
+        assert same_predictions(np.zeros(4), np.full(4, 1e-13), y)
+        assert not same_predictions(np.zeros(4), np.full(4, 1e-11), y)
+    y = np.asarray([np.finfo(float).max, 0.0])                         # the unit is 2 ** 1023, about 9e307
+    assert same_predictions(y, y + np.asarray([0.0, 1e295]), y)
+    assert not same_predictions(y, y + np.asarray([0.0, 1e297]), y)
+
+
+class _DropsTheTerm:
+    """An engine whose canonical form of ``c * x1 + d`` is ``c * x1``: shorter, and off by ``d`` at every point."""
+
+    def __init__(self, engine):
+        self._engine = engine
+
+    def __getattr__(self, name):
+        return getattr(self._engine, name)
+
+    def simplify(self, tokens, *args, **kwargs):
+        return list(tokens[1:4])
+
+
+def _term_case(engine, size, d, holes):
+    """The fit ``1.3 * size * x1 + d``, which predicts ``d`` at the first point, and its targets."""
+    X = np.linspace(0.0, 3.0, 16)[:, None]
+    expression = ["+", "*", "<constant>", "x1", repr(d)]
+    y = 1.3 * size * X[:, 0]
+    if holes:
+        y[[3, 5]] = np.nan, np.inf
+    return X, y, expression, _carried(engine, expression, [1.3 * size])
+
+
+@pytest.mark.parametrize("targets", ["finite", "holes", None])
+@pytest.mark.parametrize("size", SIZES)
+def test_the_canonical_form_of_a_fit_is_taken_only_where_it_predicts_the_same(engine, size, targets):
+    for d, taken in ((2e-12 * size, True), (1e-6 * size, False)):
+        X, y, expression, fitted = _term_case(engine, size, d, targets == "holes")
+        carried, canonical, changed, same = canonicalize_fitted(_DropsTheTerm(engine), fitted, expression, X, n_variables=1,
+                                                                refine_scope="placeholders",
+                                                                y=None if targets is None else y)
+        assert changed is taken and same
+        assert canonical == (["*", "<constant>", "x1"] if taken else expression)
+        assert (carried is fitted) is not taken
+
+
+@pytest.mark.parametrize("holes", [False, True])
+@pytest.mark.parametrize("size", SIZES)
+def test_the_canonical_form_of_a_ladder_variant_is_taken_only_where_it_predicts_the_same(engine, monkeypatch, size, holes):
+    refits = []
+    monkeypatch.setattr(spelling, "_fit_variant", lambda *args, **kwargs: refits.append(1))
+    for d, taken in ((2e-12 * size, True), (1e-6 * size, False)):
+        X, y, expression, fitted = _term_case(engine, size, d, holes)
+        tokens, refiner, _ = spelling._canonical_form(Refiner, _DropsTheTerm(engine), 1, expression, fitted, X, y,
+                                                      np.asarray([1.3 * size]), "curve_fit_lm", ConstantLadderConfig(), {})
+        assert tokens == (["*", "<constant>", "x1"] if taken else expression)
+        assert (refiner is fitted) is not taken
+        assert len(refits) == (0 if taken else 1)                      # other predictions: fitted as its own formula
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("size", [1e-20, 1.0])
+def test_a_fitted_row_has_the_error_it_claims(engine, size, missing):
+    """The skeleton ``c * (1 - x1)`` is written ``c * (x1 - 1)``: a constant carried over has the wrong sign."""
+    X = np.random.default_rng(0).uniform(1.5, 4.0, (64, 1))
+    y = 1.3 * size * (1.0 - X[:, 0])
+    law_X, law_y = X.copy(), y.copy()
+    if missing:
+        X[5, 0], y[9] = np.nan, np.nan
+    expression = ["*", "<constant>", "-", "1", "x1"]
+    result, _ = harness._refine_candidate_worker({
+        "simplipy_engine": engine, "X": X, "y": y.reshape(-1, 1), "n_variables": 1, "expression": expression,
+        "raw_beam": [7], "beam": [7], "raw_beam_decoded": " ".join(expression), "log_prob": -1.0, "constant_count": 1,
+        "p0": None, "n_restarts": 4, "method": "curve_fit_lm", "p0_noise": "normal", "p0_noise_kwargs": None,
+        "refine_scope": "fittable", "constant_ladder": True, "converge_error": "ignore", "numpy_errors": "ignore",
+        "y_variance": float(np.nanvar(y)), "complexity": None, "seed": 0,
+        "ranking_weights": resolve_ranking("mdl", mdl_strength=1e-2).effective_weights})
+    for row in (result, result["respelled"]):
+        fitted = Refiner.from_serialized(simplipy_engine=engine, n_variables=1, expression=row["expression"], n_inputs=1,
+                                         fits=row["fits"], refine_scope=row["refine_scope"])
+        fvu = np.mean((fitted.predict(law_X).reshape(-1) - law_y) ** 2) / np.var(law_y)
+        assert row["fvu"] < 1e-20 and fvu < 1e-20

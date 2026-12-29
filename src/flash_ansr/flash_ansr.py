@@ -58,6 +58,7 @@ from flash_ansr.scoring import (
     normalize_variance,
     order_rows,
     ranking_fvu,
+    same_predictions,
     score_from_fvu,
     score_row,
 )
@@ -288,11 +289,12 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
     Realizes the fit, simplifies the realized tokens, re-abstracts the canonical form's fittable literals
     into ``<constant>`` slots under ``refine_scope`` (typed literals stay verbatim, so a fitted exponent
     that folded to ``2`` becomes the literal ``2``), carries the values over as the one fit (the loss is
-    the fitted one; no covariance) and verifies the prediction on ``X`` is unchanged. When the collapse merged
-    constants and the targets ``y`` are given, the canonical form is also fitted as itself, with ``method``,
-    ``p0_noise``, ``p0_noise_kwargs``, ``n_restarts``, ``seed`` and ``y_bars`` (the weighted fit's error bars of y, see
-    :meth:`Refiner.fit`) as the candidate's own refine used them, and the lowest loss is kept (:func:`_refit_merged`);
-    without ``y`` the carried values stand.
+    the fitted one; no covariance) and verifies the prediction on ``X`` is unchanged, up to rounding at the size of
+    the targets ``y`` or, without them, of the fit's own predictions (:func:`flash_ansr.scoring.same_predictions`).
+    When the collapse merged constants and the targets ``y`` are given, the canonical form is also fitted as itself,
+    with ``method``, ``p0_noise``, ``p0_noise_kwargs``, ``n_restarts``, ``seed`` and ``y_bars`` (the weighted fit's
+    error bars of y, see :meth:`Refiner.fit`) as the candidate's own refine used them, and the lowest loss is kept
+    (:func:`_refit_merged`); without ``y`` the carried values stand.
 
     ``written`` are the tokens of the values the fit kept verbatim. A canonical literal that is one of them (spelled
     the same way, or re-spelled by the canon as its negative or reciprocal, see :func:`_take_written`) stays written;
@@ -349,7 +351,7 @@ def canonicalize_fitted(simplipy_engine: Any, refiner: Refiner, expression: Sequ
             y_new = np.asarray(carried.predict(X), dtype=float).reshape(-1)
     except Exception:  # noqa: BLE001
         return refiner, tokens, False, True
-    if y_old.shape != y_new.shape or not np.allclose(y_old, y_new, rtol=1e-9, atol=1e-12, equal_nan=True):
+    if not same_predictions(y_old, y_new, y_old if y is None else y):
         return refiner, tokens, False, True
     if y is not None and 0 < values.size < old_values.size:   # no slot left: nothing to fit, the carried loss is exact
         carried = _refit_merged(simplipy_engine, carried, canonical, values, loss, X, y, n_variables=int(n_variables),

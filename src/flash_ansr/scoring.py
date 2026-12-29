@@ -69,6 +69,20 @@ def compute_fvu(loss: float, sample_count: int, variance: float) -> float:
     return loss / variance
 
 
+def error_unit(y: Any) -> float:
+    """The unit of the targets ``y`` in which an absolute error on them is stated: the smallest power of two above the
+    largest finite ``|y|``, at most ``2 ** 1023`` (the largest a float holds); 1.0 where no finite target differs from 0."""
+    y = np.asarray(y, dtype=float)
+    largest = float(np.max(np.abs(y[np.isfinite(y)]), initial=0.0))
+    return 1.0 if largest == 0.0 else float(2.0 ** min(int(np.frexp(largest)[1]), 1023))
+
+
+def same_predictions(one: np.ndarray, other: np.ndarray, y: Any) -> bool:
+    """Whether two spellings of a fit predict the targets ``y`` alike, up to rounding: at every point both are finite and
+    within 1e-12 of the targets' unit (:func:`error_unit`) plus a relative 1e-9, or both NaN, or the same infinity."""
+    return one.shape == other.shape and bool(np.allclose(one, other, rtol=1e-9, atol=1e-12 * error_unit(y), equal_nan=True))
+
+
 #: simplipy reports complexity in MILLI-bits; `mdl_penalty` is specified per BIT so that its
 #: value (1e-2) is legible next to `node_penalty` (0.05) in a config file. 4.5e-6 per
 #: milli-bit three lines from 0.05 is a typo waiting to happen. The conversion happens once, here.

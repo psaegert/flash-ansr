@@ -23,6 +23,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
+from flash_ansr.scoring import same_predictions
+
 
 __all__ = [
     'ConstantLadderConfig',
@@ -740,7 +742,7 @@ def _canonical_form(Refiner: Any, engine: Any, n_variables: int, tokens: list[st
             if carried.valid_fit:
                 y_old = _predict_with(fitted, X, free_values)
                 y_new = _predict_with(carried, X, free_values)
-                if np.allclose(y_old, y_new, rtol=1e-9, atol=1e-12, equal_nan=True):
+                if same_predictions(y_old, y_new, y):
                     return simplified, carried, float(fitted._all_constants_values[0][2])
         except Exception:
             pass

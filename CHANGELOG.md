@@ -365,6 +365,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reciprocal (w, -w, 1/w or -1/w, relative tolerance 1e-12) is read as written: it stays verbatim and `ndf` counts it
   as written (for example c = 1 merged with a written 2). Score, constant count, complexity and the realized
   expression do not change.
+- **Two spellings of a fit are compared at the size of the targets** (`flash_ansr.scoring.same_predictions`). The
+  simplified spelling of a fitted formula takes over the fitted constants only where both predict the same, in
+  `canonicalize_fitted` and in the constant ladder: within 1e-12 of the targets' unit
+  (`flash_ansr.scoring.error_unit`: the power of two above the largest finite |y|, or above the largest prediction
+  where `canonicalize_fitted` gets no targets) plus a relative 1e-9. So `c * (1 - x1)` and `c * (x1 - 1)` are told
+  apart at targets near 1e-20 as well as near 1. Where the predictions differ, the ladder fits the spelling as its own
+  formula and `canonicalize_fitted` keeps the fitted one.
 - **Gradient accumulation trains the whole batch's mean.** With `gradient_accumulation_steps` K > 1, a training
   step took each micro-batch's mean loss and divided by K. A token in micro-batch i then weighed (T / K) / T_i times
   its weight in the full batch, where T_i is the micro-batch's supervised tokens and T the batch's. So tokens in
