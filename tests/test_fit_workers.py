@@ -20,6 +20,7 @@ from flash_ansr import FlashANSR, OracleConfig
 from flash_ansr.model.flash_ansr_model import FlashANSRModel
 from flash_ansr.model.tokenizer import Tokenizer
 from flash_ansr.oracle import oracle_beams
+from flash_ansr.refine import fit_effort
 from flash_ansr.utils.config_io import load_config
 from flash_ansr.utils.paths import get_path
 
@@ -28,6 +29,7 @@ if "fork" not in multiprocessing.get_all_start_methods():  # pragma: no cover
 
 LINE = ["+", "3.0", "*", "2.0", "x1"]
 WAVE = ["*", "2.0", "sin", "+", "*", "1.5", "x1", "0.5"]
+WAVES = ["+", *WAVE, "+", "*", "0.5", "sin", "+", "*", "3.5", "x1", "0.25", "*", "1.5", "cos", "*", "0.5", "x1"]
 POOLS = ("per call", "persistent")
 
 
@@ -99,6 +101,55 @@ def test_candidates_that_tie_keep_the_order_they_were_drawn_in(estimator, monkey
     assert [c.log_prob for c in drawn] == [0.0, -1.0, -2.0]
 
 
+def _note_the_length(payload: dict[str, Any]) -> Any:
+    with open(os.environ["BEGUN"], "a") as handle:
+        handle.write(f"{len(payload['expression'])}\n")
+    time.sleep(0.05)
+    return _REAL_WORKER(payload)
+
+
+@pytest.mark.parametrize("pool", POOLS)
+def test_the_longest_candidates_are_handed_out_first_each_on_its_own(estimator, monkeypatch, tmp_path, pool):  # type: ignore[no-untyped-def]
+    """The two waves come last in the draw and have the most tokens and constants: both workers begin with one of them.
+    The lines, which travel in pairs, come back in the order they were drawn."""
+    X, y = wave_data()
+    begun = tmp_path / "begun"
+    monkeypatch.setenv("BEGUN", str(begun))
+    monkeypatch.setattr(harness, "_refine_candidate_worker", _note_the_length)
+    nsr = estimator([LINE] * 40 + [WAVES] * 2, 2, pool, constant_ladder=False)
+    begun.write_text("")   # without the fit that warms the engine before the persistent pool is forked
+    result = nsr.fit(X, y, seed=0)
+    lengths = [int(line) for line in begun.read_text().split()]
+    assert len(lengths) == 42
+    assert min(lengths[:2]) > max(lengths[2:]), "a line was begun before a wave"
+    lines = [c.log_prob for c in result.candidates if c.log_prob > -40]
+    assert lines == [-float(i) for i in range(40)] and len(result.candidates) == 42
+
+
+def test_which_candidates_travel_together() -> None:
+    """Every job once and the efforts falling. A long fit travels alone, short ones together: up to the effort of a group
+    and to a quarter of a worker's share. With large data all travel together up to that quarter, in few groups."""
+    def order(lengths: list[int], n_workers: int, **data: Any) -> list[list[int]]:
+        groups = harness._hand_out_order([{"expression": ["x1"] * n, "constant_count": 1, **data} for n in lengths], n_workers)
+        assert sorted(index for group in groups for index in group) == list(range(len(lengths)))
+        efforts = [[fit_effort(lengths[index], 1) for index in group] for group in groups]
+        assert sum(efforts, []) == sorted(sum(efforts, []), reverse=True)
+        return efforts
+
+    lengths = [10] * 100 + [400] * 3 + [25] * 57
+    work = sum(fit_effort(length, 1) for length in lengths)
+    small, large = {"X": np.zeros((100, 10))}, {"X": np.zeros((20000, 10))}
+    for n_workers in (1, 4, 16):
+        quarter = work / (4 * n_workers)
+        for data, most in (({}, min(quarter, harness._GROUP_EFFORT)), (small, min(quarter, harness._GROUP_EFFORT)), (large, quarter)):
+            efforts = order(lengths, n_workers, **data)
+            together = [sum(group) for group in efforts if len(group) > 1]
+            assert most - 100 < max(together) <= most, "a group is as large as it may be"
+        assert len(efforts) <= 8 * n_workers + 1, "large data are sent too often"
+    assert [len(group) for group in order(lengths, 4, **small)[:3]] == [1, 1, 1], "a long fit has company"
+    assert max(order([10] * 15, 2), key=len) == [40], "few jobs are spread over the workers"
+
+
 def _fail(payload: dict[str, Any]) -> Any:
     if payload["log_prob"] == 0.0:
         raise RuntimeError("this candidate cannot be fitted")
@@ -119,4 +170,4 @@ def test_an_error_reaches_the_caller_and_stops_what_has_not_begun(estimator, mon
     with pytest.raises(RuntimeError, match="cannot be fitted"):
         nsr.fit(X, y, seed=0)
     nsr.close()
-    assert fitted.stat().st_size < 29
+    assert fitted.stat().st_size < 20, "27 candidates travel in other groups than the one that fails"

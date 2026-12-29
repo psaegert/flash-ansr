@@ -16,8 +16,8 @@ caller's, via :meth:`map_ordered`'s ``recover`` flag, because recreating the poo
 
 - ``recover=True`` (generic / CPU / pre-CUDA caller): recreate the pool and re-run the whole batch
   (safe: refinement is per-candidate-seeded + order-independent, simplify is a pure function).
-- ``recover=False`` (CUDA-tainted caller, e.g. ``FlashANSR._fit_refine`` which only ever runs after
-  generation has initialized CUDA): do NOT recreate -- a re-fork from a live-CUDA parent would
+- ``recover=False`` (CUDA-tainted caller, e.g. the parallel simplify pass, which only ever runs after
+  generation has initialized CUDA; the refinement uses :meth:`submit`, which never recreates): do NOT recreate -- a re-fork from a live-CUDA parent would
   reintroduce the very fork-after-CUDA hazard this pool exists to avoid. Propagate the error so the
   caller degrades gracefully. ``FlashANSR`` catches it, disposes the persistent pool, and falls back
   to the LEGACY per-call fork pool (which already forks post-CUDA every call and is the deployed,
@@ -144,7 +144,7 @@ class RecoverableForkPool:
           caller sees a healthy pool) and the error is re-raised. NB recreating RE-FORKS workers; the
           caller must guarantee that is safe (e.g. the parent has not initialized CUDA).
 
-        - ``False`` (for a CUDA-tainted caller, e.g. ``FlashANSR._fit_refine`` after generation): do
+        - ``False`` (for a CUDA-tainted caller, e.g. the simplify pass after generation): do
           NOT recreate -- a re-fork from a live-CUDA parent would reintroduce the fork-after-CUDA
           hazard the persistent pool exists to avoid. The error is propagated immediately so the
           caller can degrade gracefully (FlashANSR falls back to the legacy per-call fork pool).
@@ -177,7 +177,7 @@ class RecoverableForkPool:
         Unlike :meth:`map_ordered`, this is a PURE PASS-THROUGH that NEVER recreates the pool: a single Future
         owns no batch to atomically retry, and a re-fork after CUDA is the forbidden hazard the persistent pool
         exists to prevent. A worker death surfaces at ``future.result()`` as :class:`BrokenProcessPool`; the
-        caller (the async reap) catches it and degrades to serial in-process refinement for the rest of the run.
+        caller catches it (``FlashANSR._run_ordered_jobs`` closes this pool and repeats the batch on a pool of its own).
         The closed-pool guard prevents a ``NoneType.submit`` after a break/shutdown.
         """
         if self._closed or self._pool is None:

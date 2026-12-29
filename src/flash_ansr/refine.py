@@ -207,6 +207,13 @@ RefineScope = Literal['placeholders', 'fittable', 'all']
 DEFAULT_REFINE_SCOPE: RefineScope = 'fittable'
 
 
+def fit_effort(length: int, n_constants: int) -> int:
+    """How long an expression of ``length`` tokens with ``n_constants`` constants takes to fit, as a rank before the
+    fit: one evaluation costs its length, and a step of the optimizer evaluates it once per constant and takes about
+    as many steps as it has constants. Only when, and by which worker, a candidate is fitted follows from it."""
+    return length * (n_constants + 1) ** 2
+
+
 def refinement_slots(expression: list[str], simplipy_engine: SimpliPyEngine,
                      refine_scope: RefineScope = DEFAULT_REFINE_SCOPE) -> list[int]:
     """Token indices of ``expression`` that become fitted constants under ``refine_scope``,

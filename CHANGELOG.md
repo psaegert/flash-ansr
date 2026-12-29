@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were drawn: on the pool forked for one call, on the persistent pool and in a serial fit. Candidates that tie in the
   ranking (equal score, equal expression) have the same places in every run. After a candidate raises an error, the
   candidates that have not begun are not fitted.
+- **The longest candidates of a fit are handed to the workers first, each on its own.** The order follows a rank known
+  before the fit: tokens times the square of the number of constants plus one (`flash_ansr.refine.fit_effort`). So no
+  worker begins a long fit when the others are nearly through. Short candidates travel in small groups, and with more
+  than 1 MB of data per candidate on the persistent pool in larger ones, about eight per worker at most, because each
+  group carries the data. Results and their order do not depend on it.
 - **A seed per batch in unseeded streams.** `FlashANSRDataset.iterate` without `seed` gives every batch 128 random bits
   from the operating system as its seed, and the batch is a function of that seed alone: the first batch of
   `iterate(num_workers=1, seed=<seed>)` with the same settings. With `n_per_equation` above 1, the last expression of a
