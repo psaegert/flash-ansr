@@ -247,13 +247,14 @@ class _Trace:
 
 @pytest.fixture
 def trace(monkeypatch: Any, tmp_path: Any) -> _Trace:
-    """Every start takes a few milliseconds and is noted with its process, as ``start`` and, where another worker's
-    fit is helped, as ``shared`` too."""
+    """Every start takes a few milliseconds, those of a formula with many constants longer, so that idle workers find some
+    of them open. Each is noted with its process, as ``start`` and, where another worker's fit is helped, as ``shared``
+    too."""
     trace = _Trace(tmp_path / "trace")
 
     def fit_start(*args: Any) -> Any:
         trace.note("start")
-        time.sleep(0.01)
+        time.sleep(0.05 if len(args[-1]) > 4 else 0.01)
         return _REAL_START(*args)
 
     def calculate(self: StartBoard, *args: Any) -> None:
